@@ -1,0 +1,43 @@
+# Build artifacts
+build/
+*.o
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+*.s
+*.ir
+*.dSYM
+
+# Compiler output
+aksumc
+aks
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Documentation
+docs/_build/
+docs/api/
+
+# Testing
+coverage/
+*.gcda
+*.gcno
+*.gcov
+
+# Package manager
+target/
+registry/
+*.tar.gz
+*.zip

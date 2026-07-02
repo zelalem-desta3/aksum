@@ -1,0 +1,22 @@
+[project]
+name = "aksum"
+version = "0.1.0"
+authors = ["ZLX + ChatGPT"]
+description = "AKSUM - Systems Programming Language with Ge'ez Script"
+license = "MIT"
+edition = "2026"
+
+[dependencies]
+
+[target]
+type = "executable"
+optimize = true
+debug = false
+
+[build]
+out_dir = "build"
+target_dir = "target"
+
+[package]
+registry = "https://registry.aksum-lang.org"
+
