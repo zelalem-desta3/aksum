@@ -1,57 +1,31 @@
 CC = gcc
-CFLAGS = -Wall -Wextra -O2 -g -Iinclude -Isrc -std=c11
-LDFLAGS = -lm
+CFLAGS = -Wall -Wextra -O2 -std=c11 -Iinclude
 TARGET = aksumc
 
-SRC = $(shell find src -name "*.c" 2>/dev/null || echo "")
-OBJ = $(SRC:%.c=build/%.o)
-DEP = $(OBJ:%.o=%.d)
+SRC = src/main.c \
+	src/lexer/lexer.c \
+	src/parser/parser.c \
+	src/semantic/semantic.c \
+	src/ir/ir.c \
+	src/ir/ir_generator.c \
+	src/ir/optimizer.c \
+	src/codegen/codegen.c
 
-.PHONY: all clean test install format release debug help
+OBJ = $(SRC:src/%.c=obj/%.o)
 
-all: $(TARGET)
+.PHONY: all clean directories
+
+all: directories $(TARGET)
 
 $(TARGET): $(OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+	$(CC) $(OBJ) -o $(TARGET)
 
-build/%.o: %.c
+obj/%.o: src/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(CFLAGS) -c $< -o $@
 
--include $(DEP)
+directories:
+	@mkdir -p obj/lexer obj/parser obj/semantic obj/ir obj/codegen
 
 clean:
-	rm -rf build/
-	rm -f $(TARGET)
-	rm -f *.o *.out *.s *.ir *.dSYM
-
-test: $(TARGET)
-	chmod +x tests/run_tests.sh
-	./tests/run_tests.sh
-
-install: $(TARGET)
-	cp $(TARGET) /usr/local/bin/
-	cp tools/aks /usr/local/bin/
-	cp tools/aksfmt /usr/local/bin/
-	cp tools/aksdoc /usr/local/bin/
-	cp tools/akslsp /usr/local/bin/
-
-format:
-	clang-format -i $(SRC) 2>/dev/null || true
-
-release: CFLAGS = -Wall -Wextra -O3 -DNDEBUG -Iinclude -Isrc -std=c11
-release: $(TARGET)
-
-debug: CFLAGS = -Wall -Wextra -g3 -DDEBUG -Iinclude -Isrc -std=c11
-debug: $(TARGET)
-
-help:
-	@echo "Available targets:"
-	@echo "  all        Build the compiler"
-	@echo "  clean      Remove build artifacts"
-	@echo "  test       Run tests"
-	@echo "  install    Install compiler to system"
-	@echo "  format     Format source code"
-	@echo "  release    Build optimized release"
-	@echo "  debug      Build with debug symbols"
-	@echo "  help       Show this help"
+	rm -rf obj $(TARGET)

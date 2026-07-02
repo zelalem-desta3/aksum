@@ -1,19 +1,16 @@
 #ifndef AKSUM_IR_GENERATOR_H
 #define AKSUM_IR_GENERATOR_H
 
-#include "ir.h"
 #include "../semantic/semantic.h"
+#include "ir.h"
 
 typedef struct {
-    IRModule* module;
     SemanticAnalyzer* analyzer;
-    IRFunction* current_function;
-    IRBlock* current_block;
-    bool had_error;
+    IRModule* module;
 } IRGenerator;
 
 IRGenerator* ir_generator_create(SemanticAnalyzer* analyzer);
-void ir_generator_destroy(IRGenerator* gen);
-IRModule* ir_generate(IRGenerator* gen, ASTProgram* program);
+IRModule* ir_generate(IRGenerator* generator, ASTProgram* program);
+void ir_generator_destroy(IRGenerator* generator);
 
 #endif

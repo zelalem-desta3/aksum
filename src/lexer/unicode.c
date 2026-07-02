@@ -1,6 +1,7 @@
 #include "unicode.h"
-#include <stdlib.h>
-#include <string.h>
+#include <stdbool.h>
+#include <stdint.h>
+
 
 size_t utf8_decode(const char* str, size_t len, uint32_t* codepoint) {
     if (!str || len == 0) {
