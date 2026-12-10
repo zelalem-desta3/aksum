@@ -1,0 +1,15 @@
+[package]
+name = "csvproc"
+version = "1.0.0"
+entry = "src/main.ak"
+description = "AKSUM Native RFC 4180 CSV Filter and Aggregator"
+license = "MIT"
+
+[build]
+opt_level = 2
+target = "x86_64-linux"
+
+[test]
+dir = "tests"
+
+[dependencies]

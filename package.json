@@ -1,0 +1,27 @@
+{
+  "name": "aksum-compiler-studio",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 3000",
+    "build": "vite build",
+    "lint": "tsc --noEmit",
+    "test": "node -e \"import('esbuild').then(async e => { await e.build({ entryPoints: ['tests/aksum_compiler.test.ts'], bundle: true, platform: 'node', format: 'esm', outfile: '/tmp/aksum_test.mjs' }); await e.build({ entryPoints: ['tests/conformance.test.ts'], bundle: true, platform: 'node', format: 'esm', outfile: '/tmp/aksum_conf.mjs' }); })\" && node --test /tmp/aksum_test.mjs /tmp/aksum_conf.mjs",
+    "preview": "vite preview --host 0.0.0.0 --port 3000"
+  },
+  "dependencies": {
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.0.9",
+    "typescript": "^5.7.2",
+    "vite": "^6.1.0"
+  }
+}

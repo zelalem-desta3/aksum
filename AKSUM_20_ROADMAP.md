@@ -1,0 +1,14 @@
+# AKSUM 2.0 Implementation Roadmap
+
+Each phase is delivered as a complete vertical slice (syntax -> semantics -> IR -> codegen/linker/runtime -> tests -> examples -> docs) and verified before moving to the next phase.
+
+| Phase | Scope | Acceptance Gate |
+| :--- | :--- | :--- |
+| **Phase 1: Audit & Spec** | Audit 1.0, write `AKSUM_20_*` docs, record baseline | All 4 audit docs created, baseline test suite green |
+| **Phase 2: Advanced Type System & Functions** | Sized ints (`i8..i64`, `u8..u64`, `usize`, `f32`), tuples, tagged unions, `Option`/`Result`, `match`, generics + monomorphization, traits/impl methods, closures with capture, default params, overloading, `const func` | Unit + E2E tests for every type, generic, trait, closure, and `match` arm; negative error tests |
+| **Phase 3: Memory Safety & Low-Level** | Safe `&T`/`&mut T` borrow/move checker, `*T`/`*mut T` raw pointers, `unsafe {}` boundaries, `sizeof`/`alignof`, `@packed`/`@repr(C)`, RAII `Drop`, `std/arena` & `std/mem` | Ownership violation errors rejected at compile time; unsafe pointer arithmetic & RAII E2E pass |
+| **Phase 4: ELF `.o` Emitter, Native Linker & C FFI** | `ET_REL` `.o` emitter, `.a` archive r/w, independent linker (`linker.c`) resolving relocations + `.so` `ET_DYN` + `PT_INTERP`/`DT_NEEDED`, `extern "C"` / `ውጭ "C"` FFI + binding header gen (`--emit-header`) | Multi-object pure AKSUM link, static `.a` link, shared `.so` build & load, and real C library (`libc` / custom C `.o` & `.so`) interop E2E |
+| **Phase 5: SSA Optimizer & RegAlloc** | Dominator-tree SSA (`Phi`), mem2reg, LICM, loop unrolling, tail-call opt, linear-scan register allocator, `-Oz`, differential `-O0` vs `-O3` fuzzer | Differential test suite proves identical outputs across `-O0..O3/-Os/-Oz` |
+| **Phase 6: Freestanding & Concurrency & Stdlib 2.0** | `--freestanding` mode (no OS runtime), custom `_start`/inline asm bytes, channels, `RwLock`, `Condvar`, thread pool, `async`/`await` state-machine tasks, `rand`, `process`, `log`, `compress`, `db` (KV/SQL engine), `gui` (TUI + X11 FFI) | Freestanding ELF binary runs directly via raw `SYS_exit`; concurrency stress tests pass under ASan/TSan/loops; new stdlib modules pass unit tests |
+| **Phase 7: Tooling 2.0** | Build workspaces/multi-target/content-hash cache/reproducible builds, package semver/local registry/signing, LSP go-to-def/hover/references/rename/semantic-tokens, debugger watch/mem-dump/cond-bp, profiler (`--profile` / `aksum prof`), self-hosting Stage 2 frontend (`tools/aksum_selfhost/`) | Workspace build, signed local registry install, LSP protocol tests for definition/hover/rename, profiler output verified |
+| **Phase 8: 10 Showcase Apps & Release** | All 10 showcase apps (`apps/`), benchmarks vs `gcc`, fuzzing harness, updated `dist/AKSUM/` installer + full verification | All C/Sanitizer/Stdlib/Apps/Web conformance suites 100% green |

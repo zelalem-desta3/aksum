@@ -1,0 +1,5 @@
+{
+  "name": "አክሱም (AKSUM) Compiler Workbench",
+  "description": "Web-based compiler and runtime playground for the AKSUM Ge'ez-script systems programming language.",
+  "requestFramePermissions": []
+}

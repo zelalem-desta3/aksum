@@ -1,0 +1,984 @@
+#define _POSIX_C_SOURCE 200809L
+#include "ast.h"
+#include "codegen_elf64.h"
+#include "diag.h"
+#include "ir.h"
+#include "lexer.h"
+#include "mem.h"
+#include "module.h"
+#include "parser.h"
+#include "pkg.h"
+#include "project.h"
+#include "runtime.h"
+#include "semantic.h"
+#include "sha256.h"
+#include "source.h"
+#include "toolchain.h"
+#include "utf8.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int g_tests_run = 0;
+static int g_tests_passed = 0;
+
+#define RUN_TEST(fn) do { \
+    g_tests_run++; \
+    printf("  [TEST] %s ... ", #fn); \
+    fflush(stdout); \
+    fn(); \
+    g_tests_passed++; \
+    printf("PASS\n"); \
+} while (0)
+
+typedef struct {
+    bool compiled;
+    int exit_code;
+    char stdout_buf[8192];
+    char stderr_buf[4096];
+    DiagList diags;
+} E2EResult;
+
+static void read_fd_into(int fd, char *buf, size_t buf_sz) {
+    size_t pos = 0;
+    while (pos + 1 < buf_sz) {
+        ssize_t n = read(fd, buf + pos, buf_sz - 1 - pos);
+        if (n > 0) pos += (size_t)n;
+        else if (n < 0 && errno == EINTR) continue;
+        else break;
+    }
+    buf[pos] = '\0';
+}
+
+static E2EResult compile_and_exec_source(const char *src, bool optimize) {
+    E2EResult res;
+    memset(&res, 0, sizeof(res));
+    diag_list_init(&res.diags);
+
+    TokenList tokens = {0};
+    char *norm_buf = NULL;
+    if (!lexer_tokenize(src, strlen(src), &tokens, &res.diags, &norm_buf) || diag_has_errors(&res.diags)) {
+        token_list_free(&tokens);
+        free(norm_buf);
+        return res;
+    }
+
+    ASTNode *program = parser_parse(&tokens, &res.diags);
+    if (!program || diag_has_errors(&res.diags)) {
+        ast_free(program);
+        token_list_free(&tokens);
+        free(norm_buf);
+        return res;
+    }
+
+    SemanticContext sctx = {0};
+    if (!semantic_analyze(program, &sctx, &res.diags) || diag_has_errors(&res.diags)) {
+        semantic_context_free(&sctx);
+        ast_free(program);
+        token_list_free(&tokens);
+        free(norm_buf);
+        return res;
+    }
+
+    IRModule *mod = ir_lower(program, &sctx, &res.diags);
+    if (!mod || diag_has_errors(&res.diags)) {
+        ir_module_free(mod);
+        semantic_context_free(&sctx);
+        ast_free(program);
+        token_list_free(&tokens);
+        free(norm_buf);
+        return res;
+    }
+
+    if (optimize) {
+        ir_optimize(mod, true, true);
+    }
+
+    if (!ir_verify(mod, &res.diags)) {
+        ir_module_free(mod);
+        semantic_context_free(&sctx);
+        ast_free(program);
+        token_list_free(&tokens);
+        free(norm_buf);
+        return res;
+    }
+
+    char tmp_dir[256] = {0};
+    if (!toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &res.diags)) {
+        ir_module_free(mod);
+        semantic_context_free(&sctx);
+        ast_free(program);
+        token_list_free(&tokens);
+        free(norm_buf);
+        return res;
+    }
+
+    char exe_path[512];
+    snprintf(exe_path, sizeof(exe_path), "%s/prog", tmp_dir);
+
+    bool ok = codegen_elf64_build_executable(mod, exe_path, &res.diags);
+    ir_module_free(mod);
+    semantic_context_free(&sctx);
+    ast_free(program);
+    token_list_free(&tokens);
+    free(norm_buf);
+
+    if (!ok) {
+        const char *cleanup[] = {exe_path};
+        toolchain_cleanup_temp_dir(tmp_dir, cleanup, 1);
+        return res;
+    }
+    res.compiled = true;
+
+    int out_pipe[2], err_pipe[2];
+    assert(pipe(out_pipe) == 0);
+    assert(pipe(err_pipe) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+        char *argv[] = {exe_path, NULL};
+        execv(exe_path, argv);
+        _exit(127);
+    }
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    read_fd_into(out_pipe[0], res.stdout_buf, sizeof(res.stdout_buf));
+    read_fd_into(err_pipe[0], res.stderr_buf, sizeof(res.stderr_buf));
+    close(out_pipe[0]);
+    close(err_pipe[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (WIFEXITED(status)) {
+        res.exit_code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        res.exit_code = 128 + WTERMSIG(status);
+    }
+
+    const char *cleanup[] = {exe_path};
+    toolchain_cleanup_temp_dir(tmp_dir, cleanup, 1);
+    return res;
+}
+
+static void test_utf8_and_normalization(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    char *norm = NULL;
+    size_t norm_len = 0;
+
+    /* Valid mixed ASCII + Ge'ez + NFD acute accent */
+    const char *nfd = "ለውጥ a\xCC\x81 = 5";
+    assert(utf8_validate_buffer(nfd, strlen(nfd), &diags));
+    norm = utf8_normalize_nfc(nfd, strlen(nfd), &norm_len);
+    assert(norm != NULL);
+    assert(!diag_has_errors(&diags));
+    assert(strstr(norm, "\xC3\xA1") != NULL); /* U+00E1 á */
+    free(norm);
+    diag_list_free(&diags);
+
+    /* Reject invalid overlong / surrogate UTF-8 */
+    diag_list_init(&diags);
+    const char bad_seq[] = {(char)0xED, (char)0xA0, (char)0x80, '\0'}; /* U+D800 surrogate */
+    assert(!utf8_validate_buffer(bad_seq, 3, &diags));
+    assert(diag_has_errors(&diags));
+    diag_list_free(&diags);
+
+    /* Ethiopic numerals */
+    assert(utf8_parse_ethiopic_numeral("፩", strlen("፩")) == 1);
+    assert(utf8_parse_ethiopic_numeral("፲", strlen("፲")) == 10);
+    assert(utf8_parse_ethiopic_numeral("፳፭", strlen("፳፭")) == 25);
+    assert(utf8_parse_ethiopic_numeral("፻", strlen("፻")) == 100);
+    assert(utf8_parse_ethiopic_numeral("፪፻፴፬", strlen("፪፻፴፬")) == 234);
+    assert(utf8_parse_ethiopic_numeral("፼", strlen("፼")) == 10000);
+}
+
+static void test_lexer_tokens_and_errors(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    TokenList tokens = {0};
+    char *norm = NULL;
+    const char *src = "ተግባር ዋና()፡ ኢ32 { ለውጥ ሀ = ፳፭። ተመለስ ሀ }";
+    assert(lexer_tokenize(src, strlen(src), &tokens, &diags, &norm));
+    assert(!diag_has_errors(&diags));
+    assert(tokens.items[0].type == TOKEN_KW_FUNC);
+    assert(strcmp(tokens.items[1].lexeme, "ዋና") == 0);
+    assert(tokens.items[1].column == 6);
+    bool found_25 = false;
+    for (size_t i = 0; i < tokens.count; i++) {
+        if (tokens.items[i].type == TOKEN_INTEGER && tokens.items[i].int_value == 25) {
+            found_25 = true;
+        }
+    }
+    assert(found_25);
+    token_list_free(&tokens);
+    free(norm);
+    diag_list_free(&diags);
+
+    /* Unterminated string fails cleanly */
+    diag_list_init(&diags);
+    memset(&tokens, 0, sizeof(tokens));
+    norm = NULL;
+    const char *bad = "ለውጥ x = \"unterminated";
+    assert(!lexer_tokenize(bad, strlen(bad), &tokens, &diags, &norm));
+    assert(diag_has_errors(&diags));
+    token_list_free(&tokens);
+    free(norm);
+    diag_list_free(&diags);
+}
+
+static void test_semantic_negative_cases(void) {
+    const char *bad_programs[] = {
+        "ተግባር ዋና(): ኢ32 { ቋሚ x = 10 x = 20 ተመለስ x }",
+        "ተግባር ዋና(): ኢ32 { ተመለስ missing_var }",
+        "ተግባር ዋና(): ኢ32 { ሰብስብ ተመለስ 0 }",
+        "ተግባር ዋና(): ኢ32 { ቀጥል ተመለስ 0 }",
+        "ተግባር f(a: ኢ32): ኢ32 { ተመለስ a } ተግባር ዋና(): ኢ32 { ተመለስ f(1, 2) }",
+        "ተግባር ዋና(): ኢ32 { ለውጥ x = 1 ለውጥ x = 2 ተመለስ x }",
+        "መዋቅር P { x: ኢ32 } ተግባር ዋና(): ኢ32 { ለውጥ p = P { x: 1 } ተመለስ p.nope }"
+    };
+    for (size_t i = 0; i < sizeof(bad_programs) / sizeof(bad_programs[0]); i++) {
+        E2EResult r = compile_and_exec_source(bad_programs[i], true);
+        assert(!r.compiled);
+        assert(diag_has_errors(&r.diags));
+        diag_list_free(&r.diags);
+    }
+}
+
+static void test_ir_verifier_and_optimizer(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    /* Constant folding folds 150 - 25 => 125 */
+    const char *src = "func main(): int { return 150 - 25; }";
+    TokenList tokens = {0};
+    char *norm = NULL;
+    assert(lexer_tokenize(src, strlen(src), &tokens, &diags, &norm));
+    ASTNode *prog = parser_parse(&tokens, &diags);
+    assert(prog && !diag_has_errors(&diags));
+    SemanticContext sctx = {0};
+    assert(semantic_analyze(prog, &sctx, &diags));
+    IRModule *mod = ir_lower(prog, &sctx, &diags);
+    assert(mod && ir_verify(mod, &diags));
+    ir_optimize(mod, true, true);
+    assert(ir_verify(mod, &diags));
+
+    bool found_125 = false;
+    for (size_t b = 0; b < mod->functions[0].block_count; b++) {
+        const IRBasicBlock *bb = &mod->functions[0].blocks[b];
+        for (size_t k = 0; k < bb->inst_count; k++) {
+            if (bb->insts[k].opcode == IR_RET &&
+                bb->insts[k].src1.kind == OP_IMM_I64 &&
+                bb->insts[k].src1.as.imm_i64 == 125) {
+                found_125 = true;
+            }
+        }
+    }
+    /* Note: return materializes into a temp in ir.c, so check IR_MOV or IR_RET holding 125 */
+    for (size_t b = 0; b < mod->functions[0].block_count && !found_125; b++) {
+        const IRBasicBlock *bb = &mod->functions[0].blocks[b];
+        for (size_t k = 0; k < bb->inst_count; k++) {
+            if (bb->insts[k].opcode == IR_MOV &&
+                bb->insts[k].src1.kind == OP_IMM_I64 &&
+                bb->insts[k].src1.as.imm_i64 == 125) {
+                found_125 = true;
+            }
+        }
+    }
+    assert(found_125);
+
+    ir_module_free(mod);
+    semantic_context_free(&sctx);
+    ast_free(prog);
+    token_list_free(&tokens);
+    free(norm);
+    diag_list_free(&diags);
+}
+
+static void test_e2e_samples_and_core_features(void) {
+    /* 1. Ge'ez Fibonacci + stdout */
+    {
+        const char *src =
+            "ተግባር ፊቦ(n: ኢ32): ኢ32 {\n"
+            "  ከሆነ n <= 1 { ተመለስ n } ሌላ { ተመለስ ፊቦ(n - 1) + ፊቦ(n - 2) }\n"
+            "}\n"
+            "ተግባር ዋና(): ኢ32 {\n"
+            "  ለውጥ ውጤት = ፊቦ(8)\n"
+            "  አትም(\"Fibonacci(8) =\", ውጤት)\n"
+            "  ተመለስ ውጤት\n"
+            "}\n";
+        E2EResult r = compile_and_exec_source(src, true);
+        assert(r.compiled);
+        assert(r.exit_code == 21);
+        assert(strcmp(r.stdout_buf, "Fibonacci(8) = 21\n") == 0);
+        diag_list_free(&r.diags);
+    }
+
+    /* 2. Structs, Arrays, Enums, Loops, Switch, Defer (LIFO), Bitwise */
+    {
+        const char *src =
+            "መረጃ ቀለም { ቀይ, አረንጓዴ, ሰማያዊ }\n"
+            "መዋቅር ሳጥን { ስፋት: ኢ32, ቁመት: ኢ32 }\n"
+            "ተግባር ዋና(): ኢ32 {\n"
+            "  አስተናግድ አትም(\"defer-1\")\n"
+            "  አስተናግድ አትም(\"defer-2\")\n"
+            "  ለውጥ ሳ = ሳጥን { ስፋት: 3, ቁመት: 4 }\n"
+            "  ሳ.ስፋት = 5\n"
+            "  ለውጥ ድርድር = [10, 20, 30]\n"
+            "  ድርድር[1] += 5\n"
+            "  ለውጥ ድምር = ሳ.ስፋት * ሳ.ቁመት + ቀለም.ሰማያዊ\n"
+            "  ለ (ለውጥ i = 0; i < ርዝመት(ድርድር); i += 1) { ድምር += ድርድር[i] }\n"
+            "  ለ x ውስጥ 1..=3 { ድምር += x }\n"
+            "  ወደ (1 << 2) { ጉዳይ 4: ድምር += (7 & 3) ነባሪ: ድምር = 0 }\n"
+            "  ተመለስ ድምር\n"
+            "}\n";
+        E2EResult r = compile_and_exec_source(src, true);
+        assert(r.compiled);
+        assert(r.exit_code == 96);
+        assert(strcmp(r.stdout_buf, "defer-2\ndefer-1\n") == 0);
+        diag_list_free(&r.diags);
+    }
+}
+
+static void test_e2e_floats_strings_geez_and_many_args(void) {
+    /* Floats, UTF-8 strings, Ge'ez numerals, >6 ABI stack args, switch on strings */
+    const char *src =
+        "ተግባር ድምር8(a: ኢ32, b: ኢ32, c: ኢ32, d: ኢ32, e: ኢ32, f: ኢ32, g: ኢ32, h: ኢ32): ኢ32 {\n"
+        "  ተመለስ a + b + c + d + e + f + g + h\n"
+        "}\n"
+        "ተግባር ዋና(): ኢ32 {\n"
+        "  ለውጥ f: ነጥብ = 3.5 * 2.0 + 1.25\n"
+        "  ለውጥ s = \"ሰላም\"\n"
+        "  ለውጥ msg = s + \"-\" + 42\n"
+        "  አትም(f, ርዝመት(s), s[1], msg, ወደ_ግዕዝ_ቁጥር(234))\n"
+        "  ወደ msg {\n"
+        "    ጉዳይ \"ሰላም-42\":\n"
+        "      አትም(\"matched\")\n"
+        "    ነባሪ:\n"
+        "      አትም(\"missed\")\n"
+        "  }\n"
+        "  ከሆነ (f > 8.0 && !(f < 0.0)) {\n"
+        "    ተመለስ ድምር8(1, 2, 3, 4, 5, 6, 7, 8)\n"
+        "  }\n"
+        "  ተመለስ 0\n"
+        "}\n";
+    E2EResult r = compile_and_exec_source(src, true);
+    assert(r.compiled);
+    assert(r.exit_code == 36);
+    assert(strcmp(r.stdout_buf, "8.25 3 ላ ሰላም-42 ፪፻፴፬\nmatched\n") == 0);
+    diag_list_free(&r.diags);
+}
+
+static void test_e2e_file_io_and_array_push(void) {
+    const char *tmp_file = "/tmp/aksum_c_test_io.txt";
+    unlink(tmp_file);
+    const char *src =
+        "ተግባር ዋና(): ኢ32 {\n"
+        "  ለውጥ arr = [10, 20]\n"
+        "  push(arr, 30)\n"
+        "  ለውጥ ok = file_write(\"/tmp/aksum_c_test_io.txt\", \"አክሱም-IO\")\n"
+        "  ለውጥ content = file_read(\"/tmp/aksum_c_test_io.txt\")\n"
+        "  አትም(arr, ok, content)\n"
+        "  ተመለስ ርዝመት(arr) + ርዝመት(content)\n"
+        "}\n";
+    E2EResult r = compile_and_exec_source(src, false);
+    unlink(tmp_file);
+    assert(r.compiled);
+    assert(r.exit_code == 10); /* 3 + 7 ("አክሱም-IO" has 7 codepoints) */
+    assert(strcmp(r.stdout_buf, "[10, 20, 30] 1 አክሱም-IO\n") == 0);
+    diag_list_free(&r.diags);
+}
+
+static void test_runtime_safety_traps(void) {
+    /* Division by zero (unoptimized so runtime trap executes) */
+    {
+        E2EResult r = compile_and_exec_source("ተግባር ዋና(): ኢ32 { ለውጥ z = 0 ተመለስ 10 / z }", false);
+        assert(r.compiled);
+        assert(r.exit_code != 0);
+        assert(strstr(r.stderr_buf, "Division by zero") != NULL);
+        diag_list_free(&r.diags);
+    }
+
+    /* Array out-of-bounds access */
+    {
+        E2EResult r = compile_and_exec_source("ተግባር ዋና(): ኢ32 { ለውጥ a = [1, 2] ተመለስ a[5] }", true);
+        assert(r.compiled);
+        assert(r.exit_code != 0);
+        assert(strstr(r.stderr_buf, "out of bounds") != NULL);
+        diag_list_free(&r.diags);
+    }
+}
+
+static void test_fuzz_and_stress_boundaries(void) {
+    /* 1. Deeply nested expression (80 parens) */
+    char expr_prog[4096];
+    size_t p = 0;
+    p += (size_t)snprintf(expr_prog + p, sizeof(expr_prog) - p, "ተግባር ዋና(): ኢ32 { ተመለስ ");
+    for (int i = 0; i < 80; i++) p += (size_t)snprintf(expr_prog + p, sizeof(expr_prog) - p, "(");
+    p += (size_t)snprintf(expr_prog + p, sizeof(expr_prog) - p, "40 + 2");
+    for (int i = 0; i < 80; i++) p += (size_t)snprintf(expr_prog + p, sizeof(expr_prog) - p, ")");
+    snprintf(expr_prog + p, sizeof(expr_prog) - p, " }");
+    E2EResult r1 = compile_and_exec_source(expr_prog, true);
+    assert(r1.compiled);
+    assert(r1.exit_code == 42);
+    diag_list_free(&r1.diags);
+
+    /* 2. Integer boundary + loop stress */
+    const char *stress =
+        "ተግባር ዋና(): ኢ32 {\n"
+        "  ለውጥ big = 9223372036854775807\n"
+        "  ለውጥ sum = 0\n"
+        "  ለ i ውስጥ 1..=1000 { sum += 1 }\n"
+        "  ከሆነ big > 0 { ተመለስ sum % 256 }\n"
+        "  ተመለስ 0\n"
+        "}\n";
+    E2EResult r2 = compile_and_exec_source(stress, true);
+    assert(r2.compiled);
+    assert(r2.exit_code == 232); /* 1000 % 256 == 232 */
+    diag_list_free(&r2.diags);
+
+    /* 3. Adversarial malformed inputs must fail gracefully without crashing */
+    const char *fuzz_inputs[] = {
+        "",
+        "   \n\t  ",
+        "{{{(((",
+        "ተግባር ዋና() { ተግባር nested() {} }",
+        "0xGGGG",
+        "999999999999999999999999999999999999999999",
+        "\xFF\xFE\xFD"
+    };
+    for (size_t i = 0; i < sizeof(fuzz_inputs) / sizeof(fuzz_inputs[0]); i++) {
+        E2EResult rf = compile_and_exec_source(fuzz_inputs[i], true);
+        /* Just assert no crash / clean return */
+        (void)rf.compiled;
+        diag_list_free(&rf.diags);
+    }
+}
+
+static void test_runtime_direct_unit(void) {
+    aksum_rt_init();
+    assert(strcmp(aksum_rt_to_geez_num(1), "፩") == 0);
+    assert(strcmp(aksum_rt_to_geez_num(42), "፵፪") == 0);
+    assert(strcmp(aksum_rt_to_geez_num(100), "፻") == 0);
+    assert(strcmp(aksum_rt_to_geez_num(234), "፪፻፴፬") == 0);
+    assert(aksum_rt_str_len("አክሱም") == 4);
+    assert(strcmp(aksum_rt_str_char_at("አክሱም", 2), "ሱ") == 0);
+    assert(aksum_rt_abs(-77) == 77);
+    assert(aksum_rt_min(3, 9) == 3);
+    assert(aksum_rt_max(3, 9) == 9);
+    aksum_rt_shutdown();
+}
+
+static void write_text_file(const char *path, const char *content) {
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    fwrite(content, 1, strlen(content), f);
+    fclose(f);
+}
+
+static void test_module_imports_and_cycles(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+
+    char p_base[512], p_left[512], p_right[512], p_main[512], p_exe[512];
+    snprintf(p_base, sizeof(p_base), "%s/base.ak", tmp_dir);
+    snprintf(p_left, sizeof(p_left), "%s/left.ak", tmp_dir);
+    snprintf(p_right, sizeof(p_right), "%s/right.ak", tmp_dir);
+    snprintf(p_main, sizeof(p_main), "%s/main.ak", tmp_dir);
+    snprintf(p_exe, sizeof(p_exe), "%s/mod_app", tmp_dir);
+
+    write_text_file(p_base, "func base_val(x: int): int { return x + 10; }\n");
+    write_text_file(p_left, "import \"base\";\nfunc left_fn(x: int): int { return base_val(x) * 2; }\n");
+    write_text_file(p_right, "import \"base\";\nfunc right_fn(x: int): int { return base_val(x) + 5; }\n");
+    write_text_file(p_main,
+        "import \"left\";\n"
+        "import \"right\";\n"
+        "func main(): int {\n"
+        "  var a = left_fn(5);\n"
+        "  var b = right_fn(5);\n"
+        "  println(a, b);\n"
+        "  return a + b;\n"
+        "}\n");
+
+    ModuleSearchConfig mcfg = {0};
+    mcfg.project_root = tmp_dir;
+    ASTNode *prog = module_load_program(p_main, &mcfg, &diags);
+    assert(prog != NULL && !diag_has_errors(&diags));
+
+    SemanticContext sctx = {0};
+    assert(semantic_analyze(prog, &sctx, &diags) && !diag_has_errors(&diags));
+    IRModule *mod = ir_lower(prog, &sctx, &diags);
+    assert(mod != NULL);
+    ir_optimize_level(mod, 2, false);
+    assert(ir_verify(mod, &diags));
+    assert(codegen_elf64_build_executable(mod, p_exe, &diags));
+
+    int exit_code = 0;
+    assert(toolchain_run_binary(p_exe, &exit_code, &diags));
+    assert(exit_code == 50); /* left_fn(5)=30, right_fn(5)=20 -> 50 */
+
+    ir_module_free(mod);
+    semantic_context_free(&sctx);
+    ast_free(prog);
+    diag_list_free(&diags);
+
+    /* Circular import detection */
+    diag_list_init(&diags);
+    char p_ca[512], p_cb[512];
+    snprintf(p_ca, sizeof(p_ca), "%s/cyc_a.ak", tmp_dir);
+    snprintf(p_cb, sizeof(p_cb), "%s/cyc_b.ak", tmp_dir);
+    write_text_file(p_ca, "import \"cyc_b\";\nfunc fa(): int { return 1; }\n");
+    write_text_file(p_cb, "import \"cyc_a\";\nfunc main(): int { return 0; }\n");
+    ASTNode *cprog = module_load_program(p_ca, &mcfg, &diags);
+    assert(cprog == NULL);
+    assert(diag_has_errors(&diags));
+    diag_list_free(&diags);
+
+    const char *cleanup[] = {p_base, p_left, p_right, p_main, p_exe, p_ca, p_cb};
+    toolchain_cleanup_temp_dir(tmp_dir, cleanup, 7);
+}
+
+static void test_optimization_levels(void) {
+    const char *src =
+        "func calc(a: int, b: int): int {\n"
+        "  var x = a * 8;\n"
+        "  var y = x + 0;\n"
+        "  var z = y * 1;\n"
+        "  var c1 = (a + b) * (a + b);\n"
+        "  var c2 = (a + b) * (a + b);\n"
+        "  if (2 + 3 == 5) { return z + c1 + c2; }\n"
+        "  return 0;\n"
+        "}\n"
+        "func main(): int {\n"
+        "  return calc(3, 2);\n" /* 3*8 + 25 + 25 = 74 */
+        "}\n";
+
+    int levels[] = {0, 1, 2, 3, 2};
+    bool sizes[] = {false, false, false, false, true};
+    for (size_t i = 0; i < 5; i++) {
+        DiagList diags;
+        diag_list_init(&diags);
+        TokenList tokens = {0};
+        char *norm = NULL;
+        assert(lexer_tokenize(src, strlen(src), &tokens, &diags, &norm));
+        ASTNode *prog = parser_parse(&tokens, &diags);
+        assert(prog && !diag_has_errors(&diags));
+        SemanticContext sctx = {0};
+        assert(semantic_analyze(prog, &sctx, &diags));
+        IRModule *mod = ir_lower(prog, &sctx, &diags);
+        assert(mod != NULL);
+        ir_optimize_level(mod, levels[i], sizes[i]);
+        assert(ir_verify(mod, &diags));
+
+        char tmp_dir[256] = {0};
+        assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+        char exe_path[512];
+        snprintf(exe_path, sizeof(exe_path), "%s/opt_%zu", tmp_dir, i);
+        assert(codegen_elf64_build_executable(mod, exe_path, &diags));
+        int code = 0;
+        assert(toolchain_run_binary(exe_path, &code, &diags));
+        assert(code == 74);
+
+        const char *cleanup[] = {exe_path};
+        toolchain_cleanup_temp_dir(tmp_dir, cleanup, 1);
+        ir_module_free(mod);
+        semantic_context_free(&sctx);
+        ast_free(prog);
+        token_list_free(&tokens);
+        free(norm);
+        diag_list_free(&diags);
+    }
+}
+
+static void test_intrinsics_syscall_mem_float_and_threads(void) {
+    const char *src =
+        "func worker(arg: int): int {\n"
+        "  var i = 0;\n"
+        "  while (i < 500) {\n"
+        "    __ak_atomic_add(arg, 1);\n"
+        "    var s = \"th-\" + __ak_i_to_str(i);\n"
+        "    var bl = __ak_str_byte_len(s);\n"
+        "    if (bl < 3) { return 1; }\n"
+        "    i += 1;\n"
+        "  }\n"
+        "  return 7;\n"
+        "}\n"
+        "func main(): int {\n"
+        "  var pid = __ak_syscall6(39, 0, 0, 0, 0, 0, 0);\n"
+        "  if (pid <= 0) { return 10; }\n"
+        "  var buf = __ak_alloc(32);\n"
+        "  __ak_mem_write64(buf, 0, 0);\n"
+        "  __ak_mem_write8(buf, 16, 65);\n"
+        "  __ak_mem_write8(buf, 17, 75);\n"
+        "  __ak_mem_write8(buf, 18, 0);\n"
+        "  var s = __ak_ptr_to_str(buf + 16);\n"
+        "  var p = __ak_str_ptr(s);\n"
+        "  if (__ak_mem_read8(p, 0) != 65 || __ak_str_byte_len(s) != 2) { return 11; }\n"
+        "  var rt = __ak_f_to_i(__ak_sqrt(__ak_i_to_f(144)));\n"
+        "  var fstr = __ak_f_to_str(3.5);\n"
+        "  var t1 = __ak_thread_spawn(worker, buf);\n"
+        "  var t2 = __ak_thread_spawn(worker, buf);\n"
+        "  var t3 = __ak_thread_spawn(worker, buf);\n"
+        "  var t4 = __ak_thread_spawn(worker, buf);\n"
+        "  var r1 = __ak_thread_join(t1);\n"
+        "  var r2 = __ak_thread_join(t2);\n"
+        "  var r3 = __ak_thread_join(t3);\n"
+        "  var r4 = __ak_thread_join(t4);\n"
+        "  var total = __ak_atomic_load(buf);\n"
+        "  var cas_ok = __ak_atomic_cas(buf, 2000, 42);\n"
+        "  var final_v = __ak_atomic_load(buf);\n"
+        "  println(s, rt, fstr, total, cas_ok, final_v, r1 + r2 + r3 + r4);\n"
+        "  __ak_free(buf);\n"
+        "  if (total != 2000 || cas_ok != 1 || r1 + r2 + r3 + r4 != 28) { return 12; }\n"
+        "  return rt + final_v;\n" /* 12 + 42 = 54 */
+        "}\n";
+
+    E2EResult r = compile_and_exec_source(src, true);
+    assert(r.compiled);
+    assert(r.exit_code == 54);
+    assert(strcmp(r.stdout_buf, "AK 12 3.5 2000 1 42 28\n") == 0);
+    diag_list_free(&r.diags);
+}
+
+static void test_sha256_manifest_cache_and_pkg_security(void) {
+    /* 1. NIST FIPS 180-4 SHA-256 test vectors */
+    char hex[65];
+    aksum_sha256_hex((const uint8_t *)"", 0, hex);
+    assert(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+    aksum_sha256_hex((const uint8_t *)"abc", 3, hex);
+    assert(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+
+    /* 2. Manifest save/load + incremental cache */
+    char toml_p[512], entry_p[512], out_p[512], src_dir[512];
+    snprintf(src_dir, sizeof(src_dir), "%s/src", tmp_dir);
+    assert(project_mkdir_p(src_dir));
+    snprintf(toml_p, sizeof(toml_p), "%s/aksum.toml", tmp_dir);
+    snprintf(entry_p, sizeof(entry_p), "%s/src/main.ak", tmp_dir);
+    snprintf(out_p, sizeof(out_p), "%s/app_bin", tmp_dir);
+
+    AksumManifest m = {0};
+    m.name = ak_strdup("demo");
+    m.version = ak_strdup("1.2.3");
+    m.entry = ak_strdup("src/main.ak");
+    m.lib_entry = ak_strdup("src/lib.ak");
+    m.description = ak_strdup("test");
+    m.license = ak_strdup("MIT");
+    m.opt_level = 2;
+    m.target = ak_strdup("x86_64-linux");
+    m.test_dir = ak_strdup("tests");
+    manifest_set_dep(&m, "mathlib", "0.1.0", "../mathlib", "deadbeef");
+    assert(manifest_save(toml_p, &m, &diags));
+    manifest_free(&m);
+
+    AksumManifest loaded = {0};
+    assert(manifest_load(toml_p, &loaded, &diags));
+    assert(strcmp(loaded.name, "demo") == 0);
+    assert(strcmp(loaded.version, "1.2.3") == 0);
+    assert(loaded.dep_count == 1);
+    assert(strcmp(loaded.deps[0].name, "mathlib") == 0);
+    assert(manifest_remove_dep(&loaded, "mathlib"));
+    assert(loaded.dep_count == 0);
+    manifest_free(&loaded);
+
+    write_text_file(entry_p, "func main(): int { return 0; }\n");
+    write_text_file(out_p, "dummy_exe");
+    assert(!project_cache_is_fresh(tmp_dir, entry_p, out_p, 2, false));
+    project_cache_record(tmp_dir, entry_p, out_p, 2, false);
+    assert(project_cache_is_fresh(tmp_dir, entry_p, out_p, 2, false));
+    assert(!project_cache_is_fresh(tmp_dir, entry_p, out_p, 0, false));
+
+    /* 3. Craft malicious ustar archive containing '../evil.txt' and verify CLI rejects it */
+    char evil_tar[512], consumer_dir[512];
+    snprintf(evil_tar, sizeof(evil_tar), "%s/evil.akpkg", tmp_dir);
+    snprintf(consumer_dir, sizeof(consumer_dir), "%s/consumer", tmp_dir);
+    assert(project_mkdir_p(consumer_dir));
+    {
+        uint8_t hdr[512];
+        memset(hdr, 0, sizeof(hdr));
+        snprintf((char *)hdr, 100, "../evil.txt");
+        memcpy(hdr + 100, "0000644\0", 8);
+        memcpy(hdr + 108, "0000000\0", 8);
+        memcpy(hdr + 116, "0000000\0", 8);
+        memcpy(hdr + 124, "00000000004\0", 12);
+        memcpy(hdr + 136, "00000000000\0", 12);
+        memset(hdr + 148, ' ', 8);
+        hdr[156] = '0';
+        memcpy(hdr + 257, "ustar", 6);
+        memcpy(hdr + 263, "00", 2);
+        unsigned int sum = 0;
+        for (size_t k = 0; k < 512; k++) sum += hdr[k];
+        snprintf((char *)hdr + 148, 7, "%06o", sum);
+        hdr[154] = '\0';
+        hdr[155] = ' ';
+
+        uint8_t data[512];
+        memset(data, 0, sizeof(data));
+        memcpy(data, "pwn\n", 4);
+        uint8_t zero[1024];
+        memset(zero, 0, sizeof(zero));
+
+        FILE *tf = fopen(evil_tar, "wb");
+        assert(tf != NULL);
+        fwrite(hdr, 1, 512, tf);
+        fwrite(data, 1, 512, tf);
+        fwrite(zero, 1, 1024, tf);
+        fclose(tf);
+    }
+
+    char evil_out[512];
+    snprintf(evil_out, sizeof(evil_out), "%s/evil.txt", tmp_dir);
+    unlink(evil_out);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        assert(chdir(consumer_dir) == 0);
+        char c_toml[1024];
+        snprintf(c_toml, sizeof(c_toml), "%s/aksum.toml", consumer_dir);
+        write_text_file(c_toml, "[package]\nname=\"c\"\nversion=\"0.1.0\"\n");
+        char *args[] = {"./build/aksum", "pkg", "add", evil_tar, NULL};
+        /* Redirect stderr to /dev/null in child test */
+        FILE *dn = freopen("/dev/null", "w", stderr);
+        (void)dn;
+        _exit(pkg_cmd_dispatch(4, args));
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    assert(WIFEXITED(st) && WEXITSTATUS(st) != 0);
+    assert(access(evil_out, F_OK) != 0); /* Traversal blocked! */
+
+    assert(project_rm_rf(tmp_dir));
+    diag_list_free(&diags);
+}
+
+static void test_v2_types_casts_tuples_arrays(void) {
+    const char *src =
+        "func main() -> i32 {\n"
+        "  var a: i8 = 120 as i8\n"
+        "  var b: i8 = 20 as i8\n"
+        "  var wrap_i8: i8 = a + b\n"
+        "  var ua: u8 = 250 as u8\n"
+        "  var ub: u8 = 10 as u8\n"
+        "  var wrap_u8: u8 = ua + ub\n"
+        "  var big_u: u64 = 18446744073709551610 as u64\n"
+        "  var small_u: u64 = 5 as u64\n"
+        "  var u_cmp: bool = big_u > small_u\n"
+        "  var f1: f32 = 2.5 as f32\n"
+        "  var f2: f32 = f1 * (3.0 as f32)\n"
+        "  var fi: i32 = f2 as i32\n"
+        "  const tup = (10, \"ok\", true)\n"
+        "  const (tx, ty, tz) = tup\n"
+        "  var rep_small = [7; 5]\n"
+        "  var rep_big = [3; 40]\n"
+        "  println(wrap_i8, wrap_u8, u_cmp, f2, fi, tup.0, ty, tz, len(rep_small), rep_big[39])\n"
+        "  return (fi + (wrap_u8 as i32) + (tx as i32) + (len(rep_big) as i32) - (wrap_i8 as i32)) as i32\n"
+        "}\n";
+    E2EResult r = compile_and_exec_source(src, true);
+    assert(r.compiled);
+    /* 7 + 4 + 10 + 40 - (-116) = 177 */
+    assert(r.exit_code == 177);
+    assert(strcmp(r.stdout_buf, "-116 4 true 7.5 7 10 ok true 5 3\n") == 0);
+    diag_list_free(&r.diags);
+}
+
+static void test_v2_enums_option_result_and_match(void) {
+    {
+        const char *src =
+            "enum Shape {\n"
+            "  Circle(i64),\n"
+            "  Rect(i64, i64),\n"
+            "  Empty\n"
+            "}\n"
+            "func area_score(s: Shape) -> i64 {\n"
+            "  return match s {\n"
+            "    Shape::Circle(r) if r > 5 => r * r,\n"
+            "    Shape::Circle(r) => r + 10,\n"
+            "    Shape::Rect(w, h) => w * h,\n"
+            "    Shape::Empty => 0,\n"
+            "  }\n"
+            "}\n"
+            "func classify_n(n: i64) -> i64 {\n"
+            "  return match n {\n"
+            "    0 => 100,\n"
+            "    1..=5 => 200,\n"
+            "    _ => 300,\n"
+            "  }\n"
+            "}\n"
+            "func find_pos(x: i64) -> Option<i64> {\n"
+            "  if x > 0 { return Option<i64>::Some(x * 2) }\n"
+            "  return Option<i64>::None\n"
+            "}\n"
+            "func safe_div(a: i64, b: i64) -> Result<i64, string> {\n"
+            "  if b == 0 { return Result<i64, string>::Err(\"zero\") }\n"
+            "  return Result<i64, string>::Ok(a / b)\n"
+            "}\n"
+            "func main() -> i32 {\n"
+            "  var s1 = area_score(Shape::Circle(6))\n"
+            "  var s2 = area_score(Shape::Circle(3))\n"
+            "  var s3 = area_score(Shape::Rect(4, 5))\n"
+            "  var s4 = area_score(Shape::Empty)\n"
+            "  var c1 = classify_n(3)\n"
+            "  var o1 = find_pos(7)\n"
+            "  var o2 = find_pos(-1)\n"
+            "  var r1 = safe_div(20, 4)\n"
+            "  var r2 = safe_div(20, 0)\n"
+            "  var pt = (2, 8)\n"
+            "  var pm = match pt { (2, y) => y, _ => 0 }\n"
+            "  println(s1, s2, s3, s4, c1, o1.is_some(), o1.unwrap(), o2.is_none(), o2.unwrap_or(99), r1.is_ok(), r1.unwrap_or(0), r2.is_err(), r2.unwrap_or(-1), pm)\n"
+            "  return (s1 + s2 + s3 + s4 + o1.unwrap() + r1.unwrap_or(0) + pm) as i32\n"
+            "}\n";
+        E2EResult r = compile_and_exec_source(src, true);
+        assert(r.compiled);
+        /* 36 + 13 + 20 + 0 + 14 + 5 + 8 = 96 */
+        assert(r.exit_code == 96);
+        assert(strcmp(r.stdout_buf, "36 13 20 0 200 true 14 true 99 true 5 true -1 8\n") == 0);
+        diag_list_free(&r.diags);
+    }
+
+    /* Non-exhaustive match must be rejected */
+    {
+        const char *bad =
+            "enum Color { Red, Green, Blue }\n"
+            "func main() -> i32 {\n"
+            "  var c = Color::Red\n"
+            "  return match c { Color::Red => 1, Color::Green => 2 }\n"
+            "}\n";
+        E2EResult r = compile_and_exec_source(bad, false);
+        assert(!r.compiled);
+        assert(diag_has_errors(&r.diags));
+        diag_list_free(&r.diags);
+    }
+}
+
+static void test_v2_generics_traits_defaults_overloading_const(void) {
+    {
+        const char *src =
+            "trait Measurable {\n"
+            "  func score(self) -> i64\n"
+            "}\n"
+            "struct Item {\n"
+            "  val: i64\n"
+            "}\n"
+            "impl Measurable for Item {\n"
+            "  func score(self) -> i64 { return self.val * 2 }\n"
+            "}\n"
+            "struct Box<T> {\n"
+            "  inner: T\n"
+            "}\n"
+            "impl<T> Box<T> {\n"
+            "  func get(self) -> T { return self.inner }\n"
+            "}\n"
+            "func measure_twice<T: Measurable>(x: T) -> i64 {\n"
+            "  return x.score() * 2\n"
+            "}\n"
+            "func pick<T>(flag: bool, a: T, b: T) -> T {\n"
+            "  if flag { return a }\n"
+            "  return b\n"
+            "}\n"
+            "func combine(x: i64, y: i64 = 10) -> i64 { return x + y }\n"
+            "func combine(x: string, y: string) -> string { return x + y }\n"
+            "const func arr_size() -> i64 { return 6 }\n"
+            "func main() -> i32 {\n"
+            "  var it = Item { val: 7 }\n"
+            "  var bx = Box<i64> { inner: 33 }\n"
+            "  var m = measure_twice<Item>(it)\n"
+            "  var p = pick<i64>(false, 1, 9)\n"
+            "  var d1 = combine(5)\n"
+            "  var d2 = combine(5, 3)\n"
+            "  var ds = combine(\"hi-\", \"2.0\")\n"
+            "  var buf = [11; arr_size()]\n"
+            "  println(bx.get(), m, p, d1, d2, ds, len(buf))\n"
+            "  return (bx.get() + m + p + d1 + d2 + len(buf)) as i32\n"
+            "}\n";
+        E2EResult r = compile_and_exec_source(src, true);
+        assert(r.compiled);
+        /* 33 + 28 + 9 + 15 + 8 + 6 = 99 */
+        assert(r.exit_code == 99);
+        assert(strcmp(r.stdout_buf, "33 28 9 15 8 hi-2.0 6\n") == 0);
+        diag_list_free(&r.diags);
+    }
+
+    /* Trait bound violation must be rejected */
+    {
+        const char *bad =
+            "trait Measurable { func score(self) -> i64 }\n"
+            "struct Plain { x: i64 }\n"
+            "func run_m<T: Measurable>(v: T) -> i64 { return v.score() }\n"
+            "func main() -> i32 {\n"
+            "  var p = Plain { x: 1 }\n"
+            "  return run_m<Plain>(p) as i32\n"
+            "}\n";
+        E2EResult r = compile_and_exec_source(bad, false);
+        assert(!r.compiled);
+        assert(diag_has_errors(&r.diags));
+        diag_list_free(&r.diags);
+    }
+}
+
+static void test_v2_closures_and_fn_pointers(void) {
+    const char *src =
+        "func apply_twice(f: fn(i64) -> i64, v: i64) -> i64 {\n"
+        "  return f(f(v))\n"
+        "}\n"
+        "func inc3(x: i64) -> i64 {\n"
+        "  return x + 3\n"
+        "}\n"
+        "func main() -> i32 {\n"
+        "  const factor = 2\n"
+        "  const offset = 5\n"
+        "  var f1 = |x: i64| -> i64 { return x * factor + offset }\n"
+        "  var a = f1(4)\n"
+        "  var b = apply_twice(f1, 3)\n"
+        "  var c = apply_twice(inc3, 10)\n"
+        "  println(a, b, c)\n"
+        "  return (a + b + c) as i32\n"
+        "}\n";
+    E2EResult r = compile_and_exec_source(src, true);
+    assert(r.compiled);
+    /* a = 4*2+5 = 13; b = f1(3*2+5)=f1(11)=27; c = 10+3+3 = 16; total = 56 */
+    assert(r.exit_code == 56);
+    assert(strcmp(r.stdout_buf, "13 27 16\n") == 0);
+    diag_list_free(&r.diags);
+}
+
+int main(void) {
+    printf("Running AKSUM C Compiler Test Suite:\n");
+    RUN_TEST(test_utf8_and_normalization);
+    RUN_TEST(test_lexer_tokens_and_errors);
+    RUN_TEST(test_semantic_negative_cases);
+    RUN_TEST(test_ir_verifier_and_optimizer);
+    RUN_TEST(test_e2e_samples_and_core_features);
+    RUN_TEST(test_e2e_floats_strings_geez_and_many_args);
+    RUN_TEST(test_e2e_file_io_and_array_push);
+    RUN_TEST(test_runtime_safety_traps);
+    RUN_TEST(test_fuzz_and_stress_boundaries);
+    RUN_TEST(test_runtime_direct_unit);
+    RUN_TEST(test_module_imports_and_cycles);
+    RUN_TEST(test_optimization_levels);
+    RUN_TEST(test_intrinsics_syscall_mem_float_and_threads);
+    RUN_TEST(test_sha256_manifest_cache_and_pkg_security);
+    RUN_TEST(test_v2_types_casts_tuples_arrays);
+    RUN_TEST(test_v2_enums_option_result_and_match);
+    RUN_TEST(test_v2_generics_traits_defaults_overloading_const);
+    RUN_TEST(test_v2_closures_and_fn_pointers);
+    printf("All %d/%d C compiler tests passed.\n", g_tests_passed, g_tests_run);
+    return 0;
+}

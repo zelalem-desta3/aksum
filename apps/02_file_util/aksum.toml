@@ -1,0 +1,15 @@
+[package]
+name = "fileutil"
+version = "1.0.0"
+entry = "src/main.ak"
+description = "AKSUM Native File and Directory Utility"
+license = "MIT"
+
+[build]
+opt_level = 2
+target = "x86_64-linux"
+
+[test]
+dir = "tests"
+
+[dependencies]

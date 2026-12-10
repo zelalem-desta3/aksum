@@ -1,0 +1,59 @@
+#ifndef AKSUM_PROJECT_H
+#define AKSUM_PROJECT_H
+
+#include "diag.h"
+#include <stdbool.h>
+#include <stddef.h>
+
+typedef struct {
+    char *name;
+    char *version;
+    char *path;
+    char *sha256;
+} AksumDep;
+
+typedef struct {
+    char *name;
+    char *version;
+    char *entry;
+    char *lib_entry;
+    char *description;
+    char *license;
+    int opt_level;
+    bool opt_size;
+    char *target;
+    char *test_dir;
+    AksumDep *deps;
+    size_t dep_count;
+} AksumManifest;
+
+bool manifest_load(const char *toml_path, AksumManifest *out, DiagList *diags);
+bool manifest_save(const char *toml_path, const AksumManifest *m, DiagList *diags);
+void manifest_free(AksumManifest *m);
+void manifest_set_dep(AksumManifest *m, const char *name, const char *version, const char *path, const char *sha256);
+bool manifest_remove_dep(AksumManifest *m, const char *name);
+
+bool project_mkdir_p(const char *path);
+bool project_rm_rf(const char *path);
+
+int project_cmd_new(const char *name);
+int project_cmd_init(const char *dir);
+int project_cmd_clean(const char *dir);
+bool project_cache_is_fresh(const char *project_root,
+                            const char *entry_path,
+                            const char *output_path,
+                            int opt_level,
+                            bool opt_size);
+void project_cache_record(const char *project_root,
+                          const char *entry_path,
+                          const char *output_path,
+                          int opt_level,
+                          bool opt_size);
+
+int project_cmd_test(const char *target_path,
+                     const char *std_dir,
+                     const char *const *extra_dirs,
+                     size_t extra_dir_count,
+                     int opt_level);
+
+#endif

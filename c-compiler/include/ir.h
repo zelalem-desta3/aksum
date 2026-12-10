@@ -1,0 +1,176 @@
+#ifndef AKSUM_IR_H
+#define AKSUM_IR_H
+
+#include "ast.h"
+#include "diag.h"
+#include "semantic.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum {
+    IR_TY_VOID = 0,
+    IR_TY_I8,
+    IR_TY_I16,
+    IR_TY_I32,
+    IR_TY_I64,
+    IR_TY_U8,
+    IR_TY_U16,
+    IR_TY_U32,
+    IR_TY_U64,
+    IR_TY_F32,
+    IR_TY_F64,
+    IR_TY_BOOL,
+    IR_TY_CHAR,
+    IR_TY_STR,
+    IR_TY_ARRAY,
+    IR_TY_STRUCT,
+    IR_TY_PTR
+} IRType;
+
+typedef enum {
+    OP_NONE = 0,
+    OP_IMM_I64,
+    OP_IMM_F64,
+    OP_IMM_STR,
+    OP_TEMP,
+    OP_VAR
+} IROperandKind;
+
+typedef struct {
+    IROperandKind kind;
+    IRType type;
+    union {
+        int64_t imm_i64;
+        double imm_f64;
+        size_t str_id;
+        int temp_id;
+        struct {
+            char *name;
+            int slot_id;
+        } var;
+    } as;
+} IROperand;
+
+typedef enum {
+    IR_MOV = 0,
+    IR_ADD,
+    IR_SUB,
+    IR_MUL,
+    IR_DIV,
+    IR_MOD,
+    IR_UDIV,
+    IR_UMOD,
+    IR_FADD,
+    IR_FSUB,
+    IR_FMUL,
+    IR_FDIV,
+    IR_BIT_AND,
+    IR_BIT_OR,
+    IR_BIT_XOR,
+    IR_SHL,
+    IR_SHR,
+    IR_USHR,
+    IR_EQ,
+    IR_NEQ,
+    IR_LT,
+    IR_LTE,
+    IR_GT,
+    IR_GTE,
+    IR_ULT,
+    IR_ULTE,
+    IR_UGT,
+    IR_UGTE,
+    IR_FEQ,
+    IR_FNEQ,
+    IR_FLT,
+    IR_FLTE,
+    IR_FGT,
+    IR_FGTE,
+    IR_NEG,
+    IR_FNEG,
+    IR_NOT,
+    IR_BIT_NOT,
+    IR_CAST,
+    IR_STR_CONCAT,
+    IR_ARRAY_NEW,
+    IR_ARRAY_PUSH,
+    IR_ARRAY_GET,
+    IR_ARRAY_SET,
+    IR_STRUCT_NEW,
+    IR_STRUCT_GET,
+    IR_STRUCT_SET,
+    IR_ARG,
+    IR_CALL,
+    IR_CALL_INDIRECT,
+    IR_FN_ADDR,
+    IR_PRINT_VAL,
+    IR_PRINT_SPACE,
+    IR_PRINT_NL,
+    /* Terminators */
+    IR_JMP,
+    IR_BR,
+    IR_RET
+} IROpcode;
+
+typedef struct {
+    IROpcode opcode;
+    IROperand dest;
+    IROperand src1;
+    IROperand src2;
+    char *call_target;
+    int call_argc;
+    size_t target_bb;
+    size_t false_bb;
+    size_t line;
+    size_t column;
+} IRInst;
+
+typedef struct {
+    size_t id;
+    char *label;
+    IRInst *insts;
+    size_t inst_count;
+    size_t inst_cap;
+    size_t *preds;
+    size_t pred_count;
+    size_t *succs;
+    size_t succ_count;
+    bool terminated;
+} IRBasicBlock;
+
+typedef struct {
+    char *name;
+    char *asm_name;
+    IRType return_type;
+    int param_count;
+    char **param_names;
+    IRType *param_types;
+    int *param_slots;
+    char **local_names;
+    int local_count;
+    int temp_count;
+    IRBasicBlock *blocks;
+    size_t block_count;
+    size_t block_cap;
+} IRFunction;
+
+typedef struct {
+    char **strings;
+    size_t string_count;
+    size_t string_cap;
+    IRFunction *functions;
+    size_t function_count;
+    size_t function_cap;
+} IRModule;
+
+IRModule *ir_lower(const ASTNode *program, const SemanticContext *ctx, DiagList *diags);
+void ir_module_free(IRModule *mod);
+void ir_module_dump(const IRModule *mod);
+bool ir_verify(const IRModule *mod, DiagList *diags);
+void ir_optimize(IRModule *mod, bool constant_folding, bool dce);
+void ir_optimize_level(IRModule *mod, int opt_level, bool opt_size);
+
+char *ir_mangle_func_name(const char *name);
+
+#endif

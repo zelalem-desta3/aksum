@@ -1,0 +1,96 @@
+CC ?= gcc
+AR ?= ar
+CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -Iinclude
+SAN_FLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude
+LDFLAGS :=
+
+BUILD_DIR := build
+OBJ_DIR := $(BUILD_DIR)/obj
+SAN_OBJ_DIR := $(BUILD_DIR)/san_obj
+
+LIB_SRCS := \
+	src/diag.c \
+	src/source.c \
+	src/utf8.c \
+	src/token.c \
+	src/lexer.c \
+	src/ast.c \
+	src/parser.c \
+	src/fmt.c \
+	src/symtab.c \
+	src/semantic.c \
+	src/ir.c \
+	src/ir_verify.c \
+	src/ir_opt.c \
+	src/codegen_x86_64.c \
+	src/x86_64_enc.c \
+	src/elf64.c \
+	src/rt_x86_64.c \
+	src/codegen_elf64.c \
+	src/module.c \
+	src/toolchain.c \
+	src/sha256.c \
+	src/project.c \
+	src/pkg.c \
+	src/docgen.c \
+	src/debugger.c \
+	src/lsp.c
+
+LIB_OBJS := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(LIB_SRCS))
+SAN_LIB_OBJS := $(patsubst src/%.c,$(SAN_OBJ_DIR)/%.o,$(LIB_SRCS))
+
+RT_SRC := runtime/runtime.c
+RT_OBJ := $(OBJ_DIR)/runtime.o
+SAN_RT_OBJ := $(SAN_OBJ_DIR)/runtime.o
+RT_LIB := $(BUILD_DIR)/libaksum_rt.a
+
+CLI_BIN := $(BUILD_DIR)/aksum
+SAN_CLI_BIN := $(BUILD_DIR)/aksum_san
+TEST_BIN := $(BUILD_DIR)/test_compiler
+SAN_TEST_BIN := $(BUILD_DIR)/test_compiler_san
+
+.PHONY: all test test-san clean dist
+
+all: $(CLI_BIN) $(RT_LIB)
+
+$(OBJ_DIR) $(SAN_OBJ_DIR) $(BUILD_DIR):
+	mkdir -p $@
+
+$(OBJ_DIR)/%.o: src/%.c | $(OBJ_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(SAN_OBJ_DIR)/%.o: src/%.c | $(SAN_OBJ_DIR)
+	$(CC) $(SAN_FLAGS) -c $< -o $@
+
+$(RT_OBJ): $(RT_SRC) include/runtime.h | $(OBJ_DIR)
+	$(CC) $(CFLAGS) -c $(RT_SRC) -o $(RT_OBJ)
+
+$(SAN_RT_OBJ): $(RT_SRC) include/runtime.h | $(SAN_OBJ_DIR)
+	$(CC) $(SAN_FLAGS) -c $(RT_SRC) -o $(SAN_RT_OBJ)
+
+$(RT_LIB): $(RT_OBJ) | $(BUILD_DIR)
+	$(AR) rcs $@ $^
+
+$(CLI_BIN): $(LIB_OBJS) $(OBJ_DIR)/main.o $(RT_LIB)
+	$(CC) $(CFLAGS) $(LIB_OBJS) $(OBJ_DIR)/main.o -o $@ $(LDFLAGS)
+
+$(SAN_CLI_BIN): $(SAN_LIB_OBJS) $(SAN_OBJ_DIR)/main.o $(RT_LIB)
+	$(CC) $(SAN_FLAGS) $(SAN_LIB_OBJS) $(SAN_OBJ_DIR)/main.o -o $@ $(LDFLAGS)
+
+$(TEST_BIN): $(LIB_OBJS) tests/test_compiler.c $(RT_LIB)
+	$(CC) $(CFLAGS) $(LIB_OBJS) tests/test_compiler.c $(RT_LIB) -lm -o $@ $(LDFLAGS)
+
+$(SAN_TEST_BIN): $(SAN_LIB_OBJS) $(SAN_RT_OBJ) tests/test_compiler.c $(RT_LIB)
+	$(CC) $(SAN_FLAGS) $(SAN_LIB_OBJS) $(SAN_RT_OBJ) tests/test_compiler.c -lm -o $@ $(LDFLAGS)
+
+test: $(CLI_BIN) $(RT_LIB) $(TEST_BIN)
+	./$(TEST_BIN)
+
+test-san: $(SAN_CLI_BIN) $(RT_LIB) $(SAN_TEST_BIN)
+	./$(SAN_TEST_BIN)
+
+dist: $(CLI_BIN)
+	bash ../scripts/build_dist.sh
+
+clean:
+	rm -rf $(BUILD_DIR)

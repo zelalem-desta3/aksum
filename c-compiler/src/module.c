@@ -1,0 +1,379 @@
+#define _XOPEN_SOURCE 700
+#include "module.h"
+#include "lexer.h"
+#include "mem.h"
+#include "parser.h"
+#include "source.h"
+#include <libgen.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static bool file_exists_regular(const char *path) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return false;
+    return S_ISREG(st.st_mode);
+}
+
+static void canonicalize_path(const char *path, char *out, size_t out_sz) {
+    char *rp = realpath(path, NULL);
+    if (rp) {
+        snprintf(out, out_sz, "%s", rp);
+        free(rp);
+    } else {
+        snprintf(out, out_sz, "%s", path);
+    }
+}
+
+static bool try_candidate(const char *cand, char *out, size_t out_sz) {
+    if (file_exists_regular(cand)) {
+        canonicalize_path(cand, out, out_sz);
+        return true;
+    }
+    return false;
+}
+
+static bool try_with_exts(const char *dir, const char *spec, char *out, size_t out_sz) {
+    if (!dir || !spec || dir[0] == '\0' || spec[0] == '\0') return false;
+    char cand[4096];
+
+    snprintf(cand, sizeof(cand), "%s/%s", dir, spec);
+    if (try_candidate(cand, out, out_sz)) return true;
+
+    snprintf(cand, sizeof(cand), "%s/%s.ak", dir, spec);
+    if (try_candidate(cand, out, out_sz)) return true;
+
+    snprintf(cand, sizeof(cand), "%s/%s.አክ", dir, spec);
+    if (try_candidate(cand, out, out_sz)) return true;
+
+    snprintf(cand, sizeof(cand), "%s/%s/mod.ak", dir, spec);
+    if (try_candidate(cand, out, out_sz)) return true;
+
+    snprintf(cand, sizeof(cand), "%s/%s/lib.ak", dir, spec);
+    if (try_candidate(cand, out, out_sz)) return true;
+
+    return false;
+}
+
+static bool find_std_dir(const ModuleSearchConfig *cfg, char *out, size_t out_sz) {
+    if (cfg && cfg->std_dir && cfg->std_dir[0] != '\0') {
+        struct stat st;
+        if (stat(cfg->std_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+            snprintf(out, out_sz, "%s", cfg->std_dir);
+            return true;
+        }
+    }
+    const char *env_std = getenv("AKSUM_STD_DIR");
+    if (env_std && env_std[0] != '\0') {
+        struct stat st;
+        if (stat(env_std, &st) == 0 && S_ISDIR(st.st_mode)) {
+            snprintf(out, out_sz, "%s", env_std);
+            return true;
+        }
+    }
+    char exe_buf[4096];
+    ssize_t rl = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (rl > 0) {
+        exe_buf[rl] = '\0';
+        char *dcopy = ak_strdup(exe_buf);
+        char *dir = dirname(dcopy);
+        const char *rels[] = {"../lib/std", "../../lib/std", "lib/std"};
+        for (size_t i = 0; i < 3; i++) {
+            char cand[4096];
+            snprintf(cand, sizeof(cand), "%s/%s", dir, rels[i]);
+            struct stat st;
+            if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+                canonicalize_path(cand, out, out_sz);
+                free(dcopy);
+                return true;
+            }
+        }
+        free(dcopy);
+    }
+    const char *fallbacks[] = {"lib/std", "./lib/std", "../lib/std", "/usr/local/lib/aksum/std"};
+    for (size_t i = 0; i < 4; i++) {
+        struct stat st;
+        if (stat(fallbacks[i], &st) == 0 && S_ISDIR(st.st_mode)) {
+            canonicalize_path(fallbacks[i], out, out_sz);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool resolve_import(const char *from_file,
+                           const char *spec,
+                           const ModuleSearchConfig *cfg,
+                           char *out,
+                           size_t out_sz) {
+    if (!spec || spec[0] == '\0') return false;
+
+    /* 1. Relative to current file's directory */
+    char *fcopy = ak_strdup(from_file);
+    char *fdir = dirname(fcopy);
+    if (try_with_exts(fdir, spec, out, out_sz)) {
+        free(fcopy);
+        return true;
+    }
+    free(fcopy);
+
+    /* 2. Extra -I directories */
+    if (cfg) {
+        for (size_t i = 0; i < cfg->extra_dir_count; i++) {
+            if (try_with_exts(cfg->extra_dirs[i], spec, out, out_sz)) return true;
+        }
+    }
+
+    /* 3. Standard library */
+    char std_dir[4096];
+    if (find_std_dir(cfg, std_dir, sizeof(std_dir))) {
+        const char *sub = spec;
+        if (strncmp(spec, "std/", 4) == 0) sub = spec + 4;
+        if (try_with_exts(std_dir, sub, out, out_sz)) return true;
+    }
+
+    /* 4. Project src/ and .aksum/pkgs/ */
+    const char *proj = (cfg && cfg->project_root) ? cfg->project_root : ".";
+    char src_dir[4096];
+    snprintf(src_dir, sizeof(src_dir), "%s/src", proj);
+    if (try_with_exts(src_dir, spec, out, out_sz)) return true;
+
+    char pkg_root[4096];
+    snprintf(pkg_root, sizeof(pkg_root), "%s/.aksum/pkgs/%s", proj, spec);
+    if (try_with_exts(pkg_root, "src/lib", out, out_sz)) return true;
+    if (try_with_exts(pkg_root, "lib", out, out_sz)) return true;
+    if (try_with_exts(pkg_root, spec, out, out_sz)) return true;
+
+    const char *sl = strchr(spec, '/');
+    if (sl && sl > spec && sl[1] != '\0') {
+        size_t plen = (size_t)(sl - spec);
+        if (plen < 512) {
+            char pkg_name[512];
+            memcpy(pkg_name, spec, plen);
+            pkg_name[plen] = '\0';
+            const char *sub_spec = sl + 1;
+            snprintf(pkg_root, sizeof(pkg_root), "%s/.aksum/pkgs/%s/src", proj, pkg_name);
+            if (try_with_exts(pkg_root, sub_spec, out, out_sz)) return true;
+            snprintf(pkg_root, sizeof(pkg_root), "%s/.aksum/pkgs/%s", proj, pkg_name);
+            if (try_with_exts(pkg_root, sub_spec, out, out_sz)) return true;
+        }
+    }
+
+    return false;
+}
+
+typedef struct {
+    const ModuleSearchConfig *cfg;
+    DiagList *diags;
+    char **loaded;
+    size_t loaded_count;
+    size_t loaded_cap;
+    char **active;
+    size_t active_count;
+    size_t active_cap;
+    ASTNode *merged;
+    size_t scap, ecap, tcap, mcap, fcap, xcap, stcap;
+} ModLoader;
+
+static bool list_contains(char *const *arr, size_t n, const char *s) {
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(arr[i], s) == 0) return true;
+    }
+    return false;
+}
+
+static void list_push_str(char ***arr, size_t *n, size_t *cap, const char *s) {
+    if (*n == *cap) {
+        *cap = *cap == 0 ? 16 : (*cap) * 2;
+        *arr = (char **)ak_realloc(*arr, (*cap) * sizeof(char *));
+    }
+    (*arr)[(*n)++] = ak_strdup(s);
+}
+
+static void merge_program_into(ModLoader *ml, ASTNode *sub, bool is_root) {
+    ASTNode *m = ml->merged;
+
+    for (size_t i = 0; i < sub->as.program.struct_count; i++) {
+        if (m->as.program.struct_count == ml->scap) {
+            ml->scap = ml->scap == 0 ? 8 : ml->scap * 2;
+            m->as.program.structs = (ASTNode **)ak_realloc(m->as.program.structs, ml->scap * sizeof(ASTNode *));
+        }
+        m->as.program.structs[m->as.program.struct_count++] = sub->as.program.structs[i];
+    }
+    free(sub->as.program.structs);
+    sub->as.program.structs = NULL;
+    sub->as.program.struct_count = 0;
+
+    for (size_t i = 0; i < sub->as.program.enum_count; i++) {
+        if (m->as.program.enum_count == ml->ecap) {
+            ml->ecap = ml->ecap == 0 ? 8 : ml->ecap * 2;
+            m->as.program.enums = (ASTNode **)ak_realloc(m->as.program.enums, ml->ecap * sizeof(ASTNode *));
+        }
+        m->as.program.enums[m->as.program.enum_count++] = sub->as.program.enums[i];
+    }
+    free(sub->as.program.enums);
+    sub->as.program.enums = NULL;
+    sub->as.program.enum_count = 0;
+
+    for (size_t i = 0; i < sub->as.program.trait_count; i++) {
+        if (m->as.program.trait_count == ml->tcap) {
+            ml->tcap = ml->tcap == 0 ? 8 : ml->tcap * 2;
+            m->as.program.traits = (ASTNode **)ak_realloc(m->as.program.traits, ml->tcap * sizeof(ASTNode *));
+        }
+        m->as.program.traits[m->as.program.trait_count++] = sub->as.program.traits[i];
+    }
+    free(sub->as.program.traits);
+    sub->as.program.traits = NULL;
+    sub->as.program.trait_count = 0;
+
+    for (size_t i = 0; i < sub->as.program.impl_count; i++) {
+        if (m->as.program.impl_count == ml->mcap) {
+            ml->mcap = ml->mcap == 0 ? 8 : ml->mcap * 2;
+            m->as.program.impls = (ASTNode **)ak_realloc(m->as.program.impls, ml->mcap * sizeof(ASTNode *));
+        }
+        m->as.program.impls[m->as.program.impl_count++] = sub->as.program.impls[i];
+    }
+    free(sub->as.program.impls);
+    sub->as.program.impls = NULL;
+    sub->as.program.impl_count = 0;
+
+    for (size_t i = 0; i < sub->as.program.function_count; i++) {
+        ASTNode *fn = sub->as.program.functions[i];
+        if (!is_root && (strcmp(fn->as.func.name, "main") == 0 || strcmp(fn->as.func.name, "ዋና") == 0)) {
+            ast_free(fn);
+            continue;
+        }
+        if (m->as.program.function_count == ml->fcap) {
+            ml->fcap = ml->fcap == 0 ? 16 : ml->fcap * 2;
+            m->as.program.functions = (ASTNode **)ak_realloc(m->as.program.functions, ml->fcap * sizeof(ASTNode *));
+        }
+        m->as.program.functions[m->as.program.function_count++] = fn;
+    }
+    free(sub->as.program.functions);
+    sub->as.program.functions = NULL;
+    sub->as.program.function_count = 0;
+
+    for (size_t i = 0; i < sub->as.program.extern_fn_count; i++) {
+        if (m->as.program.extern_fn_count == ml->xcap) {
+            ml->xcap = ml->xcap == 0 ? 8 : ml->xcap * 2;
+            m->as.program.extern_fns = (ASTNode **)ak_realloc(m->as.program.extern_fns, ml->xcap * sizeof(ASTNode *));
+        }
+        m->as.program.extern_fns[m->as.program.extern_fn_count++] = sub->as.program.extern_fns[i];
+    }
+    free(sub->as.program.extern_fns);
+    sub->as.program.extern_fns = NULL;
+    sub->as.program.extern_fn_count = 0;
+
+    if (is_root) {
+        for (size_t i = 0; i < sub->as.program.stmt_count; i++) {
+            if (m->as.program.stmt_count == ml->stcap) {
+                ml->stcap = ml->stcap == 0 ? 8 : ml->stcap * 2;
+                m->as.program.statements = (ASTNode **)ak_realloc(m->as.program.statements, ml->stcap * sizeof(ASTNode *));
+            }
+            m->as.program.statements[m->as.program.stmt_count++] = sub->as.program.statements[i];
+        }
+        free(sub->as.program.statements);
+        sub->as.program.statements = NULL;
+        sub->as.program.stmt_count = 0;
+    }
+
+    ast_free(sub);
+}
+
+static bool load_recursive(ModLoader *ml, const char *file_path, bool is_root) {
+    char canon[4096];
+    canonicalize_path(file_path, canon, sizeof(canon));
+
+    if (list_contains(ml->active, ml->active_count, canon)) {
+        diag_add(ml->diags, DIAG_ERROR, STAGE_PARSER, 1, 1,
+                 "Circular import detected involving '%s'", file_path);
+        return false;
+    }
+    if (list_contains(ml->loaded, ml->loaded_count, canon)) {
+        return true;
+    }
+
+    list_push_str(&ml->active, &ml->active_count, &ml->active_cap, canon);
+
+    AksumSource src = {0};
+    if (!source_load_file(canon, &src, ml->diags)) {
+        ml->active_count--;
+        free(ml->active[ml->active_count]);
+        return false;
+    }
+
+    TokenList tokens = {0};
+    char *norm_buf = NULL;
+    if (!lexer_tokenize(src.data, src.length, &tokens, ml->diags, &norm_buf) ||
+        diag_has_errors(ml->diags)) {
+        token_list_free(&tokens);
+        free(norm_buf);
+        source_free(&src);
+        ml->active_count--;
+        free(ml->active[ml->active_count]);
+        return false;
+    }
+
+    ASTNode *sub = parser_parse(&tokens, ml->diags);
+    token_list_free(&tokens);
+    free(norm_buf);
+    source_free(&src);
+
+    if (!sub || diag_has_errors(ml->diags)) {
+        ast_free(sub);
+        ml->active_count--;
+        free(ml->active[ml->active_count]);
+        return false;
+    }
+
+    for (size_t i = 0; i < sub->as.program.import_count; i++) {
+        const char *imp = sub->as.program.imports[i];
+        char resolved[4096];
+        if (!resolve_import(canon, imp, ml->cfg, resolved, sizeof(resolved))) {
+            diag_add(ml->diags, DIAG_ERROR, STAGE_PARSER, 1, 1,
+                     "Cannot resolve import '%s' from '%s'", imp, file_path);
+            ast_free(sub);
+            ml->active_count--;
+            free(ml->active[ml->active_count]);
+            return false;
+        }
+        if (!load_recursive(ml, resolved, false)) {
+            ast_free(sub);
+            ml->active_count--;
+            free(ml->active[ml->active_count]);
+            return false;
+        }
+    }
+
+    ml->active_count--;
+    free(ml->active[ml->active_count]);
+    list_push_str(&ml->loaded, &ml->loaded_count, &ml->loaded_cap, canon);
+
+    merge_program_into(ml, sub, is_root);
+    return true;
+}
+
+ASTNode *module_load_program(const char *entry_path,
+                             const ModuleSearchConfig *cfg,
+                             DiagList *diags) {
+    ModLoader ml = {0};
+    ml.cfg = cfg;
+    ml.diags = diags;
+    ml.merged = ast_new(AST_PROGRAM, 1, 1);
+
+    bool ok = load_recursive(&ml, entry_path, true);
+
+    for (size_t i = 0; i < ml.loaded_count; i++) free(ml.loaded[i]);
+    free(ml.loaded);
+    for (size_t i = 0; i < ml.active_count; i++) free(ml.active[i]);
+    free(ml.active);
+
+    if (!ok) {
+        ast_free(ml.merged);
+        return NULL;
+    }
+    return ml.merged;
+}

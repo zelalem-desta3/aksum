@@ -1,0 +1,17 @@
+[package]
+name = "pkg_consumer"
+version = "1.0.0"
+entry = "src/main.ak"
+lib = "src/lib.ak"
+description = "AKSUM application consuming mathlib offline .akpkg package"
+license = "MIT"
+
+[build]
+opt_level = 2
+target = "x86_64-linux"
+
+[test]
+dir = "tests"
+
+[dependencies]
+mathlib = { version = "1.0.0", path = "../mathlib/target/mathlib-1.0.0.akpkg", sha256 = "1b9733e0ead90fbca7ec743e9df42659e30d828ec5a6799f69292cd0d8d34130" }
