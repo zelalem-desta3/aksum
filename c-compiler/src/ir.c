@@ -26,7 +26,8 @@ static IRType dt_to_ir(DataType dt) {
         case TYPE_TUPLE:
         case TYPE_FN:   return IR_TY_STRUCT;
         case TYPE_PTR:
-        case TYPE_REF:  return IR_TY_PTR;
+        case TYPE_REF:
+        case TYPE_FUTURE: return IR_TY_PTR;
         default:        return IR_TY_I64;
     }
 }
@@ -1201,6 +1202,23 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
         }
 
         case AST_UNARY_OP: {
+            if (n->as.unary.is_await) {
+                IROperand fut = lower_expr(l, n->as.unary.operand);
+                IRInst a0 = {0}; a0.opcode = IR_ARG; a0.src1 = fut;
+                emit_inst(l, a0);
+                IRType rty = dt_to_ir(n->inferred_type);
+                if (rty == IR_TY_VOID) rty = IR_TY_I64;
+                int rt = new_temp(l);
+                IROperand dst = op_temp(rt, rty);
+                IRInst call = {0};
+                call.opcode = IR_CALL;
+                call.dest = op_clone(&dst);
+                call.call_target = ak_strdup("aksum_rt_thread_join");
+                call.call_argc = 1;
+                call.line = n->line; call.column = n->column;
+                emit_inst(l, call);
+                return dst;
+            }
             if (n->as.unary.op == TOKEN_AMPERSAND) {
                 const ASTNode *opnd = n->as.unary.operand;
                 if (n->as.unary.is_raw_addr && opnd && opnd->inferred_type == TYPE_STRUCT &&
@@ -1920,6 +1938,64 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
                 ret_ty = IR_TY_I64;
             }
 
+            if (n->as.call.is_async_call) {
+                const char *eff_fn = (n->as.call.resolved_callee && n->as.call.resolved_callee[0])
+                                         ? n->as.call.resolved_callee : c;
+                size_t ac = n->as.call.arg_count;
+                IROperand *args = ac > 0 ? (IROperand *)ak_malloc(ac * sizeof(IROperand)) : NULL;
+                for (size_t i = 0; i < ac; i++) {
+                    args[i] = lower_expr(l, n->as.call.args[i]);
+                }
+                IROperand args_ptr = op_i64(0, IR_TY_PTR);
+                if (ac > 0) {
+                    IRInst aa = {0}; aa.opcode = IR_ARG; aa.src1 = op_i64((int64_t)(ac * 8), IR_TY_I64);
+                    emit_inst(l, aa);
+                    int apt = new_temp(l);
+                    args_ptr = op_temp(apt, IR_TY_PTR);
+                    IRInst acall = {0};
+                    acall.opcode = IR_CALL;
+                    acall.dest = op_clone(&args_ptr);
+                    acall.call_target = ak_strdup("aksum_rt_alloc");
+                    acall.call_argc = 1;
+                    emit_inst(l, acall);
+                    for (size_t i = 0; i < ac; i++) {
+                        IRInst st = {0};
+                        st.opcode = IR_STORE;
+                        st.dest = op_clone(&args_ptr);
+                        st.src1 = op_i64((int64_t)(i * 8), IR_TY_I64);
+                        st.src2 = args[i];
+                        emit_inst(l, st);
+                    }
+                    free(args);
+                }
+                size_t tlen = strlen(eff_fn) + 24;
+                char *tname = (char *)ak_malloc(tlen);
+                snprintf(tname, tlen, "__ak_async_thunk_%s", eff_fn);
+                char *tasm = ir_mangle_func_name(tname);
+                free(tname);
+
+                int fnt = new_temp(l);
+                IROperand fn_op = op_temp(fnt, IR_TY_PTR);
+                IRInst fa = {0};
+                fa.opcode = IR_FN_ADDR;
+                fa.dest = op_clone(&fn_op);
+                fa.call_target = tasm;
+                emit_inst(l, fa);
+
+                IRInst a0 = {0}; a0.opcode = IR_ARG; a0.src1 = fn_op; emit_inst(l, a0);
+                IRInst a1 = {0}; a1.opcode = IR_ARG; a1.src1 = args_ptr; emit_inst(l, a1);
+                int ht = new_temp(l);
+                IROperand handle = op_temp(ht, IR_TY_PTR);
+                IRInst sp = {0};
+                sp.opcode = IR_CALL;
+                sp.dest = op_clone(&handle);
+                sp.call_target = ak_strdup("aksum_rt_thread_spawn");
+                sp.call_argc = 2;
+                sp.line = n->line; sp.column = n->column;
+                emit_inst(l, sp);
+                return handle;
+            }
+
             IROperand *args = n->as.call.arg_count > 0
                                   ? (IROperand *)ak_malloc(n->as.call.arg_count * sizeof(IROperand))
                                   : NULL;
@@ -1933,12 +2009,25 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
             free(args);
 
             char *target_name = NULL;
+            bool is_c_abi = false;
             if (rt_target) {
                 target_name = ak_strdup(rt_target);
             } else {
                 const ASTNode *fn = semantic_find_func(l->ctx, c);
-                ret_ty = fn ? dt_to_ir(fn->as.func.return_type) : dt_to_ir(n->inferred_type);
-                target_name = ir_mangle_func_name(c);
+                if (fn) {
+                    ret_ty = dt_to_ir(fn->as.func.return_type);
+                    target_name = ir_mangle_func_name(c);
+                } else {
+                    const ASTNode *xfn = semantic_find_extern(l->ctx, c);
+                    if (xfn) {
+                        ret_ty = dt_to_ir(xfn->as.func.return_type);
+                        target_name = ak_strdup(xfn->as.func.name);
+                        is_c_abi = true;
+                    } else {
+                        ret_ty = dt_to_ir(n->inferred_type);
+                        target_name = ir_mangle_func_name(c);
+                    }
+                }
             }
             int tmp = new_temp(l);
             IROperand dst = op_temp(tmp, ret_ty == IR_TY_VOID ? IR_TY_I64 : ret_ty);
@@ -1947,6 +2036,7 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
             call.dest = op_clone(&dst);
             call.call_target = target_name;
             call.call_argc = (int)n->as.call.arg_count;
+            call.is_c_abi = is_c_abi;
             call.line = n->line;
             call.column = n->column;
             emit_inst(l, call);
@@ -2648,6 +2738,7 @@ static void lower_function(IRModule *mod, const SemanticContext *ctx, DiagList *
                                : fn_ast->as.func.name;
     fn->name = ak_strdup(eff_name);
     fn->asm_name = ir_mangle_func_name(eff_name);
+    fn->export_name = fn_ast->as.func.export_name ? ak_strdup(fn_ast->as.func.export_name) : NULL;
     fn->return_type = dt_to_ir(fn_ast->as.func.return_type);
     fn->param_count = (int)fn_ast->as.func.param_count;
 
@@ -2692,6 +2783,10 @@ static void lower_function(IRModule *mod, const SemanticContext *ctx, DiagList *
         emit_inst(&l, ret);
     }
 
+    char *orig_asm_name = ak_strdup(fn->asm_name);
+    char *orig_eff_name = ak_strdup(eff_name);
+    IRType orig_ret = fn->return_type;
+
     for (size_t i = 0; i < l.drop_count; i++) free(l.drop_vars[i].name);
     free(l.drop_vars);
     for (size_t i = 0; i < l.var_count; i++) {
@@ -2703,6 +2798,83 @@ static void lower_function(IRModule *mod, const SemanticContext *ctx, DiagList *
     free(l.continue_bbs);
     free(l.loop_scope_depths);
     free(l.defers);
+
+    if (fn_ast->as.func.is_async) {
+        size_t thunk_len = strlen(orig_eff_name) + 24;
+        char *thunk_name = (char *)ak_malloc(thunk_len);
+        snprintf(thunk_name, thunk_len, "__ak_async_thunk_%s", orig_eff_name);
+
+        if (mod->function_count == mod->function_cap) {
+            mod->function_cap = mod->function_cap == 0 ? 8 : mod->function_cap * 2;
+            mod->functions = (IRFunction *)ak_realloc(mod->functions, mod->function_cap * sizeof(IRFunction));
+        }
+        IRFunction *tfn = &mod->functions[mod->function_count++];
+        memset(tfn, 0, sizeof(*tfn));
+        tfn->name = thunk_name;
+        tfn->asm_name = ir_mangle_func_name(thunk_name);
+        tfn->return_type = IR_TY_I64;
+        tfn->param_count = 1;
+        tfn->param_names = (char **)ak_malloc(sizeof(char *));
+        tfn->param_types = (IRType *)ak_malloc(sizeof(IRType));
+        tfn->param_slots = (int *)ak_malloc(sizeof(int));
+
+        Lowerer tl = {0};
+        tl.mod = mod; tl.ctx = ctx; tl.diags = diags; tl.fn = tfn;
+        tl.cur_bb = new_block(tfn, "entry");
+        int ap_slot = alloc_var_slot(&tl, "__ak_async_args", IR_TY_PTR, NULL);
+        tfn->param_names[0] = ak_strdup("__ak_async_args");
+        tfn->param_types[0] = IR_TY_PTR;
+        tfn->param_slots[0] = ap_slot;
+
+        size_t pc = fn_ast->as.func.param_count;
+        IROperand *pvals = pc > 0 ? (IROperand *)ak_malloc(pc * sizeof(IROperand)) : NULL;
+        if (pc > 0) {
+            IROperand ap_op = op_var("__ak_async_args", ap_slot, IR_TY_PTR);
+            for (size_t i = 0; i < pc; i++) {
+                IRType pty = dt_to_ir(fn_ast->as.func.params[i].type);
+                if (pty == IR_TY_VOID) pty = IR_TY_I64;
+                int tmp = new_temp(&tl);
+                pvals[i] = op_temp(tmp, pty);
+                IRInst ld = {0};
+                ld.opcode = IR_LOAD;
+                ld.dest = op_clone(&pvals[i]);
+                ld.src1 = op_clone(&ap_op);
+                ld.src2 = op_i64((int64_t)(i * 8), IR_TY_I64);
+                emit_inst(&tl, ld);
+            }
+            IRInst fa = {0}; fa.opcode = IR_ARG; fa.src1 = ap_op;
+            emit_inst(&tl, fa);
+            int ft = new_temp(&tl);
+            IRInst fcall = {0};
+            fcall.opcode = IR_CALL;
+            fcall.dest = op_temp(ft, IR_TY_I64);
+            fcall.call_target = ak_strdup("aksum_rt_free");
+            fcall.call_argc = 1;
+            emit_inst(&tl, fcall);
+            for (size_t i = 0; i < pc; i++) {
+                IRInst arg = {0}; arg.opcode = IR_ARG; arg.src1 = pvals[i];
+                emit_inst(&tl, arg);
+            }
+            free(pvals);
+        }
+        int rt = new_temp(&tl);
+        IROperand rdst = op_temp(rt, orig_ret == IR_TY_VOID ? IR_TY_I64 : orig_ret);
+        IRInst call = {0};
+        call.opcode = IR_CALL;
+        call.dest = op_clone(&rdst);
+        call.call_target = orig_asm_name;
+        call.call_argc = (int)pc;
+        emit_inst(&tl, call);
+        IRInst ret = {0}; ret.opcode = IR_RET; ret.src1 = rdst;
+        emit_inst(&tl, ret);
+        for (size_t i = 0; i < tl.var_count; i++) {
+            free(tl.vars[i].name); free(tl.vars[i].struct_name);
+        }
+        free(tl.vars);
+    } else {
+        free(orig_asm_name);
+    }
+    free(orig_eff_name);
 }
 
 static void lower_closure_fn(IRModule *mod, const SemanticContext *ctx, DiagList *diags, const ASTNode *cl_ast) {
@@ -2814,6 +2986,24 @@ IRModule *ir_lower(const ASTNode *program, const SemanticContext *ctx, DiagList 
         lower_function(mod, ctx, diags, &synth);
     }
 
+    if (program->as.program.extern_fn_count > 0) {
+        mod->extern_fn_count = program->as.program.extern_fn_count;
+        mod->extern_fns = (IRExternFn *)ak_calloc(mod->extern_fn_count, sizeof(IRExternFn));
+        for (size_t i = 0; i < mod->extern_fn_count; i++) {
+            const ASTNode *xfn = program->as.program.extern_fns[i];
+            mod->extern_fns[i].name = ak_strdup(xfn->as.func.name);
+            mod->extern_fns[i].return_type = dt_to_ir(xfn->as.func.return_type);
+            mod->extern_fns[i].param_count = (int)xfn->as.func.param_count;
+            mod->extern_fns[i].is_variadic = xfn->as.func.is_variadic;
+            if (xfn->as.func.param_count > 0) {
+                mod->extern_fns[i].param_types = (IRType *)ak_malloc(xfn->as.func.param_count * sizeof(IRType));
+                for (size_t p = 0; p < xfn->as.func.param_count; p++) {
+                    mod->extern_fns[i].param_types[p] = dt_to_ir(xfn->as.func.params[p].type);
+                }
+            }
+        }
+    }
+
     return mod;
 }
 
@@ -2822,10 +3012,17 @@ void ir_module_free(IRModule *mod) {
     for (size_t i = 0; i < mod->string_count; i++) free(mod->strings[i]);
     free(mod->strings);
 
+    for (size_t i = 0; i < mod->extern_fn_count; i++) {
+        free(mod->extern_fns[i].name);
+        free(mod->extern_fns[i].param_types);
+    }
+    free(mod->extern_fns);
+
     for (size_t f = 0; f < mod->function_count; f++) {
         IRFunction *fn = &mod->functions[f];
         free(fn->name);
         free(fn->asm_name);
+        free(fn->export_name);
         for (int p = 0; p < fn->param_count; p++) free(fn->param_names[p]);
         free(fn->param_names);
         free(fn->param_types);

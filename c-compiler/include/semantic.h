@@ -16,6 +16,8 @@ typedef struct {
     size_t impl_count;
     const ASTNode **functions;
     size_t function_count;
+    const ASTNode **extern_fns;
+    size_t extern_fn_count;
     const ASTNode **lifted_closures;
     size_t lifted_closure_count;
     ASTNode **owned_nodes;
@@ -33,6 +35,7 @@ int semantic_enum_variant_index(const ASTNode *enum_decl, const char *variant_na
 bool semantic_enum_has_payload(const ASTNode *enum_decl);
 const ASTNode *semantic_find_trait(const SemanticContext *ctx, const char *name);
 const ASTNode *semantic_find_func(const SemanticContext *ctx, const char *name);
+const ASTNode *semantic_find_extern(const SemanticContext *ctx, const char *name);
 
 bool semantic_struct_is_c_layout(const ASTNode *struct_decl);
 void semantic_type_layout(const SemanticContext *ctx, const TypeDesc *td, size_t *out_size, size_t *out_align);

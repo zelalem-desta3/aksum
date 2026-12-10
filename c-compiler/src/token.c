@@ -165,6 +165,7 @@ const char *token_type_name(TokenType type) {
         case TOKEN_DOT: return ".";
         case TOKEN_DOT_DOT: return "..";
         case TOKEN_DOT_DOT_EQUAL: return "..=";
+        case TOKEN_ELLIPSIS: return "...";
         case TOKEN_COLON: return ":";
         case TOKEN_COLON_COLON: return "::";
         case TOKEN_SEMICOLON: return ";";

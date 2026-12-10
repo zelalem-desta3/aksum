@@ -29,6 +29,7 @@ typedef enum {
     TYPE_FN,
     TYPE_REF,
     TYPE_PTR,
+    TYPE_FUTURE,
     TYPE_NEVER,
     TYPE_GENERIC,
     TYPE_ERROR
@@ -233,6 +234,7 @@ struct ASTNode {
             bool is_unsafe;
             bool is_async;
             bool is_extern;
+            bool is_variadic;
             char *export_name;
             char *mangled_override;
         } func;
@@ -366,6 +368,7 @@ struct ASTNode {
             char *resolved_callee;
             bool is_indirect_fn;
             bool is_method_call;
+            bool is_async_call;
         } call;
 
         struct {
@@ -438,6 +441,7 @@ struct ASTNode {
             ASTNode *operand;
             bool is_mut_ref;
             bool is_raw_addr;
+            bool is_await;
         } unary;
 
         struct {

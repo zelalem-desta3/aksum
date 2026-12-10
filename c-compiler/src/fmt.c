@@ -43,7 +43,11 @@ static void fmt_expr(StrBuf *sb, const ASTNode *n) {
         case AST_BOOL: sb_appendf(sb, "%s", n->as.bool_lit.value ? "እውነት" : "ሐሰት"); break;
         case AST_IDENTIFIER: sb_appendf(sb, "%s", n->as.ident.name); break;
         case AST_UNARY_OP:
-            sb_appendf(sb, "%s", token_type_name(n->as.unary.op));
+            if (n->as.unary.is_await) {
+                sb_appendf(sb, "await ");
+            } else {
+                sb_appendf(sb, "%s", token_type_name(n->as.unary.op));
+            }
             fmt_expr(sb, n->as.unary.operand);
             break;
         case AST_BINARY_OP:

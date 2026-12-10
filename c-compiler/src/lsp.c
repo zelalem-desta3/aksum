@@ -66,10 +66,11 @@ static char *json_escape_str(const char *s) {
     return out;
 }
 
-static const char *find_json_field(const char *json, const char *key, char *out_buf, size_t out_sz) {
+static const char *find_json_field_in(const char *scope, const char *key, char *out_buf, size_t out_sz) {
+    if (!scope) return NULL;
     char pat[128];
     snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
+    const char *p = strstr(scope, pat);
     if (!p) return NULL;
     p += strlen(pat);
     while (*p && (*p == ' ' || *p == ':' || *p == '\t')) p++;
@@ -99,6 +100,21 @@ static const char *find_json_field(const char *json, const char *key, char *out_
     return out_buf;
 }
 
+static const char *find_json_field(const char *json, const char *key, char *out_buf, size_t out_sz) {
+    return find_json_field_in(json, key, out_buf, out_sz);
+}
+
+static bool find_json_position(const char *json, size_t *out_line, size_t *out_char) {
+    const char *pos = strstr(json, "\"position\"");
+    if (!pos) pos = json;
+    char lbuf[32] = "", cbuf[32] = "";
+    if (!find_json_field_in(pos, "line", lbuf, sizeof(lbuf))) return false;
+    if (!find_json_field_in(pos, "character", cbuf, sizeof(cbuf))) return false;
+    *out_line = (size_t)strtoul(lbuf, NULL, 10);
+    *out_char = (size_t)strtoul(cbuf, NULL, 10);
+    return true;
+}
+
 static char *find_json_text_alloc(const char *json) {
     const char *p = strstr(json, "\"text\"");
     if (!p) return NULL;
@@ -122,6 +138,256 @@ static char *find_json_text_alloc(const char *json) {
     }
     out[wi] = '\0';
     return out;
+}
+
+static size_t utf8_cp_len(const char *s) {
+    if (!s) return 0;
+    size_t cnt = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if ((*p & 0xC0) != 0x80) cnt++;
+    }
+    return cnt;
+}
+
+static const Token *find_token_at_pos(const TokenList *tokens, size_t line0, size_t col0) {
+    size_t line1 = line0 + 1;
+    size_t col1 = col0 + 1;
+    for (size_t i = 0; i < tokens->count; i++) {
+        const Token *t = &tokens->items[i];
+        if (t->type == TOKEN_EOF) continue;
+        if (t->line != line1) continue;
+        size_t tlen = utf8_cp_len(t->lexeme);
+        if (tlen == 0) tlen = 1;
+        if (col1 >= t->column && col1 < t->column + tlen) {
+            return t;
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    char *name;
+    char *kind;
+    char *detail;
+    size_t line;
+    size_t col;
+    size_t len;
+} LspSymbolInfo;
+
+static void format_type_desc_str(const TypeDesc *td, char *buf, size_t cap) {
+    if (!td || td->base == TYPE_UNKNOWN) {
+        snprintf(buf, cap, "unknown");
+        return;
+    }
+    if (td->base == TYPE_REF) {
+        char inner[128];
+        format_type_desc_str(td->elem, inner, sizeof(inner));
+        snprintf(buf, cap, "%s%s", td->is_mut ? "&mut " : "&", inner);
+    } else if (td->base == TYPE_PTR) {
+        char inner[128];
+        format_type_desc_str(td->elem, inner, sizeof(inner));
+        snprintf(buf, cap, "%s%s", td->is_mut ? "*mut " : "*", inner);
+    } else if (td->base == TYPE_ARRAY && td->elem) {
+        char inner[128];
+        format_type_desc_str(td->elem, inner, sizeof(inner));
+        snprintf(buf, cap, "[%s]", inner);
+    } else if (td->base == TYPE_FUTURE && td->elem) {
+        char inner[128];
+        format_type_desc_str(td->elem, inner, sizeof(inner));
+        snprintf(buf, cap, "Future<%s>", inner);
+    } else if (td->name && td->name[0]) {
+        snprintf(buf, cap, "%s", td->name);
+    } else {
+        snprintf(buf, cap, "%s", datatype_name(td->base));
+    }
+}
+
+static void collect_stmt_symbols(const ASTNode *n, const char *target, size_t cursor_line1,
+                                 LspSymbolInfo *out, size_t *count, size_t cap) {
+    if (!n || *count >= cap) return;
+    switch (n->kind) {
+        case AST_BLOCK:
+            for (size_t i = 0; i < n->as.block.count; i++) {
+                collect_stmt_symbols(n->as.block.stmts[i], target, cursor_line1, out, count, cap);
+            }
+            break;
+        case AST_VAR_DECL: {
+            const char *nm = n->as.var_decl.name;
+            if (nm && (!target || strcmp(nm, target) == 0)) {
+                LspSymbolInfo *s = &out[(*count)++];
+                s->name = ak_strdup(nm);
+                s->kind = ak_strdup(n->as.var_decl.is_const ? "const" : "var");
+                char tbuf[160];
+                if (n->as.var_decl.type_desc) format_type_desc_str(n->as.var_decl.type_desc, tbuf, sizeof(tbuf));
+                else snprintf(tbuf, sizeof(tbuf), "%s", datatype_name(n->as.var_decl.var_type));
+                char dbuf[320];
+                snprintf(dbuf, sizeof(dbuf), "%s %s: %s", n->as.var_decl.is_const ? "const" : "var", nm, tbuf);
+                s->detail = ak_strdup(dbuf);
+                s->line = n->line;
+                s->col = n->column;
+                s->len = utf8_cp_len(nm);
+            }
+            break;
+        }
+        case AST_IF:
+            collect_stmt_symbols(n->as.if_stmt.then_branch, target, cursor_line1, out, count, cap);
+            collect_stmt_symbols(n->as.if_stmt.else_branch, target, cursor_line1, out, count, cap);
+            break;
+        case AST_WHILE:
+            collect_stmt_symbols(n->as.while_stmt.body, target, cursor_line1, out, count, cap);
+            break;
+        case AST_FOR:
+            collect_stmt_symbols(n->as.for_stmt.init, target, cursor_line1, out, count, cap);
+            collect_stmt_symbols(n->as.for_stmt.body, target, cursor_line1, out, count, cap);
+            break;
+        case AST_FOR_IN:
+            if (n->as.for_in.variable && (!target || strcmp(n->as.for_in.variable, target) == 0)) {
+                LspSymbolInfo *s = &out[(*count)++];
+                s->name = ak_strdup(n->as.for_in.variable);
+                s->kind = ak_strdup("var");
+                char dbuf[256];
+                snprintf(dbuf, sizeof(dbuf), "for-in var %s", n->as.for_in.variable);
+                s->detail = ak_strdup(dbuf);
+                s->line = n->line;
+                s->col = n->column;
+                s->len = utf8_cp_len(n->as.for_in.variable);
+            }
+            collect_stmt_symbols(n->as.for_in.body, target, cursor_line1, out, count, cap);
+            break;
+        default:
+            break;
+    }
+    (void)cursor_line1;
+}
+
+static size_t collect_doc_symbols(const ASTNode *prog, const char *target, size_t cursor_line1,
+                                  LspSymbolInfo *out, size_t cap) {
+    if (!prog || prog->kind != AST_PROGRAM) return 0;
+    size_t count = 0;
+    for (size_t i = 0; i < prog->as.program.count && count < cap; i++) {
+        const ASTNode *d = prog->as.program.decls[i];
+        if (!d) continue;
+        if (d->kind == AST_FUNC_DECL && d->as.func.name) {
+            if (!target || strcmp(d->as.func.name, target) == 0) {
+                LspSymbolInfo *s = &out[count++];
+                s->name = ak_strdup(d->as.func.name);
+                s->kind = ak_strdup("func");
+                char sig[512];
+                size_t p = (size_t)snprintf(sig, sizeof(sig), "%sfunc %s(",
+                                            d->as.func.is_async ? "async " : "", d->as.func.name);
+                for (size_t pi = 0; pi < d->as.func.param_count && p + 32 < sizeof(sig); pi++) {
+                    char pt[128];
+                    if (d->as.func.params[pi].type_desc) {
+                        format_type_desc_str(d->as.func.params[pi].type_desc, pt, sizeof(pt));
+                    } else {
+                        snprintf(pt, sizeof(pt), "%s", datatype_name(d->as.func.params[pi].type));
+                    }
+                    p += (size_t)snprintf(sig + p, sizeof(sig) - p, "%s%s: %s",
+                                          pi > 0 ? ", " : "",
+                                          d->as.func.params[pi].name ? d->as.func.params[pi].name : "_", pt);
+                }
+                char rt[128];
+                if (d->as.func.return_type_desc) format_type_desc_str(d->as.func.return_type_desc, rt, sizeof(rt));
+                else snprintf(rt, sizeof(rt), "%s", datatype_name(d->as.func.return_type));
+                snprintf(sig + p, sizeof(sig) - p, ") -> %s", rt);
+                s->detail = ak_strdup(sig);
+                s->line = d->line;
+                s->col = d->column;
+                s->len = utf8_cp_len(d->as.func.name);
+            }
+            /* Parameters and local variables if cursor is inside this function */
+            if (cursor_line1 == 0 || d->line <= cursor_line1) {
+                for (size_t pi = 0; pi < d->as.func.param_count && count < cap; pi++) {
+                    const char *pnm = d->as.func.params[pi].name;
+                    if (pnm && (!target || strcmp(pnm, target) == 0)) {
+                        LspSymbolInfo *s = &out[count++];
+                        s->name = ak_strdup(pnm);
+                        s->kind = ak_strdup("param");
+                        char pt[128], dbuf[256];
+                        if (d->as.func.params[pi].type_desc) {
+                            format_type_desc_str(d->as.func.params[pi].type_desc, pt, sizeof(pt));
+                        } else {
+                            snprintf(pt, sizeof(pt), "%s", datatype_name(d->as.func.params[pi].type));
+                        }
+                        snprintf(dbuf, sizeof(dbuf), "param %s: %s", pnm, pt);
+                        s->detail = ak_strdup(dbuf);
+                        s->line = d->line;
+                        s->col = d->column;
+                        s->len = utf8_cp_len(pnm);
+                    }
+                }
+                collect_stmt_symbols(d->as.func.body, target, cursor_line1, out, &count, cap);
+            }
+        } else if (d->kind == AST_STRUCT_DECL && d->as.struct_decl.name) {
+            if (!target || strcmp(d->as.struct_decl.name, target) == 0) {
+                LspSymbolInfo *s = &out[count++];
+                s->name = ak_strdup(d->as.struct_decl.name);
+                s->kind = ak_strdup("struct");
+                char dbuf[256];
+                snprintf(dbuf, sizeof(dbuf), "struct %s (%zu fields)",
+                         d->as.struct_decl.name, d->as.struct_decl.field_count);
+                s->detail = ak_strdup(dbuf);
+                s->line = d->line;
+                s->col = d->column;
+                s->len = utf8_cp_len(d->as.struct_decl.name);
+            }
+        } else if (d->kind == AST_ENUM_DECL && d->as.enum_decl.name) {
+            if (!target || strcmp(d->as.enum_decl.name, target) == 0) {
+                LspSymbolInfo *s = &out[count++];
+                s->name = ak_strdup(d->as.enum_decl.name);
+                s->kind = ak_strdup("enum");
+                char dbuf[256];
+                snprintf(dbuf, sizeof(dbuf), "enum %s (%zu variants)",
+                         d->as.enum_decl.name, d->as.enum_decl.variant_count);
+                s->detail = ak_strdup(dbuf);
+                s->line = d->line;
+                s->col = d->column;
+                s->len = utf8_cp_len(d->as.enum_decl.name);
+            }
+        } else if (d->kind == AST_TRAIT_DECL && d->as.trait_decl.name) {
+            if (!target || strcmp(d->as.trait_decl.name, target) == 0) {
+                LspSymbolInfo *s = &out[count++];
+                s->name = ak_strdup(d->as.trait_decl.name);
+                s->kind = ak_strdup("trait");
+                char dbuf[256];
+                snprintf(dbuf, sizeof(dbuf), "trait %s (%zu methods)",
+                         d->as.trait_decl.name, d->as.trait_decl.method_count);
+                s->detail = ak_strdup(dbuf);
+                s->line = d->line;
+                s->col = d->column;
+                s->len = utf8_cp_len(d->as.trait_decl.name);
+            }
+        } else if (d->kind == AST_VAR_DECL && d->as.var_decl.name) {
+            collect_stmt_symbols(d, target, cursor_line1, out, &count, cap);
+        } else if (d->kind == AST_IMPL_BLOCK) {
+            for (size_t mi = 0; mi < d->as.impl_block.method_count && count < cap; mi++) {
+                const ASTNode *m = d->as.impl_block.methods[mi];
+                if (m && m->kind == AST_FUNC_DECL && m->as.func.name &&
+                    (!target || strcmp(m->as.func.name, target) == 0)) {
+                    LspSymbolInfo *s = &out[count++];
+                    s->name = ak_strdup(m->as.func.name);
+                    s->kind = ak_strdup("method");
+                    char dbuf[256];
+                    snprintf(dbuf, sizeof(dbuf), "method %s.%s",
+                             d->as.impl_block.target_name ? d->as.impl_block.target_name : "?",
+                             m->as.func.name);
+                    s->detail = ak_strdup(dbuf);
+                    s->line = m->line;
+                    s->col = m->column;
+                    s->len = utf8_cp_len(m->as.func.name);
+                }
+            }
+        }
+    }
+    return count;
+}
+
+static void free_lsp_symbols(LspSymbolInfo *syms, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        free(syms[i].name);
+        free(syms[i].kind);
+        free(syms[i].detail);
+    }
 }
 
 static void publish_diagnostics(const char *uri, const char *src) {
@@ -168,6 +434,42 @@ static void publish_diagnostics(const char *uri, const char *src) {
     diag_list_free(&diags);
 }
 
+static int semantic_token_type(const Token *t) {
+    if (t->type >= TOKEN_KW_IF && t->type <= TOKEN_KW_IN) {
+        if (t->type == TOKEN_KW_VOID) return 1; /* type */
+        return 0; /* keyword */
+    }
+    if (t->type == TOKEN_INTEGER || t->type == TOKEN_FLOAT) return 4;
+    if (t->type == TOKEN_STRING || t->type == TOKEN_CHAR) return 5;
+    if (t->type >= TOKEN_PLUS && t->type <= TOKEN_LOGICAL_OR) return 7;
+    if (t->type == TOKEN_IDENTIFIER && t->lexeme) {
+        const char *s = t->lexeme;
+        if (strcmp(s, "match") == 0 || strcmp(s, "trait") == 0 || strcmp(s, "impl") == 0 ||
+            strcmp(s, "unsafe") == 0 || strcmp(s, "ያልተጠበቀ") == 0 ||
+            strcmp(s, "extern") == 0 || strcmp(s, "ውጭ") == 0 ||
+            strcmp(s, "async") == 0 || strcmp(s, "await") == 0 || strcmp(s, "ጠብቅ") == 0 ||
+            strcmp(s, "as") == 0 || strcmp(s, "self") == 0 || strcmp(s, "where") == 0) {
+            return 0; /* keyword */
+        }
+        if (strcmp(s, "int") == 0 || strcmp(s, "i8") == 0 || strcmp(s, "i16") == 0 ||
+            strcmp(s, "i32") == 0 || strcmp(s, "i64") == 0 || strcmp(s, "u8") == 0 ||
+            strcmp(s, "u16") == 0 || strcmp(s, "u32") == 0 || strcmp(s, "u64") == 0 ||
+            strcmp(s, "float") == 0 || strcmp(s, "f32") == 0 || strcmp(s, "f64") == 0 ||
+            strcmp(s, "bool") == 0 || strcmp(s, "str") == 0 || strcmp(s, "string") == 0 ||
+            strcmp(s, "char") == 0 || strcmp(s, "Future") == 0 || strcmp(s, "Option") == 0 ||
+            strcmp(s, "Result") == 0 || strcmp(s, "ተስፋ") == 0) {
+            return 1; /* type */
+        }
+        if (strcmp(s, "println") == 0 || strcmp(s, "print") == 0 ||
+            strcmp(s, "አትም") == 0 || strcmp(s, "len") == 0 ||
+            strcmp(s, "push") == 0 || strcmp(s, "pop") == 0) {
+            return 2; /* function */
+        }
+        return 3; /* variable */
+    }
+    return -1;
+}
+
 int lsp_cmd(void) {
     bool running = true;
     while (running) {
@@ -191,15 +493,18 @@ int lsp_cmd(void) {
         find_json_field(body, "uri", uri, sizeof(uri));
 
         if (strcmp(method, "initialize") == 0) {
-            char resp[1024];
+            char resp[2048];
             snprintf(resp, sizeof(resp),
                 "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"capabilities\":{"
                 "\"textDocumentSync\":1,"
-                "\"completionProvider\":{\"triggerCharacters\":[\".\"]},"
+                "\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},"
                 "\"hoverProvider\":true,"
                 "\"definitionProvider\":true,"
-                "\"documentFormattingProvider\":true"
-                "},\"serverInfo\":{\"name\":\"aksum-lsp\",\"version\":\"1.0.0\"}}}",
+                "\"referencesProvider\":true,"
+                "\"renameProvider\":true,"
+                "\"documentFormattingProvider\":true,"
+                "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]},\"full\":true}"
+                "},\"serverInfo\":{\"name\":\"aksum-lsp\",\"version\":\"2.0.0\"}}}",
                 has_id ? id_buf : "null");
             lsp_send_raw(resp);
         } else if (strcmp(method, "shutdown") == 0) {
@@ -217,28 +522,211 @@ int lsp_cmd(void) {
             }
             free(txt);
         } else if (strcmp(method, "textDocument/completion") == 0) {
-            char resp[2048];
-            snprintf(resp, sizeof(resp),
+            const char *src = uri[0] ? lsp_get_doc(uri) : NULL;
+            LspSymbolInfo syms[128];
+            size_t sym_cnt = 0;
+            if (src) {
+                DiagList diags; diag_list_init(&diags);
+                TokenList toks = {0}; char *norm = NULL;
+                if (lexer_tokenize(src, strlen(src), &toks, &diags, &norm)) {
+                    ASTNode *prog = parser_parse(&toks, &diags);
+                    if (prog) sym_cnt = collect_doc_symbols(prog, NULL, 0, syms, 128);
+                    ast_free(prog);
+                }
+                token_list_free(&toks); free(norm); diag_list_free(&diags);
+            }
+            size_t cap = 4096 + sym_cnt * 256;
+            char *resp = (char *)ak_malloc(cap);
+            size_t pos = (size_t)snprintf(resp, cap,
                 "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":["
                 "{\"label\":\"func\",\"kind\":14},{\"label\":\"ተግባር\",\"kind\":14},"
+                "{\"label\":\"async\",\"kind\":14},{\"label\":\"await\",\"kind\":14},"
+                "{\"label\":\"ጠብቅ\",\"kind\":14},{\"label\":\"Future\",\"kind\":7},"
                 "{\"label\":\"var\",\"kind\":14},{\"label\":\"ለውጥ\",\"kind\":14},"
+                "{\"label\":\"const\",\"kind\":14},{\"label\":\"ቋሚ\",\"kind\":14},"
                 "{\"label\":\"struct\",\"kind\":14},{\"label\":\"መዋቅር\",\"kind\":14},"
-                "{\"label\":\"import\",\"kind\":14},{\"label\":\"println\",\"kind\":3},"
-                "{\"label\":\"አትም\",\"kind\":3},{\"label\":\"return\",\"kind\":14},"
-                "{\"label\":\"ተመለስ\",\"kind\":14}]}",
+                "{\"label\":\"enum\",\"kind\":14},{\"label\":\"trait\",\"kind\":14},"
+                "{\"label\":\"impl\",\"kind\":14},{\"label\":\"match\",\"kind\":14},"
+                "{\"label\":\"unsafe\",\"kind\":14},{\"label\":\"import\",\"kind\":14},"
+                "{\"label\":\"println\",\"kind\":3},{\"label\":\"አትም\",\"kind\":3},"
+                "{\"label\":\"return\",\"kind\":14},{\"label\":\"ተመለስ\",\"kind\":14}",
                 has_id ? id_buf : "null");
+            for (size_t i = 0; i < sym_cnt && pos + 256 < cap; i++) {
+                int k = strcmp(syms[i].kind, "func") == 0 ? 3 :
+                        strcmp(syms[i].kind, "struct") == 0 ? 22 :
+                        strcmp(syms[i].kind, "enum") == 0 ? 13 :
+                        strcmp(syms[i].kind, "trait") == 0 ? 8 : 6;
+                char *en = json_escape_str(syms[i].name);
+                char *ed = json_escape_str(syms[i].detail);
+                pos += (size_t)snprintf(resp + pos, cap - pos,
+                    ",{\"label\":\"%s\",\"kind\":%d,\"detail\":\"%s\"}", en, k, ed);
+                free(en); free(ed);
+            }
+            snprintf(resp + pos, cap - pos, "]}");
             lsp_send_raw(resp);
-        } else if (strcmp(method, "textDocument/hover") == 0) {
-            char resp[512];
-            snprintf(resp, sizeof(resp),
-                "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"contents\":{\"kind\":\"markdown\","
-                "\"value\":\"**AKSUM Native Symbol**\"}}}",
-                has_id ? id_buf : "null");
+            free(resp);
+            free_lsp_symbols(syms, sym_cnt);
+        } else if (strcmp(method, "textDocument/hover") == 0 ||
+                   strcmp(method, "textDocument/definition") == 0 ||
+                   strcmp(method, "textDocument/references") == 0 ||
+                   strcmp(method, "textDocument/rename") == 0) {
+            const char *src = uri[0] ? lsp_get_doc(uri) : NULL;
+            size_t line0 = 0, col0 = 0;
+            bool has_pos = find_json_position(body, &line0, &col0);
+            char sym_name[256] = "";
+            TokenList toks = {0};
+            char *norm = NULL;
+            ASTNode *prog = NULL;
+            DiagList diags; diag_list_init(&diags);
+            if (src && has_pos && lexer_tokenize(src, strlen(src), &toks, &diags, &norm)) {
+                const Token *tok = find_token_at_pos(&toks, line0, col0);
+                if (tok && tok->lexeme) snprintf(sym_name, sizeof(sym_name), "%s", tok->lexeme);
+                prog = parser_parse(&toks, &diags);
+            }
+
+            if (strcmp(method, "textDocument/hover") == 0) {
+                LspSymbolInfo syms[32];
+                size_t cnt = (prog && sym_name[0]) ? collect_doc_symbols(prog, sym_name, line0 + 1, syms, 32) : 0;
+                char resp[2048];
+                if (cnt > 0) {
+                    char *ed = json_escape_str(syms[0].detail);
+                    snprintf(resp, sizeof(resp),
+                        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"contents\":{\"kind\":\"markdown\","
+                        "\"value\":\"```aksum\\n%s\\n```\"}}}",
+                        has_id ? id_buf : "null", ed);
+                    free(ed);
+                    free_lsp_symbols(syms, cnt);
+                } else if (sym_name[0]) {
+                    char *es = json_escape_str(sym_name);
+                    snprintf(resp, sizeof(resp),
+                        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"contents\":{\"kind\":\"markdown\","
+                        "\"value\":\"`%s` (AKSUM 2.0 symbol)\"}}}",
+                        has_id ? id_buf : "null", es);
+                    free(es);
+                } else {
+                    snprintf(resp, sizeof(resp), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}",
+                             has_id ? id_buf : "null");
+                }
+                lsp_send_raw(resp);
+            } else if (strcmp(method, "textDocument/definition") == 0) {
+                LspSymbolInfo syms[32];
+                size_t cnt = (prog && sym_name[0]) ? collect_doc_symbols(prog, sym_name, line0 + 1, syms, 32) : 0;
+                if (cnt > 0) {
+                    size_t dl = syms[0].line > 0 ? syms[0].line - 1 : 0;
+                    size_t dc = syms[0].col > 0 ? syms[0].col - 1 : 0;
+                    char *euri = json_escape_str(uri);
+                    char resp[2048];
+                    snprintf(resp, sizeof(resp),
+                        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"uri\":\"%s\",\"range\":"
+                        "{\"start\":{\"line\":%zu,\"character\":%zu},"
+                        "\"end\":{\"line\":%zu,\"character\":%zu}}}}",
+                        has_id ? id_buf : "null", euri, dl, dc, dl, dc + syms[0].len);
+                    free(euri);
+                    lsp_send_raw(resp);
+                    free_lsp_symbols(syms, cnt);
+                } else {
+                    char resp[256];
+                    snprintf(resp, sizeof(resp), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}",
+                             has_id ? id_buf : "null");
+                    lsp_send_raw(resp);
+                }
+            } else if (strcmp(method, "textDocument/references") == 0) {
+                size_t cap = 1024 + toks.count * 128;
+                char *resp = (char *)ak_malloc(cap);
+                char *euri = json_escape_str(uri);
+                size_t pos = (size_t)snprintf(resp, cap, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[",
+                                              has_id ? id_buf : "null");
+                bool first = true;
+                if (sym_name[0]) {
+                    size_t slen = utf8_cp_len(sym_name);
+                    for (size_t i = 0; i < toks.count && pos + 256 < cap; i++) {
+                        const Token *t = &toks.items[i];
+                        if (t->type == TOKEN_IDENTIFIER && t->lexeme && strcmp(t->lexeme, sym_name) == 0) {
+                            size_t tl = t->line > 0 ? t->line - 1 : 0;
+                            size_t tc = t->column > 0 ? t->column - 1 : 0;
+                            pos += (size_t)snprintf(resp + pos, cap - pos,
+                                "%s{\"uri\":\"%s\",\"range\":{\"start\":{\"line\":%zu,\"character\":%zu},"
+                                "\"end\":{\"line\":%zu,\"character\":%zu}}}",
+                                first ? "" : ",", euri, tl, tc, tl, tc + slen);
+                            first = false;
+                        }
+                    }
+                }
+                snprintf(resp + pos, cap - pos, "]}");
+                free(euri);
+                lsp_send_raw(resp);
+                free(resp);
+            } else { /* textDocument/rename */
+                char new_name[256] = "";
+                find_json_field(body, "newName", new_name, sizeof(new_name));
+                size_t cap = 1024 + toks.count * 160;
+                char *resp = (char *)ak_malloc(cap);
+                char *euri = json_escape_str(uri);
+                char *enew = json_escape_str(new_name);
+                size_t pos = (size_t)snprintf(resp, cap,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"changes\":{\"%s\":[",
+                    has_id ? id_buf : "null", euri);
+                bool first = true;
+                if (sym_name[0] && new_name[0]) {
+                    size_t slen = utf8_cp_len(sym_name);
+                    for (size_t i = 0; i < toks.count && pos + 256 < cap; i++) {
+                        const Token *t = &toks.items[i];
+                        if (t->type == TOKEN_IDENTIFIER && t->lexeme && strcmp(t->lexeme, sym_name) == 0) {
+                            size_t tl = t->line > 0 ? t->line - 1 : 0;
+                            size_t tc = t->column > 0 ? t->column - 1 : 0;
+                            pos += (size_t)snprintf(resp + pos, cap - pos,
+                                "%s{\"range\":{\"start\":{\"line\":%zu,\"character\":%zu},"
+                                "\"end\":{\"line\":%zu,\"character\":%zu}},\"newText\":\"%s\"}",
+                                first ? "" : ",", tl, tc, tl, tc + slen, enew);
+                            first = false;
+                        }
+                    }
+                }
+                snprintf(resp + pos, cap - pos, "]}}}");
+                free(euri); free(enew);
+                lsp_send_raw(resp);
+                free(resp);
+            }
+
+            ast_free(prog);
+            token_list_free(&toks);
+            free(norm);
+            diag_list_free(&diags);
+        } else if (strcmp(method, "textDocument/semanticTokens/full") == 0) {
+            const char *src = uri[0] ? lsp_get_doc(uri) : NULL;
+            TokenList toks = {0};
+            char *norm = NULL;
+            DiagList diags; diag_list_init(&diags);
+            if (src) lexer_tokenize(src, strlen(src), &toks, &diags, &norm);
+            size_t cap = 512 + toks.count * 40;
+            char *resp = (char *)ak_malloc(cap);
+            size_t pos = (size_t)snprintf(resp, cap, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"data\":[",
+                                          has_id ? id_buf : "null");
+            size_t prev_line = 0, prev_col = 0;
+            bool first = true;
+            for (size_t i = 0; i < toks.count && pos + 64 < cap; i++) {
+                const Token *t = &toks.items[i];
+                if (t->type == TOKEN_EOF) continue;
+                int st = semantic_token_type(t);
+                if (st < 0) continue;
+                size_t l0 = t->line > 0 ? t->line - 1 : 0;
+                size_t c0 = t->column > 0 ? t->column - 1 : 0;
+                size_t dl = l0 >= prev_line ? (l0 - prev_line) : 0;
+                size_t dc = (dl == 0) ? (c0 >= prev_col ? c0 - prev_col : 0) : c0;
+                size_t len = utf8_cp_len(t->lexeme);
+                if (len == 0) len = 1;
+                pos += (size_t)snprintf(resp + pos, cap - pos, "%s%zu,%zu,%zu,%d,0",
+                                      first ? "" : ",", dl, dc, len, st);
+                first = false;
+                prev_line = l0;
+                prev_col = c0;
+            }
+            snprintf(resp + pos, cap - pos, "]}}");
             lsp_send_raw(resp);
-        } else if (strcmp(method, "textDocument/definition") == 0) {
-            char resp[512];
-            snprintf(resp, sizeof(resp), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", has_id ? id_buf : "null");
-            lsp_send_raw(resp);
+            free(resp);
+            token_list_free(&toks);
+            free(norm);
+            diag_list_free(&diags);
         } else if (strcmp(method, "textDocument/formatting") == 0) {
             const char *src = uri[0] ? lsp_get_doc(uri) : NULL;
             if (!src) {
@@ -292,5 +780,6 @@ int lsp_cmd(void) {
         free(g_docs[i].uri);
         free(g_docs[i].text);
     }
+    g_doc_count = 0;
     return 0;
 }

@@ -25,6 +25,8 @@ LIB_SRCS := \
 	src/codegen_x86_64.c \
 	src/x86_64_enc.c \
 	src/elf64.c \
+	src/elf_obj.c \
+	src/linker.c \
 	src/rt_x86_64.c \
 	src/codegen_elf64.c \
 	src/module.c \

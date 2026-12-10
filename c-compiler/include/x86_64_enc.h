@@ -58,13 +58,17 @@ typedef enum {
 typedef enum {
     X64_FIXUP_LABEL_REL32 = 0,
     X64_FIXUP_RODATA_REL32,
-    X64_FIXUP_DATA_REL32
+    X64_FIXUP_DATA_REL32,
+    X64_FIXUP_EXT_PLT32,
+    X64_FIXUP_EXT_PC32,
+    X64_FIXUP_EXT_GOTPCREL
 } X64FixupKind;
 
 typedef struct {
     X64FixupKind kind;
     size_t patch_offset;
     uint32_t target; /* label id or rodata/data offset */
+    char *sym_name;  /* external symbol name for EXT_* fixups */
 } X64Fixup;
 
 typedef struct {
@@ -89,6 +93,7 @@ uint32_t x64_new_label(X64Buf *b);
 void x64_bind_label(X64Buf *b, uint32_t lbl);
 
 bool x64_patch_fixups(X64Buf *b, uint64_t text_vaddr, uint64_t rodata_vaddr, uint64_t data_vaddr);
+bool x64_patch_local_labels(X64Buf *b);
 
 /* Stack & Register Moves */
 void x64_push(X64Buf *b, X64Reg r);
@@ -183,6 +188,9 @@ void x64_cvttss2si(X64Buf *b, X64Reg dst, X64Xmm src);
 void x64_jmp_lbl(X64Buf *b, uint32_t lbl);
 void x64_jcc_lbl(X64Buf *b, X64CC cc, uint32_t lbl);
 void x64_call_lbl(X64Buf *b, uint32_t lbl);
+void x64_call_ext(X64Buf *b, const char *sym_name);
+void x64_jmp_ext(X64Buf *b, const char *sym_name);
+void x64_mov_ext_got(X64Buf *b, X64Reg dst, const char *sym_name);
 void x64_call_reg(X64Buf *b, X64Reg reg);
 void x64_syscall(X64Buf *b);
 void x64_leave(X64Buf *b);

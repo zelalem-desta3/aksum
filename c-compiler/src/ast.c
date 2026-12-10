@@ -28,6 +28,7 @@ const char *datatype_name(DataType t) {
         case TYPE_FN: return "fn";
         case TYPE_REF: return "ref";
         case TYPE_PTR: return "ptr";
+        case TYPE_FUTURE: return "Future";
         case TYPE_NEVER: return "never";
         case TYPE_GENERIC: return "generic";
         case TYPE_ERROR: return "error";
@@ -173,6 +174,10 @@ static void mangle_rec(const TypeDesc *t, char **buf, size_t *len, size_t *cap) 
             sb_add(buf, len, cap, t->is_mut ? "ptrmut_" : "ptr_");
             mangle_rec(t->inner, buf, len, cap);
             break;
+        case TYPE_FUTURE:
+            sb_add(buf, len, cap, "fut_");
+            mangle_rec(t->inner, buf, len, cap);
+            break;
         default:
             sb_add(buf, len, cap, datatype_name(t->kind));
             break;
@@ -236,6 +241,11 @@ static void str_rec(const TypeDesc *t, char **buf, size_t *len, size_t *cap) {
         case TYPE_PTR:
             sb_add(buf, len, cap, t->is_mut ? "*mut " : "*");
             str_rec(t->inner, buf, len, cap);
+            break;
+        case TYPE_FUTURE:
+            sb_add(buf, len, cap, "Future<");
+            str_rec(t->inner, buf, len, cap);
+            sb_add(buf, len, cap, ">");
             break;
         default:
             sb_add(buf, len, cap, datatype_name(t->kind));
@@ -366,6 +376,7 @@ ASTNode *ast_clone(const ASTNode *node) {
             c->as.func.is_unsafe = node->as.func.is_unsafe;
             c->as.func.is_async = node->as.func.is_async;
             c->as.func.is_extern = node->as.func.is_extern;
+            c->as.func.is_variadic = node->as.func.is_variadic;
             c->as.func.export_name = node->as.func.export_name ? ak_strdup(node->as.func.export_name) : NULL;
             c->as.func.mangled_override = node->as.func.mangled_override ? ak_strdup(node->as.func.mangled_override) : NULL;
             break;
@@ -586,6 +597,7 @@ ASTNode *ast_clone(const ASTNode *node) {
             c->as.call.resolved_callee = node->as.call.resolved_callee ? ak_strdup(node->as.call.resolved_callee) : NULL;
             c->as.call.is_indirect_fn = node->as.call.is_indirect_fn;
             c->as.call.is_method_call = node->as.call.is_method_call;
+            c->as.call.is_async_call = node->as.call.is_async_call;
             c->as.call.arg_count = node->as.call.arg_count;
             if (c->as.call.arg_count > 0) {
                 c->as.call.args = (ASTNode **)ak_calloc(c->as.call.arg_count, sizeof(ASTNode *));
@@ -699,6 +711,7 @@ ASTNode *ast_clone(const ASTNode *node) {
             c->as.unary.operand = ast_clone(node->as.unary.operand);
             c->as.unary.is_mut_ref = node->as.unary.is_mut_ref;
             c->as.unary.is_raw_addr = node->as.unary.is_raw_addr;
+            c->as.unary.is_await = node->as.unary.is_await;
             break;
 
         case AST_INTEGER:

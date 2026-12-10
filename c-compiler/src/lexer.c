@@ -304,6 +304,14 @@ bool lexer_tokenize(const char *raw_utf8, size_t raw_len, TokenList *out_tokens,
                     else if (esc == '0') out_ch = '\0';
                     else if (esc == '"') out_ch = '"';
                     else if (esc == '\\') out_ch = '\\';
+                    else if (esc == 'x' && cur.pos + 2 <= cur.len &&
+                             utf8_is_hex_digit((uint32_t)(unsigned char)cur.src[cur.pos]) &&
+                             utf8_is_hex_digit((uint32_t)(unsigned char)cur.src[cur.pos + 1])) {
+                        char hb[3] = {cur.src[cur.pos], cur.src[cur.pos + 1], '\0'};
+                        out_ch = (char)strtol(hb, NULL, 16);
+                        advance_cp(&cur);
+                        advance_cp(&cur);
+                    }
                     if (slen + 2 >= cap) { cap *= 2; buf = (char *)ak_realloc(buf, cap); }
                     buf[slen++] = out_ch;
                 } else {
@@ -384,6 +392,7 @@ bool lexer_tokenize(const char *raw_utf8, size_t raw_len, TokenList *out_tokens,
 
         /* Multi-char operators */
         static const struct { const char *lit; TokenType type; } MULTI[] = {
+            {"...", TOKEN_ELLIPSIS},
             {"..=", TOKEN_DOT_DOT_EQUAL},
             {"..", TOKEN_DOT_DOT},
             {"->", TOKEN_ARROW},

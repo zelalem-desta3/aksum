@@ -244,6 +244,16 @@ static TypeDesc *parse_type_desc(Parser *p) {
             }
             consume_gt_in_type(p);
         }
+        if (td->kind == TYPE_STRUCT && td->name &&
+            (strcmp(td->name, "Future") == 0 || strcmp(td->name, "ተስፋ") == 0) &&
+            td->param_count == 1) {
+            TypeDesc *ft = typedesc_new(TYPE_FUTURE);
+            ft->inner = td->params[0];
+            td->params[0] = NULL;
+            td->param_count = 0;
+            typedesc_free(td);
+            return ft;
+        }
         return td;
     }
 
@@ -744,7 +754,19 @@ static ASTNode *parse_postfix(Parser *p) {
             } else {
                 for (size_t i = 0; i < targ_count; i++) typedesc_free(targs[i]);
                 free(targs);
-                expr = n;
+                if (!is_static && n->as.member_expr.property &&
+                    (strcmp(n->as.member_expr.property, "await") == 0 ||
+                     strcmp(n->as.member_expr.property, "ጠብቅ") == 0)) {
+                    ASTNode *aw = ast_new(AST_UNARY_OP, t->line, t->column);
+                    aw->as.unary.op = TOKEN_IDENTIFIER;
+                    aw->as.unary.operand = expr;
+                    aw->as.unary.is_await = true;
+                    n->as.member_expr.object = NULL;
+                    ast_free(n);
+                    expr = aw;
+                } else {
+                    expr = n;
+                }
             }
         } else if (match_tok(p, TOKEN_LPAREN)) {
             const Token *t = previous(p);
@@ -771,6 +793,25 @@ static ASTNode *parse_postfix(Parser *p) {
 }
 
 static ASTNode *parse_unary(Parser *p) {
+    if (is_tok_ident(peek(p), "await", "ጠብቅ")) {
+        const Token *nt = peek_n(p, 1);
+        if (nt->type != TOKEN_EQUAL && nt->type != TOKEN_PLUS_EQUAL &&
+            nt->type != TOKEN_MINUS_EQUAL && nt->type != TOKEN_SEMICOLON &&
+            nt->type != TOKEN_COMMA && nt->type != TOKEN_RPAREN &&
+            nt->type != TOKEN_RBRACKET && nt->type != TOKEN_RBRACE &&
+            nt->type != TOKEN_COLON && nt->type != TOKEN_DOT &&
+            nt->type != TOKEN_EOF) {
+            const Token *t = advance_tok(p);
+            p->depth++;
+            ASTNode *op = parse_unary(p);
+            p->depth--;
+            ASTNode *n = ast_new(AST_UNARY_OP, t->line, t->column);
+            n->as.unary.op = TOKEN_IDENTIFIER;
+            n->as.unary.operand = op;
+            n->as.unary.is_await = true;
+            return n;
+        }
+    }
     if (match_tok(p, TOKEN_MINUS) || match_tok(p, TOKEN_BANG) ||
         match_tok(p, TOKEN_TILDE) || match_tok(p, TOKEN_STAR) ||
         match_tok(p, TOKEN_AMPERSAND)) {
@@ -1504,6 +1545,10 @@ static ASTNode *parse_function_ex(Parser *p, const Token *ft, bool allow_bodyles
 
     if (!check(p, TOKEN_RPAREN)) {
         do {
+            if (allow_bodyless && match_tok(p, TOKEN_ELLIPSIS)) {
+                fn->as.func.is_variadic = true;
+                break;
+            }
             bool is_mut = match_ctx_kw(p, "mut", NULL);
             bool saw_amp = false;
             if (match_tok(p, TOKEN_AMPERSAND)) {
@@ -1670,12 +1715,17 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
                     const Token *rk = consume(&p, TOKEN_IDENTIFIER, "Expected repr kind");
                     if (rk && strcmp(rk->lexeme, "C") == 0) attr_repr_c = true;
                     consume(&p, TOKEN_RPAREN, "')' expected");
-                } else if (strcmp(an->lexeme, "export") == 0 && match_tok(&p, TOKEN_LPAREN)) {
-                    if (match_tok(&p, TOKEN_STRING)) {
+                } else if (strcmp(an->lexeme, "export") == 0) {
+                    if (match_tok(&p, TOKEN_LPAREN)) {
+                        if (match_tok(&p, TOKEN_STRING)) {
+                            free(attr_export);
+                            attr_export = ak_strdup(previous(&p)->string_value);
+                        }
+                        consume(&p, TOKEN_RPAREN, "')' expected");
+                    } else {
                         free(attr_export);
-                        attr_export = ak_strdup(previous(&p)->string_value);
+                        attr_export = ak_strdup("");
                     }
-                    consume(&p, TOKEN_RPAREN, "')' expected");
                 }
             }
         }
@@ -1704,6 +1754,10 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
             fn->as.func.is_inline = mod_inline;
             fn->as.func.is_unsafe = mod_unsafe;
             fn->as.func.is_async = mod_async;
+            if (attr_export && attr_export[0] == '\0') {
+                free(attr_export);
+                attr_export = ak_strdup(fn->as.func.name);
+            }
             fn->as.func.export_name = attr_export;
             attr_export = NULL;
             if (prog->as.program.function_count == fcap) {

@@ -193,6 +193,23 @@ bool manifest_load(const char *toml_path, AksumManifest *out, DiagList *diags) {
             parse_inline_dep(v_raw, &dv, &dp, &ds);
             manifest_set_dep(out, k, dv, dp, ds);
             free(dv); free(dp); free(ds);
+        } else if (strcmp(section, "workspace") == 0 && strcmp(k, "members") == 0) {
+            char *arr = ak_strdup(v_raw);
+            char *t = trim_ws(arr);
+            size_t tn = strlen(t);
+            if (tn >= 2 && t[0] == '[' && t[tn - 1] == ']') {
+                t[tn - 1] = '\0';
+                char *sp = NULL;
+                for (char *tok = strtok_r(t + 1, ",", &sp); tok; tok = strtok_r(NULL, ",", &sp)) {
+                    char *mv = unquote(tok);
+                    if (mv[0]) {
+                        out->workspace_members = (char **)ak_realloc(out->workspace_members,
+                                                                     (out->workspace_count + 1) * sizeof(char *));
+                        out->workspace_members[out->workspace_count++] = ak_strdup(mv);
+                    }
+                }
+            }
+            free(arr);
         }
         free(v_copy);
     }
@@ -239,6 +256,13 @@ bool manifest_save(const char *toml_path, const AksumManifest *m, DiagList *diag
         } else {
             fprintf(f, "%s = \"%s\"\n", d->name, d->version ? d->version : "0.1.0");
         }
+    }
+    if (m->workspace_count > 0) {
+        fprintf(f, "\n[workspace]\nmembers = [");
+        for (size_t i = 0; i < m->workspace_count; i++) {
+            fprintf(f, "%s\"%s\"", i > 0 ? ", " : "", m->workspace_members[i]);
+        }
+        fprintf(f, "]\n");
     }
     fclose(f);
     return true;
@@ -298,6 +322,10 @@ void manifest_free(AksumManifest *m) {
         free(m->deps[i].sha256);
     }
     free(m->deps);
+    for (size_t i = 0; i < m->workspace_count; i++) {
+        free(m->workspace_members[i]);
+    }
+    free(m->workspace_members);
     memset(m, 0, sizeof(*m));
 }
 
@@ -438,6 +466,58 @@ static long long max_mtime_recursive(const char *dir_path) {
     return best;
 }
 
+static void hash_file_into(AksumSha256 *ctx, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    aksum_sha256_update(ctx, (const uint8_t *)path, strlen(path) + 1);
+    uint8_t buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        aksum_sha256_update(ctx, buf, n);
+    }
+    fclose(f);
+}
+
+static void hash_dir_recursive(AksumSha256 *ctx, const char *dir_path) {
+    struct stat st;
+    if (stat(dir_path, &st) != 0) return;
+    if (!S_ISDIR(st.st_mode)) {
+        hash_file_into(ctx, dir_path);
+        return;
+    }
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char sub[4096];
+        snprintf(sub, sizeof(sub), "%s/%s", dir_path, de->d_name);
+        hash_dir_recursive(ctx, sub);
+    }
+    closedir(d);
+}
+
+static void compute_project_input_sha256(const char *project_root, const char *entry_path, char out_hex[65]) {
+    AksumSha256 ctx;
+    aksum_sha256_init(&ctx);
+    hash_file_into(&ctx, entry_path);
+    char src_dir[4096], toml_p[4096], pkgs_dir[4096];
+    snprintf(src_dir, sizeof(src_dir), "%s/src", project_root);
+    snprintf(toml_p, sizeof(toml_p), "%s/aksum.toml", project_root);
+    snprintf(pkgs_dir, sizeof(pkgs_dir), "%s/.aksum/pkgs", project_root);
+    hash_dir_recursive(&ctx, src_dir);
+    hash_file_into(&ctx, toml_p);
+    hash_dir_recursive(&ctx, pkgs_dir);
+    uint8_t digest[32];
+    aksum_sha256_final(&ctx, digest);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out_hex[i * 2] = hex[(digest[i] >> 4) & 0xf];
+        out_hex[i * 2 + 1] = hex[digest[i] & 0xf];
+    }
+    out_hex[64] = '\0';
+}
+
 bool project_cache_is_fresh(const char *project_root,
                             const char *entry_path,
                             const char *output_path,
@@ -450,16 +530,22 @@ bool project_cache_is_fresh(const char *project_root,
     snprintf(cache_path, sizeof(cache_path), "%s/.aksum/cache/build.cache", project_root);
     FILE *f = fopen(cache_path, "rb");
     if (!f) return false;
-    char cached_entry[4096] = "", cached_out[4096] = "";
+    char cached_entry[4096] = "", cached_out[4096] = "", cached_hash[128] = "";
     int cached_opt = -1, cached_sz = -1;
     long long cached_mtime = 0;
-    int matched = fscanf(f, "entry=%4095[^\n]\nout=%4095[^\n]\nopt=%d\nsize=%d\nmtime=%lld\n",
-                         cached_entry, cached_out, &cached_opt, &cached_sz, &cached_mtime);
+    int matched = fscanf(f, "entry=%4095[^\n]\nout=%4095[^\n]\nopt=%d\nsize=%d\nmtime=%lld\nhash=%127[^\n]\n",
+                         cached_entry, cached_out, &cached_opt, &cached_sz, &cached_mtime, cached_hash);
     fclose(f);
-    if (matched != 5) return false;
+    if (matched < 5) return false;
     if (strcmp(cached_entry, entry_path) != 0 || strcmp(cached_out, output_path) != 0 ||
         cached_opt != opt_level || cached_sz != (opt_size ? 1 : 0)) {
         return false;
+    }
+
+    if (matched >= 6 && cached_hash[0]) {
+        char cur_hash[65];
+        compute_project_input_sha256(project_root, entry_path, cur_hash);
+        if (strcmp(cur_hash, cached_hash) != 0) return false;
     }
 
     long long src_mtime = max_mtime_recursive(entry_path);
@@ -501,10 +587,13 @@ void project_cache_record(const char *project_root,
     if (m2 > src_mtime) src_mtime = m2;
     if (m3 > src_mtime) src_mtime = m3;
 
+    char cur_hash[65];
+    compute_project_input_sha256(project_root, entry_path, cur_hash);
+
     FILE *f = fopen(cache_path, "wb");
     if (!f) return;
-    fprintf(f, "entry=%s\nout=%s\nopt=%d\nsize=%d\nmtime=%lld\n",
-            entry_path, output_path, opt_level, opt_size ? 1 : 0, src_mtime);
+    fprintf(f, "entry=%s\nout=%s\nopt=%d\nsize=%d\nmtime=%lld\nhash=%s\n",
+            entry_path, output_path, opt_level, opt_size ? 1 : 0, src_mtime, cur_hash);
     fclose(f);
 }
 

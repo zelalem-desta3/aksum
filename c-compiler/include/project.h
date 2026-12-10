@@ -25,6 +25,8 @@ typedef struct {
     char *test_dir;
     AksumDep *deps;
     size_t dep_count;
+    char **workspace_members;
+    size_t workspace_count;
 } AksumManifest;
 
 bool manifest_load(const char *toml_path, AksumManifest *out, DiagList *diags);

@@ -123,6 +123,7 @@ typedef struct {
     IROperand src2;
     char *call_target;
     int call_argc;
+    bool is_c_abi;
     size_t target_bb;
     size_t false_bb;
     size_t line;
@@ -145,6 +146,7 @@ typedef struct {
 typedef struct {
     char *name;
     char *asm_name;
+    char *export_name;
     IRType return_type;
     int param_count;
     char **param_names;
@@ -159,12 +161,24 @@ typedef struct {
 } IRFunction;
 
 typedef struct {
+    char *name;
+    IRType return_type;
+    IRType *param_types;
+    int param_count;
+    bool is_variadic;
+} IRExternFn;
+
+typedef struct {
     char **strings;
     size_t string_count;
     size_t string_cap;
     IRFunction *functions;
     size_t function_count;
     size_t function_cap;
+    IRExternFn *extern_fns;
+    size_t extern_fn_count;
+    int opt_level;
+    bool opt_size;
 } IRModule;
 
 IRModule *ir_lower(const ASTNode *program, const SemanticContext *ctx, DiagList *diags);

@@ -3,8 +3,10 @@
 #include "codegen_elf64.h"
 #include "codegen_x86_64.h"
 #include "diag.h"
+#include "elf_obj.h"
 #include "ir.h"
 #include "lexer.h"
+#include "linker.h"
 #include "mem.h"
 #include "module.h"
 #include "parser.h"
@@ -18,16 +20,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
-#define AKSUM_VERSION_STR "aksum 2.1.0 (AKSUM Native 1.0 C11 standalone compiler, target x86_64-linux ELF64)"
+#define AKSUM_VERSION_STR "aksum 2.1.0 (AKSUM Native 2.0 C11 standalone compiler, target x86_64-linux ELF64)"
 
 static void print_usage(void) {
     printf("AKSUM Ge'ez Native Compiler & Development Environment\n");
     printf("Usage:\n");
     printf("  aksum new <name>                 Create a new AKSUM project\n");
     printf("  aksum init                       Initialize aksum.toml in current directory\n");
-    printf("  aksum build [file.ak] [options]  Compile file or aksum.toml project\n");
+    printf("  aksum build [files...] [options] Compile file(s), .o/.a/.so, or aksum.toml project\n");
     printf("  aksum run [file.ak] [-- args]    Build and execute file or project\n");
+    printf("  aksum link <objs...> -o <out>    Independent native ELF64/archive linker\n");
+    printf("  aksum ar <out.a> <objs...>       Create static archive (.a)\n");
     printf("  aksum test [path] [options]      Discover and run AKSUM tests\n");
     printf("  aksum clean                      Remove target/ and build caches\n");
     printf("  aksum check <file.ak>            Typecheck and verify without emitting\n");
@@ -35,12 +40,21 @@ static void print_usage(void) {
     printf("  aksum pkg <subcmd> ...           Offline package manager (.akpkg)\n");
     printf("  aksum doc [path] [-o dir]        Generate Markdown + HTML API docs\n");
     printf("  aksum debug <exe> [-- args]      Interactive ptrace native debugger\n");
+    printf("  aksum prof <exe|file.ak>         Statistical PC + rusage native profiler\n");
     printf("  aksum lsp                        Start JSON-RPC 2.0 Language Server\n");
     printf("  aksum doctor                     Verify standalone toolchain health\n");
     printf("  aksum version                    Show compiler version\n");
-    printf("\nBuild Options:\n");
-    printf("  -o <output>                      Output binary path\n");
-    printf("  -O0|-O1|-O2|-O3|-Os              Optimization level (default -O2)\n");
+    printf("\nBuild & Link Options:\n");
+    printf("  -o <output>                      Output binary/object/library path\n");
+    printf("  -c | --emit-obj                  Emit relocatable ELF64 object (.o)\n");
+    printf("  --shared                         Emit shared library (.so, ET_DYN)\n");
+    printf("  --lib                            Emit static archive library (.a)\n");
+    printf("  --freestanding                   No AKSUM runtime startup or libc linkage\n");
+    printf("  --soname <name>                  Set DT_SONAME for shared library\n");
+    printf("  --emit-header <file.h>           Emit C header for @export / @repr(C) decls\n");
+    printf("  -l<lib>                          Link shared library (e.g. -lc, -lm, -ldl)\n");
+    printf("  -L<dir>                          Add shared library search directory\n");
+    printf("  -O0|-O1|-O2|-O3|-Os|-Oz          Optimization level (default -O2)\n");
     printf("  --debug | --release              Debug (-O0) or Release (-O2) profile\n");
     printf("  -f, --force                      Bypass incremental build cache\n");
     printf("  --offline                        Enforce offline build/package resolution\n");
@@ -55,7 +69,17 @@ static bool file_exists_here(const char *path) {
     return path && stat(path, &st) == 0;
 }
 
-static void default_output_name(const char *input_path, char *out_buf, size_t out_sz) {
+static bool has_ext(const char *s, const char *ext) {
+    if (!s || !ext) return false;
+    size_t ls = strlen(s), le = strlen(ext);
+    return ls >= le && strcmp(s + ls - le, ext) == 0;
+}
+
+static bool is_ak_source(const char *path) {
+    return has_ext(path, ".ak") || has_ext(path, ".aksum") || has_ext(path, ".አክ");
+}
+
+static void default_output_name(const char *input_path, const char *suffix, char *out_buf, size_t out_sz) {
     const char *slash = strrchr(input_path, '/');
     const char *base = slash ? slash + 1 : input_path;
     size_t len = strlen(base);
@@ -67,12 +91,23 @@ static void default_output_name(const char *input_path, char *out_buf, size_t ou
         len -= 7;
     }
     if (len == 0) {
-        snprintf(out_buf, out_sz, "a.out");
+        snprintf(out_buf, out_sz, "%s", (suffix && suffix[0]) ? "out" : "a.out");
         return;
     }
     if (len >= out_sz) len = out_sz - 1;
-    memcpy(out_buf, base, len);
-    out_buf[len] = '\0';
+    char stem[512];
+    size_t slen = len < sizeof(stem) - 1 ? len : sizeof(stem) - 1;
+    memcpy(stem, base, slen);
+    stem[slen] = '\0';
+    if (suffix && strcmp(suffix, ".so") == 0) {
+        snprintf(out_buf, out_sz, "lib%s.so", stem);
+    } else if (suffix && strcmp(suffix, ".a") == 0) {
+        snprintf(out_buf, out_sz, "lib%s.a", stem);
+    } else if (suffix && suffix[0]) {
+        snprintf(out_buf, out_sz, "%s%s", stem, suffix);
+    } else {
+        snprintf(out_buf, out_sz, "%s", stem);
+    }
 }
 
 typedef struct {
@@ -80,6 +115,11 @@ typedef struct {
     bool dump_ast;
     bool emit_ir;
     bool emit_asm;
+    bool emit_obj;
+    bool emit_shared;
+    bool emit_static_lib;
+    bool freestanding;
+    bool no_runtime;
     int opt_level;
     bool opt_explicit;
     bool opt_size;
@@ -87,8 +127,16 @@ typedef struct {
     bool offline;
     int jobs;
     const char *std_dir;
+    const char *soname;
+    const char *emit_header_path;
     const char *extra_dirs[32];
     size_t extra_dir_count;
+    const char *shared_libs[32];
+    size_t shared_lib_count;
+    const char *lib_dirs[32];
+    size_t lib_dir_count;
+    const char *extra_inputs[64];
+    size_t extra_input_count;
 } CompileFlags;
 
 static void infer_project_root(const char *input_path, char *out_root, size_t out_sz) {
@@ -165,6 +213,14 @@ static bool compile_frontend_to_ir(const char *input_path,
         semantic_context_free(&sctx);
         ast_free(program);
         return false;
+    }
+
+    if (flags && flags->emit_header_path && flags->emit_header_path[0]) {
+        if (!codegen_emit_c_header(program, flags->emit_header_path, diags)) {
+            semantic_context_free(&sctx);
+            ast_free(program);
+            return false;
+        }
     }
 
     if (!out_ir) {
@@ -279,6 +335,26 @@ static int cmd_fmt(const char *input_path, bool write_in_place) {
     return 0;
 }
 
+static CodegenBuildOpts build_opts_from_flags(const CompileFlags *flags,
+                                              const char *const *extra_inputs,
+                                              size_t extra_input_count) {
+    CodegenBuildOpts opts = {0};
+    if (flags) {
+        opts.freestanding = flags->freestanding;
+        opts.emit_obj = flags->emit_obj;
+        opts.emit_shared = flags->emit_shared;
+        opts.emit_static_lib = flags->emit_static_lib;
+        opts.shared_libs = flags->shared_libs;
+        opts.shared_lib_count = flags->shared_lib_count;
+        opts.lib_dirs = flags->lib_dirs;
+        opts.lib_dir_count = flags->lib_dir_count;
+        opts.soname = flags->soname;
+    }
+    opts.extra_inputs = extra_inputs;
+    opts.extra_input_count = extra_input_count;
+    return opts;
+}
+
 static int cmd_build_or_run(const char *argv0,
                             const char *input_path,
                             const char *output_path,
@@ -290,21 +366,31 @@ static int cmd_build_or_run(const char *argv0,
     DiagList diags;
     diag_list_init(&diags);
 
-    IRModule *mod = NULL;
-    if (!compile_frontend_to_ir(input_path, NULL, flags, &diags, &mod)) {
-        diag_print_all(&diags, input_path);
-        diag_list_free(&diags);
-        return 1;
+    /* Separate any extra .ak sources from .o/.a inputs */
+    const char *ak_extras[32];
+    size_t ak_extra_cnt = 0;
+    const char *bin_extras[64];
+    size_t bin_extra_cnt = 0;
+    if (flags) {
+        for (size_t i = 0; i < flags->extra_input_count; i++) {
+            const char *p = flags->extra_inputs[i];
+            if (is_ak_source(p)) {
+                if (ak_extra_cnt < 32) ak_extras[ak_extra_cnt++] = p;
+            } else {
+                if (bin_extra_cnt < 64) bin_extras[bin_extra_cnt++] = p;
+            }
+        }
     }
 
-    char tmp_dir[256] = {0};
     char exe_path[4096];
-    char asm_copy_path[4104];
+    char tmp_dir[256] = {0};
+    const char *out_suffix = flags->emit_obj ? ".o" :
+                             flags->emit_shared ? ".so" :
+                             flags->emit_static_lib ? ".a" : NULL;
 
     if (run_after_build) {
         if (!toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags)) {
             diag_print_all(&diags, input_path);
-            ir_module_free(mod);
             diag_list_free(&diags);
             return 1;
         }
@@ -312,16 +398,67 @@ static int cmd_build_or_run(const char *argv0,
     } else if (output_path) {
         snprintf(exe_path, sizeof(exe_path), "%s", output_path);
     } else {
-        default_output_name(input_path, exe_path, sizeof(exe_path));
+        default_output_name(input_path, out_suffix, exe_path, sizeof(exe_path));
+    }
+
+    /* If extra .ak source files were passed alongside main input, compile them to temp .o files */
+    char extra_obj_dir[256] = {0};
+    char extra_obj_paths[32][320];
+    if (ak_extra_cnt > 0) {
+        if (!toolchain_make_temp_dir(extra_obj_dir, sizeof(extra_obj_dir), &diags)) {
+            diag_print_all(&diags, input_path);
+            diag_list_free(&diags);
+            return 1;
+        }
+        for (size_t i = 0; i < ak_extra_cnt; i++) {
+            IRModule *em = NULL;
+            if (!compile_frontend_to_ir(ak_extras[i], NULL, flags, &diags, &em)) {
+                diag_print_all(&diags, ak_extras[i]);
+                diag_list_free(&diags);
+                return 1;
+            }
+            snprintf(extra_obj_paths[i], sizeof(extra_obj_paths[i]), "%s/extra_%zu.o", extra_obj_dir, i);
+            ElfObj obj;
+            bool ok_obj = codegen_elf64_build_module_obj(em, &obj, flags->freestanding, &diags) &&
+                          elf_obj_write_rel(extra_obj_paths[i], &obj, &diags);
+            elf_obj_free(&obj);
+            ir_module_free(em);
+            if (!ok_obj) {
+                diag_print_all(&diags, ak_extras[i]);
+                diag_list_free(&diags);
+                return 1;
+            }
+            if (bin_extra_cnt < 64) bin_extras[bin_extra_cnt++] = extra_obj_paths[i];
+        }
+    }
+
+    IRModule *mod = NULL;
+    if (!compile_frontend_to_ir(input_path, NULL, flags, &diags, &mod)) {
+        if (extra_obj_dir[0]) {
+            const char *ptrs[32];
+            for (size_t i = 0; i < ak_extra_cnt; i++) ptrs[i] = extra_obj_paths[i];
+            toolchain_cleanup_temp_dir(extra_obj_dir, ptrs, ak_extra_cnt);
+        }
+        diag_print_all(&diags, input_path);
+        diag_list_free(&diags);
+        return 1;
     }
 
     if (flags->emit_asm && !run_after_build) {
+        char asm_copy_path[4104];
         snprintf(asm_copy_path, sizeof(asm_copy_path), "%s.s", exe_path);
         codegen_x86_64_emit(mod, asm_copy_path, &diags);
     }
 
-    bool built = codegen_elf64_build_executable(mod, exe_path, &diags);
+    CodegenBuildOpts opts = build_opts_from_flags(flags, bin_extras, bin_extra_cnt);
+    bool built = codegen_elf64_build_with_opts(mod, exe_path, &opts, &diags);
     ir_module_free(mod);
+
+    if (extra_obj_dir[0]) {
+        const char *ptrs[32];
+        for (size_t i = 0; i < ak_extra_cnt; i++) ptrs[i] = extra_obj_paths[i];
+        toolchain_cleanup_temp_dir(extra_obj_dir, ptrs, ak_extra_cnt);
+    }
 
     if (!built) {
         if (run_after_build) {
@@ -365,6 +502,33 @@ static int cmd_project_build_or_run(const char *output_path,
         return 1;
     }
 
+    if (m.workspace_count > 0 && !run_after_build) {
+        char orig_cwd[4096];
+        if (!getcwd(orig_cwd, sizeof(orig_cwd))) {
+            manifest_free(&m);
+            diag_list_free(&diags);
+            return 1;
+        }
+        int overall = 0;
+        for (size_t wi = 0; wi < m.workspace_count; wi++) {
+            const char *mem = m.workspace_members[wi];
+            printf("==> Workspace member: %s\n", mem);
+            if (chdir(mem) != 0) {
+                fprintf(stderr, "Error: cannot enter workspace member '%s'\n", mem);
+                overall = 1;
+                break;
+            }
+            int rc = cmd_project_build_or_run(NULL, flags, false, 0, NULL);
+            if (chdir(orig_cwd) != 0 || rc != 0) {
+                overall = 1;
+                break;
+            }
+        }
+        manifest_free(&m);
+        diag_list_free(&diags);
+        return overall;
+    }
+
     if (!flags->opt_explicit) {
         flags->opt_level = m.opt_level;
         flags->opt_size = m.opt_size;
@@ -386,8 +550,11 @@ static int cmd_project_build_or_run(const char *output_path,
         snprintf(exe_path, sizeof(exe_path), "%s/%s", out_dir, (m.name && m.name[0]) ? m.name : "app");
     }
 
+    bool custom_output_kind = flags->emit_obj || flags->emit_shared || flags->emit_static_lib ||
+                              flags->freestanding || flags->extra_input_count > 0 ||
+                              flags->shared_lib_count > 0 || flags->emit_header_path != NULL;
     bool need_diag_emit = flags->emit_ir || flags->emit_asm || flags->dump_tokens || flags->dump_ast;
-    bool fresh = !flags->force_rebuild && !need_diag_emit &&
+    bool fresh = !flags->force_rebuild && !need_diag_emit && !custom_output_kind &&
                  project_cache_is_fresh(".", entry, exe_path, flags->opt_level, flags->opt_size);
 
     if (fresh) {
@@ -407,7 +574,8 @@ static int cmd_project_build_or_run(const char *output_path,
             snprintf(asm_copy, sizeof(asm_copy), "%s.s", exe_path);
             codegen_x86_64_emit(mod, asm_copy, &diags);
         }
-        bool built = codegen_elf64_build_executable(mod, exe_path, &diags);
+        CodegenBuildOpts opts = build_opts_from_flags(flags, flags->extra_inputs, flags->extra_input_count);
+        bool built = codegen_elf64_build_with_opts(mod, exe_path, &opts, &diags);
         ir_module_free(mod);
         if (!built) {
             diag_print_all(&diags, entry);
@@ -415,9 +583,12 @@ static int cmd_project_build_or_run(const char *output_path,
             diag_list_free(&diags);
             return 1;
         }
-        project_cache_record(".", entry, exe_path, flags->opt_level, flags->opt_size);
+        if (!custom_output_kind) {
+            project_cache_record(".", entry, exe_path, flags->opt_level, flags->opt_size);
+        }
         if (!run_after_build) {
-            printf("Built %s (%s, -O%s)\n", exe_path, profile, flags->opt_size ? "s" : (flags->opt_level == 0 ? "0" : (flags->opt_level == 1 ? "1" : (flags->opt_level == 3 ? "3" : "2"))));
+            printf("Built %s (%s, -O%s)\n", exe_path, profile,
+                   flags->opt_size ? "s" : (flags->opt_level == 0 ? "0" : (flags->opt_level == 1 ? "1" : (flags->opt_level == 3 ? "3" : "2"))));
         }
     }
 
@@ -439,6 +610,176 @@ static int cmd_project_build_or_run(const char *output_path,
     return 0;
 }
 
+static bool is_ar_archive_path(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    char hdr[8] = {0};
+    size_t got = fread(hdr, 1, 8, f);
+    fclose(f);
+    return got == 8 && memcmp(hdr, "!<arch>\n", 8) == 0;
+}
+
+static void inspect_inputs_for_runtime(const char *const *paths, size_t count,
+                                       bool *out_has_start, bool *out_needs_aksum_rt) {
+    *out_has_start = false;
+    *out_needs_aksum_rt = false;
+    DiagList tmp_diags;
+    diag_list_init(&tmp_diags);
+    for (size_t i = 0; i < count; i++) {
+        if (is_ar_archive_path(paths[i])) {
+            ElfObj *members = NULL;
+            size_t mcnt = 0;
+            if (elf_ar_read_members(paths[i], &members, &mcnt, &tmp_diags)) {
+                for (size_t m = 0; m < mcnt; m++) {
+                    for (size_t s = 1; s < members[m].sym_count; s++) {
+                        const ElfObjSym *sym = &members[m].syms[s];
+                        if (sym->sec_index != AK_SHN_UNDEF && strcmp(sym->name, "_start") == 0) *out_has_start = true;
+                        if (sym->sec_index == AK_SHN_UNDEF && strncmp(sym->name, "aksum_rt_", 9) == 0) *out_needs_aksum_rt = true;
+                        if (sym->sec_index != AK_SHN_UNDEF && strcmp(sym->name, "_ak_main") == 0) *out_needs_aksum_rt = true;
+                    }
+                    elf_obj_free(&members[m]);
+                }
+                free(members);
+            }
+        } else {
+            ElfObj obj;
+            if (elf_obj_read_rel_file(paths[i], &obj, &tmp_diags)) {
+                for (size_t s = 1; s < obj.sym_count; s++) {
+                    const ElfObjSym *sym = &obj.syms[s];
+                    if (sym->sec_index != AK_SHN_UNDEF && strcmp(sym->name, "_start") == 0) *out_has_start = true;
+                    if (sym->sec_index == AK_SHN_UNDEF && strncmp(sym->name, "aksum_rt_", 9) == 0) *out_needs_aksum_rt = true;
+                    if (sym->sec_index != AK_SHN_UNDEF && strcmp(sym->name, "_ak_main") == 0) *out_needs_aksum_rt = true;
+                }
+                elf_obj_free(&obj);
+            }
+        }
+    }
+    diag_list_free(&tmp_diags);
+}
+
+static int cmd_link(int argc, char **argv) {
+    const char *inputs[128];
+    size_t input_cnt = 0;
+    const char *shared_libs[32];
+    size_t shared_lib_cnt = 0;
+    const char *lib_dirs[32];
+    size_t lib_dir_cnt = 0;
+    const char *out_path = "a.out";
+    const char *soname = NULL;
+    const char *entry = "_start";
+    bool shared = false;
+    bool freestanding = false;
+    bool no_runtime = false;
+
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "-o") == 0 && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (strcmp(a, "--shared") == 0 || strcmp(a, "-shared") == 0) {
+            shared = true;
+        } else if (strcmp(a, "--freestanding") == 0) {
+            freestanding = true;
+        } else if (strcmp(a, "--no-runtime") == 0) {
+            no_runtime = true;
+        } else if (strcmp(a, "--soname") == 0 && i + 1 < argc) {
+            soname = argv[++i];
+        } else if ((strcmp(a, "-e") == 0 || strcmp(a, "--entry") == 0) && i + 1 < argc) {
+            entry = argv[++i];
+        } else if (strcmp(a, "-l") == 0 && i + 1 < argc) {
+            if (shared_lib_cnt < 32) shared_libs[shared_lib_cnt++] = argv[++i];
+            else i++;
+        } else if (strncmp(a, "-l", 2) == 0 && a[2]) {
+            if (shared_lib_cnt < 32) shared_libs[shared_lib_cnt++] = a + 2;
+        } else if (strcmp(a, "-L") == 0 && i + 1 < argc) {
+            if (lib_dir_cnt < 32) lib_dirs[lib_dir_cnt++] = argv[++i];
+            else i++;
+        } else if (strncmp(a, "-L", 2) == 0 && a[2]) {
+            if (lib_dir_cnt < 32) lib_dirs[lib_dir_cnt++] = a + 2;
+        } else if (a[0] == '-') {
+            fprintf(stderr, "Unknown link option: %s\n", a);
+            return 1;
+        } else if (has_ext(a, ".so") || strstr(a, ".so.") != NULL) {
+            if (shared_lib_cnt < 32) shared_libs[shared_lib_cnt++] = a;
+        } else {
+            if (input_cnt < 128) inputs[input_cnt++] = a;
+        }
+    }
+
+    if (input_cnt == 0) {
+        fprintf(stderr, "Usage: aksum link <obj1.o> [obj2.o ...] -o <output> [--shared] [--freestanding] [-l<lib>] [-L<dir>]\n");
+        return 1;
+    }
+
+    DiagList diags;
+    diag_list_init(&diags);
+
+    bool has_start = false, needs_rt = false;
+    inspect_inputs_for_runtime(inputs, input_cnt, &has_start, &needs_rt);
+
+    ElfObj rt_obj;
+    bool include_rt = (!freestanding && !no_runtime && (needs_rt || (!shared && !has_start)));
+    const ElfObj *mem_objs[1];
+    size_t mem_cnt = 0;
+    if (include_rt) {
+        bool emit_start = (!shared && !has_start);
+        if (!codegen_elf64_build_runtime_obj(&rt_obj, emit_start, &diags)) {
+            diag_print_all(&diags, "aksum link");
+            diag_list_free(&diags);
+            return 1;
+        }
+        mem_objs[0] = &rt_obj;
+        mem_cnt = 1;
+    }
+
+    LinkConfig cfg = {0};
+    cfg.mem_objs = mem_objs;
+    cfg.mem_obj_count = mem_cnt;
+    cfg.input_paths = inputs;
+    cfg.input_path_count = input_cnt;
+    cfg.shared_libs = shared_libs;
+    cfg.shared_lib_count = shared_lib_cnt;
+    cfg.lib_dirs = lib_dirs;
+    cfg.lib_dir_count = lib_dir_cnt;
+    cfg.output_path = out_path;
+    cfg.entry_symbol = entry;
+    cfg.soname = soname;
+    cfg.kind = shared ? LINK_SHARED_LIB : (shared_lib_cnt > 0 ? LINK_EXEC_DYNAMIC : LINK_EXEC_STATIC);
+
+    bool ok = aksum_link(&cfg, &diags);
+    if (include_rt) elf_obj_free(&rt_obj);
+    if (!ok) {
+        diag_print_all(&diags, out_path);
+        diag_list_free(&diags);
+        return 1;
+    }
+    diag_list_free(&diags);
+    return 0;
+}
+
+static int cmd_ar(int argc, char **argv) {
+    int idx = 2;
+    if (idx < argc && (strcmp(argv[idx], "rcs") == 0 || strcmp(argv[idx], "-rcs") == 0 || strcmp(argv[idx], "cr") == 0)) {
+        idx++;
+    }
+    if (idx + 1 >= argc) {
+        fprintf(stderr, "Usage: aksum ar [rcs] <out.a> <obj1.o> [obj2.o ...]\n");
+        return 1;
+    }
+    const char *out_ar = argv[idx++];
+    const char **objs = (const char **)&argv[idx];
+    size_t count = (size_t)(argc - idx);
+    DiagList diags;
+    diag_list_init(&diags);
+    bool ok = elf_ar_write(out_ar, objs, count, &diags);
+    if (!ok) {
+        diag_print_all(&diags, out_ar);
+        diag_list_free(&diags);
+        return 1;
+    }
+    diag_list_free(&diags);
+    return 0;
+}
+
 static bool parse_common_flag(int argc, char **argv, int *i_ptr, CompileFlags *flags) {
     int i = *i_ptr;
     const char *a = argv[i];
@@ -446,6 +787,41 @@ static bool parse_common_flag(int argc, char **argv, int *i_ptr, CompileFlags *f
     if (strcmp(a, "--emit-asm") == 0) { flags->emit_asm = true; return true; }
     if (strcmp(a, "--dump-tokens") == 0) { flags->dump_tokens = true; return true; }
     if (strcmp(a, "--dump-ast") == 0) { flags->dump_ast = true; return true; }
+    if (strcmp(a, "-c") == 0 || strcmp(a, "--emit-obj") == 0) { flags->emit_obj = true; return true; }
+    if (strcmp(a, "--shared") == 0 || strcmp(a, "-shared") == 0) { flags->emit_shared = true; return true; }
+    if (strcmp(a, "--lib") == 0) { flags->emit_static_lib = true; return true; }
+    if (strcmp(a, "--freestanding") == 0) { flags->freestanding = true; return true; }
+    if (strcmp(a, "--no-runtime") == 0) { flags->no_runtime = true; return true; }
+    if (strcmp(a, "--soname") == 0 && i + 1 < argc) {
+        flags->soname = argv[++i];
+        *i_ptr = i;
+        return true;
+    }
+    if (strcmp(a, "--emit-header") == 0 && i + 1 < argc) {
+        flags->emit_header_path = argv[++i];
+        *i_ptr = i;
+        return true;
+    }
+    if (strcmp(a, "-l") == 0 && i + 1 < argc) {
+        if (flags->shared_lib_count < 32) flags->shared_libs[flags->shared_lib_count++] = argv[++i];
+        else i++;
+        *i_ptr = i;
+        return true;
+    }
+    if (strncmp(a, "-l", 2) == 0 && a[2]) {
+        if (flags->shared_lib_count < 32) flags->shared_libs[flags->shared_lib_count++] = a + 2;
+        return true;
+    }
+    if (strcmp(a, "-L") == 0 && i + 1 < argc) {
+        if (flags->lib_dir_count < 32) flags->lib_dirs[flags->lib_dir_count++] = argv[++i];
+        else i++;
+        *i_ptr = i;
+        return true;
+    }
+    if (strncmp(a, "-L", 2) == 0 && a[2]) {
+        if (flags->lib_dir_count < 32) flags->lib_dirs[flags->lib_dir_count++] = a + 2;
+        return true;
+    }
     if (strcmp(a, "-f") == 0 || strcmp(a, "--force") == 0) { flags->force_rebuild = true; return true; }
     if (strcmp(a, "--offline") == 0) { flags->offline = true; return true; }
     if (strcmp(a, "--no-opt") == 0 || strcmp(a, "-O0") == 0 || strcmp(a, "--debug") == 0) {
@@ -456,7 +832,9 @@ static bool parse_common_flag(int argc, char **argv, int *i_ptr, CompileFlags *f
         flags->opt_level = 2; flags->opt_size = false; flags->opt_explicit = true; return true;
     }
     if (strcmp(a, "-O3") == 0) { flags->opt_level = 3; flags->opt_size = false; flags->opt_explicit = true; return true; }
-    if (strcmp(a, "-Os") == 0) { flags->opt_level = 2; flags->opt_size = true; flags->opt_explicit = true; return true; }
+    if (strcmp(a, "-Os") == 0 || strcmp(a, "-Oz") == 0) {
+        flags->opt_level = 2; flags->opt_size = true; flags->opt_explicit = true; return true;
+    }
     if ((strcmp(a, "-j") == 0 || strcmp(a, "--jobs") == 0) && i + 1 < argc) {
         flags->jobs = atoi(argv[++i]);
         *i_ptr = i;
@@ -512,6 +890,20 @@ int main(int argc, char **argv) {
         return project_cmd_init(argc >= 3 ? argv[2] : ".");
     }
     if (strcmp(cmd, "clean") == 0) {
+        if (argc < 3 && file_exists_here("aksum.toml")) {
+            AksumManifest m;
+            if (manifest_load("aksum.toml", &m, NULL) && m.workspace_count > 0) {
+                char orig_cwd[4096];
+                if (getcwd(orig_cwd, sizeof(orig_cwd))) {
+                    for (size_t wi = 0; wi < m.workspace_count; wi++) {
+                        project_cmd_clean(m.workspace_members[wi]);
+                    }
+                    manifest_free(&m);
+                    return 0;
+                }
+            }
+            manifest_free(&m);
+        }
         return project_cmd_clean(argc >= 3 ? argv[2] : ".");
     }
     if (strcmp(cmd, "pkg") == 0) {
@@ -523,8 +915,47 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "debug") == 0) {
         return debug_cmd(argc, argv);
     }
+    if (strcmp(cmd, "prof") == 0) {
+        if (argc >= 3 && is_ak_source(argv[2])) {
+            CompileFlags pflags = {.opt_level = 2};
+            DiagList pdiags;
+            diag_list_init(&pdiags);
+            char tmp_dir[256] = {0};
+            if (!toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &pdiags)) {
+                diag_print_all(&pdiags, argv[2]);
+                diag_list_free(&pdiags);
+                return 1;
+            }
+            char tmp_exe[512];
+            snprintf(tmp_exe, sizeof(tmp_exe), "%s/prof_bin", tmp_dir);
+            int brc = cmd_build_or_run(argv[0], argv[2], tmp_exe, &pflags, false, 0, NULL);
+            if (brc != 0) {
+                const char *cl[] = {tmp_exe};
+                toolchain_cleanup_temp_dir(tmp_dir, cl, 1);
+                diag_list_free(&pdiags);
+                return brc;
+            }
+            char **pargv = (char **)ak_malloc((size_t)(argc + 1) * sizeof(char *));
+            for (int k = 0; k < argc; k++) pargv[k] = argv[k];
+            pargv[2] = tmp_exe;
+            pargv[argc] = NULL;
+            int prc = prof_cmd(argc, pargv);
+            free(pargv);
+            const char *cl[] = {tmp_exe};
+            toolchain_cleanup_temp_dir(tmp_dir, cl, 1);
+            diag_list_free(&pdiags);
+            return prc;
+        }
+        return prof_cmd(argc, argv);
+    }
     if (strcmp(cmd, "lsp") == 0) {
         return lsp_cmd();
+    }
+    if (strcmp(cmd, "link") == 0) {
+        return cmd_link(argc, argv);
+    }
+    if (strcmp(cmd, "ar") == 0) {
+        return cmd_ar(argc, argv);
     }
 
     if (strcmp(cmd, "test") == 0) {
@@ -537,6 +968,26 @@ int main(int argc, char **argv) {
                 return 1;
             }
             if (!target) target = argv[i];
+        }
+        if (!target && file_exists_here("aksum.toml")) {
+            AksumManifest m;
+            if (manifest_load("aksum.toml", &m, NULL) && m.workspace_count > 0) {
+                char orig_cwd[4096];
+                if (getcwd(orig_cwd, sizeof(orig_cwd))) {
+                    int overall = 0;
+                    for (size_t wi = 0; wi < m.workspace_count; wi++) {
+                        printf("==> Workspace test: %s\n", m.workspace_members[wi]);
+                        if (chdir(m.workspace_members[wi]) != 0 ||
+                            project_cmd_test(NULL, flags.std_dir, flags.extra_dirs, flags.extra_dir_count, flags.opt_level) != 0) {
+                            overall = 1;
+                        }
+                        if (chdir(orig_cwd) != 0) { overall = 1; break; }
+                    }
+                    manifest_free(&m);
+                    return overall;
+                }
+            }
+            manifest_free(&m);
         }
         return project_cmd_test(target, flags.std_dir, flags.extra_dirs, flags.extra_dir_count, flags.opt_level);
     }
@@ -555,6 +1006,26 @@ int main(int argc, char **argv) {
         if (!file && file_exists_here("aksum.toml")) {
             AksumManifest m;
             if (manifest_load("aksum.toml", &m, NULL)) {
+                if (m.workspace_count > 0) {
+                    char orig_cwd[4096];
+                    int overall = 0;
+                    if (getcwd(orig_cwd, sizeof(orig_cwd))) {
+                        for (size_t wi = 0; wi < m.workspace_count; wi++) {
+                            if (chdir(m.workspace_members[wi]) == 0) {
+                                AksumManifest wm;
+                                if (manifest_load("aksum.toml", &wm, NULL)) {
+                                    if (cmd_check(wm.entry ? wm.entry : "src/main.ak", &flags) != 0) overall = 1;
+                                    manifest_free(&wm);
+                                }
+                                if (chdir(orig_cwd) != 0) { overall = 1; break; }
+                            } else {
+                                overall = 1;
+                            }
+                        }
+                    }
+                    manifest_free(&m);
+                    return overall;
+                }
                 int rc = cmd_check(m.entry ? m.entry : "src/main.ak", &flags);
                 manifest_free(&m);
                 return rc;
@@ -610,15 +1081,18 @@ int main(int argc, char **argv) {
             } else if (argv[i][0] == '-') {
                 fprintf(stderr, "Unknown option: %s\n", argv[i]);
                 return 1;
-            } else if (!input_path) {
+            } else if (has_ext(argv[i], ".so") || strstr(argv[i], ".so.") != NULL) {
+                if (flags.shared_lib_count < 32) flags.shared_libs[flags.shared_lib_count++] = argv[i];
+            } else if (!input_path && is_ak_source(argv[i])) {
                 input_path = argv[i];
+            } else if (!input_path && !is_run) {
+                input_path = argv[i];
+            } else if (!is_run) {
+                if (flags.extra_input_count < 64) flags.extra_inputs[flags.extra_input_count++] = argv[i];
             } else if (is_run) {
                 prog_argc = argc - i;
                 prog_argv = &argv[i];
                 break;
-            } else {
-                fprintf(stderr, "Unexpected extra argument: %s\n", argv[i]);
-                return 1;
             }
         }
 
@@ -628,6 +1102,55 @@ int main(int argc, char **argv) {
             }
             fprintf(stderr, "Usage: aksum %s [file.ak] (or run inside a directory with aksum.toml)\n", cmd);
             return 1;
+        }
+
+        if (!is_ak_source(input_path) && !is_run) {
+            /* User passed only .o/.a files to `aksum build` -> route to linker */
+            const char *link_inputs[65];
+            size_t cnt = 0;
+            link_inputs[cnt++] = input_path;
+            for (size_t k = 0; k < flags.extra_input_count && cnt < 65; k++) {
+                link_inputs[cnt++] = flags.extra_inputs[k];
+            }
+            DiagList diags;
+            diag_list_init(&diags);
+            bool has_start = false, needs_rt = false;
+            inspect_inputs_for_runtime(link_inputs, cnt, &has_start, &needs_rt);
+            ElfObj rt_obj;
+            bool inc_rt = (!flags.freestanding && !flags.no_runtime && (needs_rt || (!flags.emit_shared && !has_start)));
+            const ElfObj *mems[1];
+            size_t mem_cnt = 0;
+            if (inc_rt) {
+                if (!codegen_elf64_build_runtime_obj(&rt_obj, !flags.emit_shared && !has_start, &diags)) {
+                    diag_print_all(&diags, input_path);
+                    diag_list_free(&diags);
+                    return 1;
+                }
+                mems[0] = &rt_obj;
+                mem_cnt = 1;
+            }
+            LinkConfig cfg = {0};
+            cfg.mem_objs = mems;
+            cfg.mem_obj_count = mem_cnt;
+            cfg.input_paths = link_inputs;
+            cfg.input_path_count = cnt;
+            cfg.shared_libs = flags.shared_libs;
+            cfg.shared_lib_count = flags.shared_lib_count;
+            cfg.lib_dirs = flags.lib_dirs;
+            cfg.lib_dir_count = flags.lib_dir_count;
+            cfg.output_path = output_path ? output_path : (flags.emit_shared ? "libout.so" : "a.out");
+            cfg.entry_symbol = "_start";
+            cfg.soname = flags.soname;
+            cfg.kind = flags.emit_shared ? LINK_SHARED_LIB : (flags.shared_lib_count > 0 ? LINK_EXEC_DYNAMIC : LINK_EXEC_STATIC);
+            bool ok = aksum_link(&cfg, &diags);
+            if (inc_rt) elf_obj_free(&rt_obj);
+            if (!ok) {
+                diag_print_all(&diags, cfg.output_path);
+                diag_list_free(&diags);
+                return 1;
+            }
+            diag_list_free(&diags);
+            return 0;
         }
 
         return cmd_build_or_run(argv[0], input_path, output_path, &flags, is_run, prog_argc, prog_argv);

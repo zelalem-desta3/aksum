@@ -3,8 +3,10 @@
 #include "codegen_elf64.h"
 #include "codegen_x86_64.h"
 #include "diag.h"
+#include "elf_obj.h"
 #include "ir.h"
 #include "lexer.h"
+#include "linker.h"
 #include "mem.h"
 #include "module.h"
 #include "parser.h"
@@ -1233,6 +1235,640 @@ static void test_v2_moves_and_raii_drop(void) {
     }
 }
 
+static bool compile_src_to_obj_file(const char *src, const char *obj_path, bool freestanding, DiagList *diags) {
+    TokenList tokens = {0};
+    char *nbuf = NULL;
+    if (!lexer_tokenize(src, strlen(src), &tokens, diags, &nbuf) || diag_has_errors(diags)) {
+        token_list_free(&tokens);
+        free(nbuf);
+        return false;
+    }
+    ASTNode *prog = parser_parse(&tokens, diags);
+    if (!prog || diag_has_errors(diags)) {
+        ast_free(prog);
+        token_list_free(&tokens);
+        free(nbuf);
+        return false;
+    }
+    SemanticContext sctx = {0};
+    if (!semantic_analyze(prog, &sctx, diags) || diag_has_errors(diags)) {
+        semantic_context_free(&sctx);
+        ast_free(prog);
+        token_list_free(&tokens);
+        free(nbuf);
+        return false;
+    }
+    IRModule *mod = ir_lower(prog, &sctx, diags);
+    if (!mod || diag_has_errors(diags)) {
+        ir_module_free(mod);
+        semantic_context_free(&sctx);
+        ast_free(prog);
+        token_list_free(&tokens);
+        free(nbuf);
+        return false;
+    }
+    ir_optimize_level(mod, 2, false);
+    if (!ir_verify(mod, diags)) {
+        ir_module_free(mod);
+        semantic_context_free(&sctx);
+        ast_free(prog);
+        token_list_free(&tokens);
+        free(nbuf);
+        return false;
+    }
+    ElfObj obj;
+    bool ok = codegen_elf64_build_module_obj(mod, &obj, freestanding, diags) &&
+              elf_obj_write_rel(obj_path, &obj, diags);
+    elf_obj_free(&obj);
+    ir_module_free(mod);
+    semantic_context_free(&sctx);
+    ast_free(prog);
+    token_list_free(&tokens);
+    free(nbuf);
+    return ok;
+}
+
+static void test_v2_obj_archive_and_linker(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+
+    char obj_a[512], obj_b[512], ar_a[512], exe_p[512];
+    snprintf(obj_a, sizeof(obj_a), "%s/a.o", tmp_dir);
+    snprintf(obj_b, sizeof(obj_b), "%s/b.o", tmp_dir);
+    snprintf(ar_a, sizeof(ar_a), "%s/liba.a", tmp_dir);
+    snprintf(exe_p, sizeof(exe_p), "%s/app", tmp_dir);
+
+    const char *src_a =
+        "@export\n"
+        "func ak_triple_add(a: i64, b: i64, c: i64) -> i64 {\n"
+        "  return a * 3 + b + c\n"
+        "}\n";
+    const char *src_b =
+        "extern \"C\" {\n"
+        "  func ak_triple_add(a: i64, b: i64, c: i64) -> i64;\n"
+        "}\n"
+        "func main() -> i32 {\n"
+        "  unsafe {\n"
+        "    var v = ak_triple_add(10, 4, 5);\n"
+        "    println(v);\n"
+        "    return v as i32;\n"
+        "  }\n"
+        "}\n";
+
+    assert(compile_src_to_obj_file(src_a, obj_a, false, &diags));
+    assert(compile_src_to_obj_file(src_b, obj_b, false, &diags));
+
+    /* Verify ET_REL readback */
+    ElfObj rd_a;
+    assert(elf_obj_read_rel_file(obj_a, &rd_a, &diags));
+    assert(elf_obj_find_sym(&rd_a, "ak_triple_add") >= 0);
+    elf_obj_free(&rd_a);
+
+    /* Pack obj_a into static archive liba.a and verify readback */
+    const char *ar_inputs[1] = {obj_a};
+    assert(elf_ar_write(ar_a, ar_inputs, 1, &diags));
+    ElfObj *members = NULL;
+    size_t mcnt = 0;
+    assert(elf_ar_read_members(ar_a, &members, &mcnt, &diags));
+    assert(mcnt == 1);
+    elf_obj_free(&members[0]);
+    free(members);
+
+    /* Link obj_b + liba.a + runtime_obj via independent aksum_link */
+    ElfObj rt_obj;
+    assert(codegen_elf64_build_runtime_obj(&rt_obj, true, &diags));
+    const ElfObj *mem_objs[1] = {&rt_obj};
+    const char *in_paths[2] = {obj_b, ar_a};
+    LinkConfig lcfg = {0};
+    lcfg.mem_objs = mem_objs;
+    lcfg.mem_obj_count = 1;
+    lcfg.input_paths = in_paths;
+    lcfg.input_path_count = 2;
+    lcfg.output_path = exe_p;
+    lcfg.entry_symbol = "_start";
+    lcfg.kind = LINK_EXEC_STATIC;
+    assert(aksum_link(&lcfg, &diags));
+    elf_obj_free(&rt_obj);
+
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "%s > %s/out.txt", exe_p, tmp_dir);
+    int rc = system(cmd);
+    assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 39);
+
+    char out_txt[540];
+    snprintf(out_txt, sizeof(out_txt), "%s/out.txt", tmp_dir);
+    FILE *f = fopen(out_txt, "rb");
+    assert(f != NULL);
+    char buf[64] = {0};
+    size_t nr = fread(buf, 1, sizeof(buf) - 1, f);
+    buf[nr] = '\0';
+    fclose(f);
+    assert(strcmp(buf, "39\n") == 0);
+
+    /* Negative: duplicate symbol detection */
+    DiagList dup_diags;
+    diag_list_init(&dup_diags);
+    const char *dup_paths[2] = {obj_a, obj_a};
+    LinkConfig dup_cfg = {0};
+    dup_cfg.input_paths = dup_paths;
+    dup_cfg.input_path_count = 2;
+    dup_cfg.output_path = exe_p;
+    dup_cfg.kind = LINK_SHARED_LIB;
+    assert(!aksum_link(&dup_cfg, &dup_diags));
+    assert(diag_has_errors(&dup_diags));
+    diag_list_free(&dup_diags);
+
+    /* Negative: undefined symbol in static link */
+    DiagList und_diags;
+    diag_list_init(&und_diags);
+    const char *und_paths[1] = {obj_b};
+    LinkConfig und_cfg = {0};
+    und_cfg.input_paths = und_paths;
+    und_cfg.input_path_count = 1;
+    und_cfg.output_path = exe_p;
+    und_cfg.kind = LINK_EXEC_STATIC;
+    assert(!aksum_link(&und_cfg, &und_diags));
+    assert(diag_has_errors(&und_diags));
+    diag_list_free(&und_diags);
+
+    const char *cleanup[] = {obj_a, obj_b, ar_a, exe_p, out_txt};
+    toolchain_cleanup_temp_dir(tmp_dir, cleanup, 5);
+    diag_list_free(&diags);
+}
+
+static void test_v2_shared_lib_and_c_ffi(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+
+    /* 1. Build AKSUM shared library (.so) + C header, call from GCC C host */
+    const char *lib_src =
+        "@repr(C)\n"
+        "struct PairC {\n"
+        "  a: i64,\n"
+        "  b: i64,\n"
+        "}\n"
+        "@export\n"
+        "func ak_sum_pair(p: *PairC) -> i64 {\n"
+        "  unsafe { return p.a * 10 + p.b }\n"
+        "}\n"
+        "@export(\"ak_lerp\")\n"
+        "func lerp(a: f64, b: f64, t: f64) -> f64 {\n"
+        "  return a + (b - a) * t\n"
+        "}\n";
+
+    char so_path[512], hdr_path[512], c_host[512], host_bin[512];
+    snprintf(so_path, sizeof(so_path), "%s/libakffi.so", tmp_dir);
+    snprintf(hdr_path, sizeof(hdr_path), "%s/akffi.h", tmp_dir);
+    snprintf(c_host, sizeof(c_host), "%s/host.c", tmp_dir);
+    snprintf(host_bin, sizeof(host_bin), "%s/host_bin", tmp_dir);
+
+    TokenList toks = {0};
+    char *nbuf = NULL;
+    assert(lexer_tokenize(lib_src, strlen(lib_src), &toks, &diags, &nbuf));
+    ASTNode *prog = parser_parse(&toks, &diags);
+    assert(prog && !diag_has_errors(&diags));
+    SemanticContext sctx = {0};
+    assert(semantic_analyze(prog, &sctx, &diags));
+    assert(codegen_emit_c_header(prog, hdr_path, &diags));
+    IRModule *mod = ir_lower(prog, &sctx, &diags);
+    assert(mod != NULL);
+    ir_optimize_level(mod, 2, false);
+    assert(ir_verify(mod, &diags));
+    CodegenBuildOpts sopts = {0};
+    sopts.emit_shared = true;
+    sopts.soname = "libakffi.so";
+    assert(codegen_elf64_build_with_opts(mod, so_path, &sopts, &diags));
+    ir_module_free(mod);
+    semantic_context_free(&sctx);
+    ast_free(prog);
+    token_list_free(&toks);
+    free(nbuf);
+
+    FILE *fc = fopen(c_host, "wb");
+    assert(fc != NULL);
+    fprintf(fc,
+            "#include <math.h>\n"
+            "#include \"akffi.h\"\n"
+            "int main(void) {\n"
+            "  PairC p = {4, 7};\n"
+            "  if (ak_sum_pair(&p) != 47) return 1;\n"
+            "  double v = ak_lerp(10.0, 20.0, 0.25);\n"
+            "  if (fabs(v - 12.5) > 1e-9) return 2;\n"
+            "  return 0;\n"
+            "}\n");
+    fclose(fc);
+
+    char cmd[4096];
+    snprintf(cmd, sizeof(cmd), "gcc %s -I%s -L%s -lakffi -Wl,-rpath,%s -lm -o %s && %s",
+             c_host, tmp_dir, tmp_dir, tmp_dir, host_bin, host_bin);
+    int rc = system(cmd);
+    assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 0);
+
+    /* 2. Static link: AKSUM calling GCC-compiled C .o */
+    char c_helper[512], c_obj[512], ak_static_bin[512];
+    snprintf(c_helper, sizeof(c_helper), "%s/helper.c", tmp_dir);
+    snprintf(c_obj, sizeof(c_obj), "%s/helper.o", tmp_dir);
+    snprintf(ak_static_bin, sizeof(ak_static_bin), "%s/ak_static", tmp_dir);
+    FILE *fh = fopen(c_helper, "wb");
+    assert(fh != NULL);
+    fprintf(fh,
+            "#include <stdint.h>\n"
+            "int64_t c_mul_add(int64_t a, int64_t b, int64_t c) { return a * b + c; }\n"
+            "double c_hypot2(double a, double b) { return a * a + b * b; }\n");
+    fclose(fh);
+    snprintf(cmd, sizeof(cmd), "gcc -c %s -o %s", c_helper, c_obj);
+    assert(system(cmd) == 0);
+
+    const char *call_c_src =
+        "ውጭ \"C\" {\n"
+        "  func c_mul_add(a: i64, b: i64, c: i64) -> i64;\n"
+        "  func c_hypot2(a: f64, b: f64) -> f64;\n"
+        "}\n"
+        "func main() -> i32 {\n"
+        "  unsafe {\n"
+        "    var x = c_mul_add(6, 7, 3);\n"
+        "    var y = c_hypot2(3.0, 4.0);\n"
+        "    if x == 45 && y > 24.9 && y < 25.1 { return 21; }\n"
+        "  }\n"
+        "  return 1;\n"
+        "}\n";
+    TokenList t2 = {0};
+    char *n2 = NULL;
+    assert(lexer_tokenize(call_c_src, strlen(call_c_src), &t2, &diags, &n2));
+    ASTNode *p2 = parser_parse(&t2, &diags);
+    SemanticContext s2 = {0};
+    assert(semantic_analyze(p2, &s2, &diags));
+    IRModule *m2 = ir_lower(p2, &s2, &diags);
+    ir_optimize_level(m2, 2, false);
+    assert(ir_verify(m2, &diags));
+    CodegenBuildOpts c_obj_opts = {0};
+    const char *extras[1] = {c_obj};
+    c_obj_opts.extra_inputs = extras;
+    c_obj_opts.extra_input_count = 1;
+    assert(codegen_elf64_build_with_opts(m2, ak_static_bin, &c_obj_opts, &diags));
+    ir_module_free(m2);
+    semantic_context_free(&s2);
+    ast_free(p2);
+    token_list_free(&t2);
+    free(n2);
+    rc = system(ak_static_bin);
+    assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 21);
+
+    /* 3. Dynamic link: AKSUM calling libc.so.6 (puts, printf, fflush) & libm.so.6 (cos) */
+    const char *dyn_src =
+        "extern \"C\" {\n"
+        "  func printf(fmt: *u8, ...) -> i32;\n"
+        "  func fflush(f: *void) -> i32;\n"
+        "  func cos(x: f64) -> f64;\n"
+        "}\n"
+        "func main() -> i32 {\n"
+        "  unsafe {\n"
+        "    printf(\"c=%d:%.1f\\n\" as *u8, 9, cos(0.0));\n"
+        "    fflush(0 as *void);\n"
+        "    return 0;\n"
+        "  }\n"
+        "}\n";
+    E2EResult dyn_res = compile_and_exec_source(dyn_src, true);
+    assert(dyn_res.compiled);
+    assert(dyn_res.exit_code == 0);
+    assert(strcmp(dyn_res.stdout_buf, "c=9:1.0\n") == 0);
+    diag_list_free(&dyn_res.diags);
+
+    /* Negative: extern "C" call outside unsafe block must fail */
+    const char *bad_ext =
+        "extern \"C\" { func cos(x: f64) -> f64; }\n"
+        "func main() -> i32 { var v = cos(0.0); return v as i32 }\n";
+    E2EResult bad_r = compile_and_exec_source(bad_ext, false);
+    assert(!bad_r.compiled && diag_has_errors(&bad_r.diags));
+    diag_list_free(&bad_r.diags);
+
+    const char *cleanup[] = {so_path, hdr_path, c_host, host_bin, c_helper, c_obj, ak_static_bin};
+    toolchain_cleanup_temp_dir(tmp_dir, cleanup, 7);
+    diag_list_free(&diags);
+}
+
+static void test_v2_freestanding_elf(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+
+    char bin1[512], bin2[512], out1[512];
+    snprintf(bin1, sizeof(bin1), "%s/fs_start", tmp_dir);
+    snprintf(bin2, sizeof(bin2), "%s/fs_main", tmp_dir);
+    snprintf(out1, sizeof(out1), "%s/fs_out.txt", tmp_dir);
+
+    const char *src_start =
+        "func _start() -> void {\n"
+        "  unsafe {\n"
+        "    var msg = \"fs-bare\\n\";\n"
+        "    __ak_syscall6(1, 1, (msg as *u8) as i64, 8, 0, 0, 0);\n"
+        "    __ak_syscall6(60, 37, 0, 0, 0, 0, 0);\n"
+        "  }\n"
+        "}\n";
+    TokenList t1 = {0};
+    char *n1 = NULL;
+    assert(lexer_tokenize(src_start, strlen(src_start), &t1, &diags, &n1));
+    ASTNode *p1 = parser_parse(&t1, &diags);
+    SemanticContext s1 = {0};
+    assert(semantic_analyze(p1, &s1, &diags));
+    IRModule *m1 = ir_lower(p1, &s1, &diags);
+    ir_optimize_level(m1, 2, false);
+    assert(ir_verify(m1, &diags));
+    CodegenBuildOpts fs_opts = {0};
+    fs_opts.freestanding = true;
+    assert(codegen_elf64_build_with_opts(m1, bin1, &fs_opts, &diags));
+    ir_module_free(m1);
+    semantic_context_free(&s1);
+    ast_free(p1);
+    token_list_free(&t1);
+    free(n1);
+
+    char cmd[1200];
+    snprintf(cmd, sizeof(cmd), "%s > %s", bin1, out1);
+    int rc = system(cmd);
+    assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 37);
+    FILE *f = fopen(out1, "rb");
+    assert(f != NULL);
+    char buf[32] = {0};
+    size_t nr = fread(buf, 1, sizeof(buf) - 1, f);
+    buf[nr] = '\0';
+    fclose(f);
+    assert(strcmp(buf, "fs-bare\n") == 0);
+
+    const char *src_main = "func main() -> i32 { return 63 }\n";
+    TokenList t2 = {0};
+    char *n2 = NULL;
+    assert(lexer_tokenize(src_main, strlen(src_main), &t2, &diags, &n2));
+    ASTNode *p2 = parser_parse(&t2, &diags);
+    SemanticContext s2 = {0};
+    assert(semantic_analyze(p2, &s2, &diags));
+    IRModule *m2 = ir_lower(p2, &s2, &diags);
+    ir_optimize_level(m2, 2, false);
+    assert(ir_verify(m2, &diags));
+    assert(codegen_elf64_build_with_opts(m2, bin2, &fs_opts, &diags));
+    ir_module_free(m2);
+    semantic_context_free(&s2);
+    ast_free(p2);
+    token_list_free(&t2);
+    free(n2);
+
+    rc = system(bin2);
+    assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 63);
+
+    const char *cleanup[] = {bin1, bin2, out1};
+    toolchain_cleanup_temp_dir(tmp_dir, cleanup, 3);
+    diag_list_free(&diags);
+}
+
+static void test_v2_opt2_regalloc_tco_inline_licm_unroll(void) {
+    const char *src =
+        "func tiny_mix(a: i64, b: i64) -> i64 {\n"
+        "  return a * 3 + b * 2\n"
+        "}\n"
+        "func sum_tail(n: i64, acc: i64) -> i64 {\n"
+        "  if n <= 0 { return acc }\n"
+        "  return sum_tail(n - 1, acc + n)\n"
+        "}\n"
+        "func main() -> i32 {\n"
+        "  var k = 7;\n"
+        "  var m = 11;\n"
+        "  var acc = 0;\n"
+        "  var i = 0;\n"
+        "  while i < 6 {\n"
+        "    var inv = (k * 4 + m) * 2;\n"
+        "    acc += tiny_mix(i, inv);\n"
+        "    i += 1;\n"
+        "  }\n"
+        "  var st = sum_tail(2000, 0);\n"
+        "  var fc = (2.5 * 4.0 + 1.5) as i64;\n"
+        "  println(acc, st, fc);\n"
+        "  return ((acc + st + fc) % 100) as i32;\n"
+        "}\n";
+
+    /* 1. Verify TCO & Inlining transformed IR at -O2 */
+    {
+        DiagList diags;
+        diag_list_init(&diags);
+        TokenList toks = {0};
+        char *nbuf = NULL;
+        assert(lexer_tokenize(src, strlen(src), &toks, &diags, &nbuf));
+        ASTNode *prog = parser_parse(&toks, &diags);
+        SemanticContext sctx = {0};
+        assert(semantic_analyze(prog, &sctx, &diags));
+        IRModule *ir = ir_lower(prog, &sctx, &diags);
+        ir_optimize_level(ir, 2, false);
+        assert(ir_verify(ir, &diags));
+
+        bool found_tco_clean = false;
+        bool main_inlined_tiny = true;
+        for (size_t f = 0; f < ir->function_count; f++) {
+            const IRFunction *fn = &ir->functions[f];
+            if (strcmp(fn->name, "sum_tail") == 0) {
+                found_tco_clean = true;
+                for (size_t b = 0; b < fn->block_count; b++) {
+                    for (size_t k = 0; k < fn->blocks[b].inst_count; k++) {
+                        if (fn->blocks[b].insts[k].opcode == IR_CALL) found_tco_clean = false;
+                    }
+                }
+            }
+            if (strcmp(fn->name, "main") == 0) {
+                for (size_t b = 0; b < fn->block_count; b++) {
+                    for (size_t k = 0; k < fn->blocks[b].inst_count; k++) {
+                        const IRInst *ins = &fn->blocks[b].insts[k];
+                        if (ins->opcode == IR_CALL && ins->call_target &&
+                            strstr(ins->call_target, "tiny_mix") != NULL) {
+                            main_inlined_tiny = false;
+                        }
+                    }
+                }
+            }
+        }
+        assert(found_tco_clean);
+        assert(main_inlined_tiny);
+        ir_module_free(ir);
+        semantic_context_free(&sctx);
+        ast_free(prog);
+        token_list_free(&toks);
+        free(nbuf);
+        diag_list_free(&diags);
+    }
+
+    /* 2. Differential execution across -O0, -O1, -O2, -O3, -Os, -Oz */
+    const int levels[6]     = {0, 1, 2, 3, 2, 2};
+    const bool opt_sizes[6] = {false, false, false, false, true, true};
+    size_t bin_sizes[6] = {0};
+
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+    const char *cleanup[12];
+    size_t clean_cnt = 0;
+    char paths[12][512];
+
+    /* Expected: inv = (7*4+11)*2 = 78; sum_{i=0..5} (3*i + 156) = 3*15 + 6*156 = 45 + 936 = 981 */
+    /* sum_tail(2000) = 2000*2001/2 = 2001000; fc = 11; (981 + 2001000 + 11) % 100 = 2001992 % 100 = 92 */
+    for (int m = 0; m < 6; m++) {
+        TokenList toks = {0};
+        char *nbuf = NULL;
+        assert(lexer_tokenize(src, strlen(src), &toks, &diags, &nbuf));
+        ASTNode *prog = parser_parse(&toks, &diags);
+        SemanticContext sctx = {0};
+        assert(semantic_analyze(prog, &sctx, &diags));
+        IRModule *ir = ir_lower(prog, &sctx, &diags);
+        ir_optimize_level(ir, levels[m], opt_sizes[m]);
+        assert(ir_verify(ir, &diags));
+
+        snprintf(paths[m * 2], sizeof(paths[0]), "%s/bin_%d", tmp_dir, m);
+        snprintf(paths[m * 2 + 1], sizeof(paths[0]), "%s/out_%d", tmp_dir, m);
+        cleanup[clean_cnt++] = paths[m * 2];
+        cleanup[clean_cnt++] = paths[m * 2 + 1];
+
+        assert(codegen_elf64_build_executable(ir, paths[m * 2], &diags));
+        ir_module_free(ir);
+        semantic_context_free(&sctx);
+        ast_free(prog);
+        token_list_free(&toks);
+        free(nbuf);
+
+        FILE *bf = fopen(paths[m * 2], "rb");
+        assert(bf != NULL);
+        fseek(bf, 0, SEEK_END);
+        bin_sizes[m] = (size_t)ftell(bf);
+        fclose(bf);
+
+        char cmd[2048];
+        snprintf(cmd, sizeof(cmd), "%.500s > %.500s", paths[m * 2], paths[m * 2 + 1]);
+        int rc = system(cmd);
+        assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 92);
+
+        FILE *of = fopen(paths[m * 2 + 1], "rb");
+        assert(of != NULL);
+        char obuf[128] = {0};
+        size_t nr = fread(obuf, 1, sizeof(obuf) - 1, of);
+        obuf[nr] = '\0';
+        fclose(of);
+        assert(strcmp(obuf, "981 2001000 11\n") == 0);
+    }
+
+    /* -Os/-Oz must not exceed -O3 size (unrolling is off under opt_size) */
+    assert(bin_sizes[5] <= bin_sizes[3]);
+
+    toolchain_cleanup_temp_dir(tmp_dir, cleanup, clean_cnt);
+    diag_list_free(&diags);
+}
+
+static void test_v2_async_await_and_stdlib2(void) {
+    /* 1. async func + Future<T> + prefix/postfix await + Ge'ez ጠብቅ + multi-arg + str/f64 returns */
+    {
+        const char *src =
+            "async func compute4(a: i64, b: i64, c: i64, d: i64) -> i64 {\n"
+            "  return a * 10 + b + c + d\n"
+            "}\n"
+            "async func greet_async(who: str) -> str {\n"
+            "  return \"hi-\" + who\n"
+            "}\n"
+            "async func scale_f(x: f64, k: f64) -> f64 {\n"
+            "  return x * k\n"
+            "}\n"
+            "func main() -> i32 {\n"
+            "  var f1: Future<i64> = compute4(2, 3, 4, 5)\n"
+            "  var f2: Future<i64> = compute4(1, 2, 3, 4)\n"
+            "  var f3 = greet_async(\"aksum\")\n"
+            "  var f4 = scale_f(2.5, 4.0)\n"
+            "  var v1 = await f1\n"
+            "  var v2 = f2.await\n"
+            "  var s = ጠብቅ f3\n"
+            "  var fv = f4.ጠብቅ\n"
+            "  println(v1, v2, s, fv as i64)\n"
+            "  return (v1 + v2 + (fv as i64)) as i32\n" /* 32 + 19 + 10 = 61 */
+            "}\n";
+        E2EResult r = compile_and_exec_source(src, true);
+        assert(r.compiled);
+        assert(r.exit_code == 61);
+        assert(strcmp(r.stdout_buf, "32 19 hi-aksum 10\n") == 0);
+        diag_list_free(&r.diags);
+    }
+
+    /* 2. Negative: await on non-Future must fail semantic check */
+    {
+        const char *bad =
+            "func main() -> i32 {\n"
+            "  var x = 42\n"
+            "  var y = await x\n"
+            "  return y as i32\n"
+            "}\n";
+        E2EResult r = compile_and_exec_source(bad, false);
+        assert(!r.compiled && diag_has_errors(&r.diags));
+        diag_list_free(&r.diags);
+    }
+
+    /* 3. Stdlib 2.0 + cross-module const + ThreadPool/WaitGroup/Arena/Bytes/Compress */
+    {
+        DiagList diags;
+        diag_list_init(&diags);
+        char tmp_dir[256] = {0};
+        assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+        char main_ak[512], exe_p[512];
+        snprintf(main_ak, sizeof(main_ak), "%s/std2_smoke.ak", tmp_dir);
+        snprintf(exe_p, sizeof(exe_p), "%s/std2_smoke", tmp_dir);
+
+        const char *smoke_src =
+            "import \"std/sync\";\n"
+            "import \"std/arena\";\n"
+            "import \"std/compress\";\n"
+            "import \"std/log\";\n"
+            "func job_fn(acc_ptr: i64) -> i64 { atomic_add(acc_ptr, 7); return 0 }\n"
+            "func main() -> i32 {\n"
+            "  var ar = arena_new(256)\n"
+            "  var sp = arena_strdup(ar, \"ak2\")\n"
+            "  var comp = lz_compress_str(\"aaaaaaabbbbbbbccccccc\")\n"
+            "  var dec = lz_decompress_str(comp)\n"
+            "  var acc = atomic_new(0)\n"
+            "  var pool = pool_new(2)\n"
+            "  var i = 0\n"
+            "  while i < 4 { pool_submit(pool, job_fn, acc); i += 1 }\n"
+            "  pool_wait(pool)\n"
+            "  var sum = atomic_get(acc)\n" /* 4 * 7 = 28 */
+            "  pool_shutdown(pool)\n"
+            "  atomic_free(acc)\n"
+            "  arena_free(ar)\n"
+            "  if LOG_LEVEL_WARN != 2 || dec != \"aaaaaaabbbbbbbccccccc\" { return 1 }\n"
+            "  return (sum + len(sp)) as i32\n" /* 28 + 3 = 31 */
+            "}\n";
+        write_text_file(main_ak, smoke_src);
+
+        ModuleSearchConfig mcfg = {0};
+        mcfg.project_root = tmp_dir;
+        mcfg.std_dir = "../lib/std";
+        ASTNode *prog = module_load_program(main_ak, &mcfg, &diags);
+        assert(prog != NULL && !diag_has_errors(&diags));
+        SemanticContext sctx = {0};
+        assert(semantic_analyze(prog, &sctx, &diags) && !diag_has_errors(&diags));
+        IRModule *mod = ir_lower(prog, &sctx, &diags);
+        assert(mod != NULL);
+        ir_optimize_level(mod, 2, false);
+        assert(ir_verify(mod, &diags));
+        assert(codegen_elf64_build_executable(mod, exe_p, &diags));
+
+        int code = 0;
+        assert(toolchain_run_binary(exe_p, &code, &diags));
+        assert(code == 31);
+
+        ir_module_free(mod);
+        semantic_context_free(&sctx);
+        ast_free(prog);
+        const char *cleanup[] = {main_ak, exe_p};
+        toolchain_cleanup_temp_dir(tmp_dir, cleanup, 2);
+        diag_list_free(&diags);
+    }
+}
+
 int main(void) {
     printf("Running AKSUM C Compiler Test Suite:\n");
     RUN_TEST(test_utf8_and_normalization);
@@ -1256,6 +1892,11 @@ int main(void) {
     RUN_TEST(test_v2_borrows_and_lifetimes);
     RUN_TEST(test_v2_unsafe_raw_ptrs_and_layouts);
     RUN_TEST(test_v2_moves_and_raii_drop);
+    RUN_TEST(test_v2_obj_archive_and_linker);
+    RUN_TEST(test_v2_shared_lib_and_c_ffi);
+    RUN_TEST(test_v2_freestanding_elf);
+    RUN_TEST(test_v2_opt2_regalloc_tco_inline_licm_unroll);
+    RUN_TEST(test_v2_async_await_and_stdlib2);
     printf("All %d/%d C compiler tests passed.\n", g_tests_passed, g_tests_run);
     return 0;
 }

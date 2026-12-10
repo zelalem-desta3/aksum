@@ -44,6 +44,7 @@ typedef struct {
     size_t closure_depth;
     size_t closure_counter;
     int unsafe_depth;
+    int in_addr_of;
 } Analyzer;
 
 static bool is_builtin_func(const char *name, DataType *out_ret, int *out_min_args, int *out_max_args) {
@@ -248,6 +249,15 @@ const ASTNode *semantic_find_func(const SemanticContext *ctx, const char *name) 
         if (fn->as.func.mangled_override && strcmp(fn->as.func.mangled_override, name) == 0) {
             return fn;
         }
+        if (strcmp(fn->as.func.name, name) == 0) return fn;
+    }
+    return NULL;
+}
+
+const ASTNode *semantic_find_extern(const SemanticContext *ctx, const char *name) {
+    if (!ctx || !name) return NULL;
+    for (size_t i = 0; i < ctx->extern_fn_count; i++) {
+        const ASTNode *fn = ctx->extern_fns[i];
         if (strcmp(fn->as.func.name, name) == 0) return fn;
     }
     return NULL;
@@ -853,6 +863,10 @@ static bool td_compatible(const TypeDesc *expected, const TypeDesc *actual, bool
     }
     if (expected->kind == TYPE_REF || expected->kind == TYPE_PTR) {
         if (expected->is_mut && !actual->is_mut) return false;
+        if (expected->kind == TYPE_PTR && expected->inner && expected->inner->kind == TYPE_VOID) return true;
+        return td_compatible(expected->inner, actual->inner, false);
+    }
+    if (expected->kind == TYPE_FUTURE) {
         return td_compatible(expected->inner, actual->inner, false);
     }
     return true;
@@ -1911,6 +1925,20 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
             if (out_struct_name && node->inferred_struct_name) {
                 *out_struct_name = ak_strdup(node->inferred_struct_name);
             }
+            if (sym->is_const_val && !sym->is_mutable && a->in_addr_of == 0 &&
+                (datatype_is_int(sym->type) || sym->type == TYPE_BOOL)) {
+                int64_t cval = sym->const_int_val;
+                DataType cdt = sym->type;
+                free(node->as.ident.name);
+                memset(&node->as, 0, sizeof(node->as));
+                if (cdt == TYPE_BOOL) {
+                    node->kind = AST_BOOL;
+                    node->as.bool_lit.value = (cval != 0);
+                } else {
+                    node->kind = AST_INTEGER;
+                    node->as.int_lit.value = cval;
+                }
+            }
             return node->inferred_type;
         }
 
@@ -2228,7 +2256,8 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
             DataType src = node->as.cast_expr.expr->inferred_type;
             DataType dst = node->as.cast_expr.target_type;
             bool src_ok = (datatype_is_int(src) || datatype_is_float(src) || src == TYPE_BOOL ||
-                           src == TYPE_CHAR || src == TYPE_PTR || src == TYPE_REF || src == TYPE_ERROR);
+                           src == TYPE_CHAR || src == TYPE_PTR || src == TYPE_REF ||
+                           (src == TYPE_STRING && dst == TYPE_PTR) || src == TYPE_ERROR);
             bool dst_ok = (datatype_is_int(dst) || datatype_is_float(dst) || dst == TYPE_BOOL ||
                            dst == TYPE_CHAR || dst == TYPE_PTR ||
                            (dst == TYPE_REF && (src == TYPE_REF || (src == TYPE_PTR && a->unsafe_depth > 0))) ||
@@ -2258,10 +2287,31 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
         }
 
         case AST_UNARY_OP: {
+            if (node->as.unary.is_await) {
+                DataType ot = analyze_expr(a, node->as.unary.operand, NULL);
+                const TypeDesc *otd = node->as.unary.operand->inferred_type_desc;
+                if (ot == TYPE_ERROR) {
+                    set_node_simple_type(node, TYPE_ERROR, NULL);
+                    return TYPE_ERROR;
+                }
+                if (ot != TYPE_FUTURE || !otd || !otd->inner) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "'await' requires a Future<T> value, got '%s'", datatype_name(ot));
+                    set_node_simple_type(node, TYPE_ERROR, NULL);
+                    return TYPE_ERROR;
+                }
+                set_node_type_from_td(node, otd->inner);
+                if (out_struct_name && node->inferred_struct_name) {
+                    *out_struct_name = ak_strdup(node->inferred_struct_name);
+                }
+                return node->inferred_type;
+            }
             if (node->as.unary.op == TOKEN_AMPERSAND) {
                 ASTNode *opnd = node->as.unary.operand;
                 /* Suppress redundant AST_IDENTIFIER mut_borrowed error if check_borrow_target will check it */
+                if (opnd && opnd->kind == AST_IDENTIFIER) a->in_addr_of++;
                 analyze_expr(a, opnd, NULL);
+                if (opnd && opnd->kind == AST_IDENTIFIER) a->in_addr_of--;
                 if (opnd->inferred_type == TYPE_ERROR) {
                     set_node_simple_type(node, TYPE_ERROR, NULL);
                     return TYPE_ERROR;
@@ -2876,8 +2926,16 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                         free(obj_sname);
                         TypeDesc *rtd = td_from_node_decl(mfn->as.func.return_type, mfn->as.func.return_struct_name,
                                                           mfn->as.func.return_type_desc);
-                        set_node_type_from_td(node, rtd);
-                        typedesc_free(rtd);
+                        if (mfn->as.func.is_async) {
+                            node->as.call.is_async_call = true;
+                            TypeDesc *ftd = typedesc_new(TYPE_FUTURE);
+                            ftd->inner = rtd;
+                            set_node_type_from_td(node, ftd);
+                            typedesc_free(ftd);
+                        } else {
+                            set_node_type_from_td(node, rtd);
+                            typedesc_free(rtd);
+                        }
                         if (out_struct_name && node->inferred_struct_name) {
                             *out_struct_name = ak_strdup(node->inferred_struct_name);
                         }
@@ -3196,8 +3254,16 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                 node->as.call.resolved_callee = ak_strdup(inst->as.func.name);
                 TypeDesc *rtd = td_from_node_decl(inst->as.func.return_type, inst->as.func.return_struct_name,
                                                   inst->as.func.return_type_desc);
-                set_node_type_from_td(node, rtd);
-                typedesc_free(rtd);
+                if (inst->as.func.is_async) {
+                    node->as.call.is_async_call = true;
+                    TypeDesc *ftd = typedesc_new(TYPE_FUTURE);
+                    ftd->inner = rtd;
+                    set_node_type_from_td(node, ftd);
+                    typedesc_free(ftd);
+                } else {
+                    set_node_type_from_td(node, rtd);
+                    typedesc_free(rtd);
+                }
                 if (out_struct_name && node->inferred_struct_name) {
                     *out_struct_name = ak_strdup(node->inferred_struct_name);
                 }
@@ -3215,6 +3281,50 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                 }
             }
             if (cand_cnt == 0) {
+                const ASTNode *xfn = semantic_find_extern(a->ctx, callee);
+                if (xfn) {
+                    for (size_t i = 0; i < node->as.call.arg_count; i++) {
+                        const TypeDesc *exp = (i < xfn->as.func.param_count)
+                                                  ? xfn->as.func.params[i].type_desc : NULL;
+                        analyze_expr_ex(a, node->as.call.args[i], exp, NULL);
+                    }
+                    if (a->unsafe_depth == 0) {
+                        diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                 "Call to extern function '%s' requires an 'unsafe' block", callee);
+                    }
+                    bool argc_ok = xfn->as.func.is_variadic
+                                       ? (node->as.call.arg_count >= xfn->as.func.param_count)
+                                       : (node->as.call.arg_count == xfn->as.func.param_count);
+                    if (!argc_ok) {
+                        diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                 "Extern function '%s' expects %s%zu arguments, got %zu",
+                                 callee, xfn->as.func.is_variadic ? "at least " : "",
+                                 xfn->as.func.param_count, node->as.call.arg_count);
+                    } else {
+                        for (size_t i = 0; i < xfn->as.func.param_count; i++) {
+                            const TypeDesc *pt = xfn->as.func.params[i].type_desc;
+                            const TypeDesc *at = node->as.call.args[i]->inferred_type_desc;
+                            bool str_to_u8 = (at && at->kind == TYPE_STRING &&
+                                              pt && pt->kind == TYPE_PTR && pt->inner &&
+                                              (pt->inner->kind == TYPE_U8 || pt->inner->kind == TYPE_I8 || pt->inner->kind == TYPE_VOID));
+                            if (!str_to_u8 && !td_compatible(pt, at, node->as.call.args[i]->is_untyped_lit)) {
+                                diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                         "Argument #%zu type mismatch in extern call '%s'", i + 1, callee);
+                            }
+                        }
+                    }
+                    free(node->as.call.resolved_callee);
+                    node->as.call.resolved_callee = ak_strdup(xfn->as.func.name);
+                    TypeDesc *rtd = td_from_node_decl(xfn->as.func.return_type,
+                                                      xfn->as.func.return_struct_name,
+                                                      xfn->as.func.return_type_desc);
+                    set_node_type_from_td(node, rtd);
+                    typedesc_free(rtd);
+                    if (out_struct_name && node->inferred_struct_name) {
+                        *out_struct_name = ak_strdup(node->inferred_struct_name);
+                    }
+                    return node->inferred_type;
+                }
                 for (size_t i = 0; i < node->as.call.arg_count; i++) analyze_expr(a, node->as.call.args[i], NULL);
                 diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                          "ስህተት: ያልታወቀ ተግባር '%s' (Undeclared function '%s')", callee, callee);
@@ -3283,14 +3393,22 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
 
             TypeDesc *rtd = td_from_node_decl(chosen->as.func.return_type, chosen->as.func.return_struct_name,
                                               chosen->as.func.return_type_desc);
-            set_node_type_from_td(node, rtd);
-            typedesc_free(rtd);
+            if (chosen->as.func.is_async) {
+                node->as.call.is_async_call = true;
+                TypeDesc *ftd = typedesc_new(TYPE_FUTURE);
+                ftd->inner = rtd;
+                set_node_type_from_td(node, ftd);
+                typedesc_free(ftd);
+            } else {
+                set_node_type_from_td(node, rtd);
+                typedesc_free(rtd);
+            }
             if (out_struct_name && node->inferred_struct_name) {
                 *out_struct_name = ak_strdup(node->inferred_struct_name);
             }
 
             /* Compile-time evaluation of `const func` calls */
-            if (chosen->as.func.is_const &&
+            if (chosen->as.func.is_const && !chosen->as.func.is_async &&
                 (datatype_is_int(node->inferred_type) || node->inferred_type == TYPE_BOOL)) {
                 int64_t cv = 0;
                 if (try_const_eval(a, node, &cv)) {
@@ -3984,6 +4102,27 @@ bool semantic_analyze(ASTNode *program, SemanticContext *out_ctx, DiagList *diag
         }
     }
 
+    /* Register and normalize extern "C" function declarations */
+    for (size_t i = 0; i < program->as.program.extern_fn_count; i++) {
+        ASTNode *xfn = program->as.program.extern_fns[i];
+        for (size_t p = 0; p < xfn->as.func.param_count; p++) {
+            if (xfn->as.func.params[p].type_desc) {
+                normalize_td_rec(&a, xfn->as.func.params[p].type_desc, NULL, 0,
+                                 xfn->as.func.params[p].line, xfn->as.func.params[p].column);
+                xfn->as.func.params[p].type = xfn->as.func.params[p].type_desc->kind;
+            }
+        }
+        if (xfn->as.func.return_type_desc) {
+            normalize_td_rec(&a, xfn->as.func.return_type_desc, NULL, 0, xfn->line, xfn->column);
+            xfn->as.func.return_type = xfn->as.func.return_type_desc->kind;
+        }
+        if (!semantic_find_extern(out_ctx, xfn->as.func.name)) {
+            out_ctx->extern_fns = (const ASTNode **)ak_realloc(
+                out_ctx->extern_fns, (out_ctx->extern_fn_count + 1) * sizeof(ASTNode *));
+            out_ctx->extern_fns[out_ctx->extern_fn_count++] = xfn;
+        }
+    }
+
     /* Validate and lower non-generic impl blocks before function analysis */
     for (size_t i = 0; i < out_ctx->impl_count; i++) {
         const ASTNode *im = out_ctx->impls[i];
@@ -4026,7 +4165,16 @@ bool semantic_analyze(ASTNode *program, SemanticContext *out_ctx, DiagList *diag
         analyze_concrete_function(&a, mfn);
     }
 
+    bool has_export_or_start = false;
+    for (size_t i = 0; i < out_ctx->function_count; i++) {
+        const ASTNode *fn = out_ctx->functions[i];
+        if (fn->as.func.export_name || strcmp(fn->as.func.name, "_start") == 0) {
+            has_export_or_start = true;
+            break;
+        }
+    }
     if (program->as.program.function_count > 0 &&
+        !has_export_or_start &&
         !semantic_find_func(out_ctx, "main") &&
         !semantic_find_func(out_ctx, "ዋና")) {
         diag_add(diags, DIAG_WARNING, STAGE_SEMANTIC, 1, 1,
@@ -4059,6 +4207,7 @@ void semantic_context_free(SemanticContext *ctx) {
     free(ctx->traits);
     free(ctx->impls);
     free(ctx->functions);
+    free(ctx->extern_fns);
     free(ctx->lifted_closures);
     memset(ctx, 0, sizeof(*ctx));
 }

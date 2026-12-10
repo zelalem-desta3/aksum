@@ -267,18 +267,21 @@ static void merge_program_into(ModLoader *ml, ASTNode *sub, bool is_root) {
     sub->as.program.extern_fns = NULL;
     sub->as.program.extern_fn_count = 0;
 
-    if (is_root) {
-        for (size_t i = 0; i < sub->as.program.stmt_count; i++) {
-            if (m->as.program.stmt_count == ml->stcap) {
-                ml->stcap = ml->stcap == 0 ? 8 : ml->stcap * 2;
-                m->as.program.statements = (ASTNode **)ak_realloc(m->as.program.statements, ml->stcap * sizeof(ASTNode *));
-            }
-            m->as.program.statements[m->as.program.stmt_count++] = sub->as.program.statements[i];
+    for (size_t i = 0; i < sub->as.program.stmt_count; i++) {
+        ASTNode *st = sub->as.program.statements[i];
+        if (!is_root && (!st || st->kind != AST_VAR_DECL)) {
+            ast_free(st);
+            continue;
         }
-        free(sub->as.program.statements);
-        sub->as.program.statements = NULL;
-        sub->as.program.stmt_count = 0;
+        if (m->as.program.stmt_count == ml->stcap) {
+            ml->stcap = ml->stcap == 0 ? 8 : ml->stcap * 2;
+            m->as.program.statements = (ASTNode **)ak_realloc(m->as.program.statements, ml->stcap * sizeof(ASTNode *));
+        }
+        m->as.program.statements[m->as.program.stmt_count++] = st;
     }
+    free(sub->as.program.statements);
+    sub->as.program.statements = NULL;
+    sub->as.program.stmt_count = 0;
 
     ast_free(sub);
 }

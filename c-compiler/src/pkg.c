@@ -575,6 +575,58 @@ static int cmd_pkg_remove(int argc, char **argv) {
     return 0;
 }
 
+static bool parse_semver(const char *s, int *maj, int *min, int *pat) {
+    if (!s || !isdigit((unsigned char)s[0])) return false;
+    *maj = 0; *min = 0; *pat = 0;
+    int n = sscanf(s, "%d.%d.%d", maj, min, pat);
+    return n >= 1;
+}
+
+static int cmp_semver(int a1, int a2, int a3, int b1, int b2, int b3) {
+    if (a1 != b1) return a1 < b1 ? -1 : 1;
+    if (a2 != b2) return a2 < b2 ? -1 : 1;
+    if (a3 != b3) return a3 < b3 ? -1 : 1;
+    return 0;
+}
+
+static bool semver_satisfies(const char *ver, const char *req) {
+    if (!req || !req[0] || strcmp(req, "*") == 0) return true;
+    int vmaj = 0, vmin = 0, vpat = 0;
+    if (!parse_semver(ver, &vmaj, &vmin, &vpat)) return false;
+
+    int rmaj = 0, rmin = 0, rpat = 0;
+    if (req[0] == '^') {
+        if (!parse_semver(req + 1, &rmaj, &rmin, &rpat)) return false;
+        if (cmp_semver(vmaj, vmin, vpat, rmaj, rmin, rpat) < 0) return false;
+        if (rmaj > 0) return vmaj == rmaj;
+        if (rmin > 0) return vmaj == 0 && vmin == rmin;
+        return vmaj == 0 && vmin == 0 && vpat == rpat;
+    }
+    if (req[0] == '~') {
+        if (!parse_semver(req + 1, &rmaj, &rmin, &rpat)) return false;
+        if (cmp_semver(vmaj, vmin, vpat, rmaj, rmin, rpat) < 0) return false;
+        return vmaj == rmaj && vmin == rmin;
+    }
+    if (strncmp(req, ">=", 2) == 0) {
+        return parse_semver(req + 2, &rmaj, &rmin, &rpat) &&
+               cmp_semver(vmaj, vmin, vpat, rmaj, rmin, rpat) >= 0;
+    }
+    if (strncmp(req, "<=", 2) == 0) {
+        return parse_semver(req + 2, &rmaj, &rmin, &rpat) &&
+               cmp_semver(vmaj, vmin, vpat, rmaj, rmin, rpat) <= 0;
+    }
+    if (req[0] == '>') {
+        return parse_semver(req + 1, &rmaj, &rmin, &rpat) &&
+               cmp_semver(vmaj, vmin, vpat, rmaj, rmin, rpat) > 0;
+    }
+    if (req[0] == '<') {
+        return parse_semver(req + 1, &rmaj, &rmin, &rpat) &&
+               cmp_semver(vmaj, vmin, vpat, rmaj, rmin, rpat) < 0;
+    }
+    if (!parse_semver(req, &rmaj, &rmin, &rpat)) return strcmp(ver, req) == 0;
+    return cmp_semver(vmaj, vmin, vpat, rmaj, rmin, rpat) == 0;
+}
+
 static int cmd_pkg_install_or_update(bool is_update, int argc, char **argv) {
     const char *repo_dir = NULL;
     bool offline = false;
@@ -606,6 +658,14 @@ static int cmd_pkg_install_or_update(bool is_update, int argc, char **argv) {
         char sha[65] = "";
         const char *expected = is_update ? NULL : d->sha256;
         if (!install_from_source(d->name, d->path, repo_dir, expected, &pname, &pver, &psrc, sha)) {
+            manifest_free(&m);
+            diag_list_free(&diags);
+            return 1;
+        }
+        if (d->version && !semver_satisfies(pver, d->version)) {
+            fprintf(stderr, "aksum pkg error: '%s' version %s does not satisfy constraint '%s'\n",
+                    pname, pver, d->version);
+            free(pname); free(pver); free(psrc);
             manifest_free(&m);
             diag_list_free(&diags);
             return 1;
@@ -667,28 +727,129 @@ static int cmd_pkg_info(const char *name) {
     return 0;
 }
 
+static int cmd_pkg_publish(int argc, char **argv) {
+    const char *repo_dir = getenv("AKSUM_PKG_REPO");
+    if (!repo_dir || !repo_dir[0]) repo_dir = ".aksum/repo";
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--repo") == 0 && i + 1 < argc) repo_dir = argv[++i];
+    }
+    AksumManifest m;
+    DiagList diags;
+    diag_list_init(&diags);
+    if (!manifest_load("aksum.toml", &m, &diags)) {
+        diag_print_all(&diags, "aksum.toml");
+        diag_list_free(&diags);
+        return 1;
+    }
+    if (!project_mkdir_p(repo_dir)) {
+        manifest_free(&m);
+        diag_list_free(&diags);
+        return 1;
+    }
+    PkgFileList fl = {0};
+    collect_dir_entries(".", "", &fl);
+    char ver_pkg[4096], lat_pkg[4096], sha_file[4096];
+    snprintf(ver_pkg, sizeof(ver_pkg), "%s/%s-%s.akpkg", repo_dir, m.name, m.version);
+    snprintf(lat_pkg, sizeof(lat_pkg), "%s/%s.akpkg", repo_dir, m.name);
+    snprintf(sha_file, sizeof(sha_file), "%s/%s-%s.sha256", repo_dir, m.name, m.version);
+    bool ok = write_ustar_archive(ver_pkg, &fl) && write_ustar_archive(lat_pkg, &fl);
+    char sha[65] = "";
+    if (ok) {
+        aksum_sha256_file_hex(ver_pkg, sha);
+        FILE *sf = fopen(sha_file, "wb");
+        if (sf) {
+            fprintf(sf, "%s  %s-%s.akpkg\n", sha, m.name, m.version);
+            fclose(sf);
+        }
+        printf("Published %s@%s -> %s (sha256: %.16s...)\n", m.name, m.version, ver_pkg, sha);
+    }
+    pkg_file_list_free(&fl);
+    manifest_free(&m);
+    diag_list_free(&diags);
+    return ok ? 0 : 1;
+}
+
+static int cmd_pkg_audit(void) {
+    AksumManifest m;
+    DiagList diags;
+    diag_list_init(&diags);
+    if (!manifest_load("aksum.toml", &m, &diags)) {
+        diag_print_all(&diags, "aksum.toml");
+        diag_list_free(&diags);
+        return 1;
+    }
+    size_t ok_cnt = 0, fail_cnt = 0;
+    for (size_t i = 0; i < m.dep_count; i++) {
+        const AksumDep *d = &m.deps[i];
+        char pkg_dir[4096], pkg_toml[4160];
+        snprintf(pkg_dir, sizeof(pkg_dir), ".aksum/pkgs/%s", d->name);
+        snprintf(pkg_toml, sizeof(pkg_toml), "%s/aksum.toml", pkg_dir);
+        struct stat st;
+        if (stat(pkg_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "AUDIT FAIL: package '%s' is not installed in .aksum/pkgs/\n", d->name);
+            fail_cnt++;
+            continue;
+        }
+        AksumManifest pm;
+        if (stat(pkg_toml, &st) == 0 && manifest_load(pkg_toml, &pm, NULL)) {
+            if (d->version && !semver_satisfies(pm.version, d->version)) {
+                fprintf(stderr, "AUDIT FAIL: package '%s' version %s fails constraint %s\n",
+                        d->name, pm.version, d->version);
+                manifest_free(&pm);
+                fail_cnt++;
+                continue;
+            }
+            manifest_free(&pm);
+        }
+        char cur_sha[65] = "";
+        dir_sha256_deterministic(pkg_dir, cur_sha);
+        if (d->path && d->path[0]) {
+            struct stat pst;
+            if (stat(d->path, &pst) == 0 && S_ISDIR(pst.st_mode) && d->sha256 && d->sha256[0]) {
+                if (strcmp(cur_sha, d->sha256) != 0) {
+                    fprintf(stderr, "AUDIT FAIL: checksum mismatch for '%s' (manifest %.12s..., installed %.12s...)\n",
+                            d->name, d->sha256, cur_sha);
+                    fail_cnt++;
+                    continue;
+                }
+            }
+        }
+        printf("AUDIT OK: %s@%s (sha256=%.12s...)\n", d->name, d->version ? d->version : "*", cur_sha);
+        ok_cnt++;
+    }
+    printf("Audit summary: %zu passed, %zu failed\n", ok_cnt, fail_cnt);
+    manifest_free(&m);
+    diag_list_free(&diags);
+    return fail_cnt == 0 ? 0 : 1;
+}
+
 int pkg_cmd_dispatch(int argc, char **argv) {
     if (argc < 3) {
         printf("Usage:\n"
                "  aksum pkg init\n"
                "  aksum pkg build [-o <file.akpkg>]\n"
+               "  aksum pkg pack [-o <file.akpkg>]\n"
+               "  aksum pkg publish [--repo <dir>]\n"
                "  aksum pkg add <name_or_path> [--path <dir_or_akpkg>] [--repo <dir>]\n"
                "  aksum pkg remove <name>\n"
                "  aksum pkg install [--offline] [--repo <dir>]\n"
                "  aksum pkg update [--repo <dir>]\n"
+               "  aksum pkg audit\n"
                "  aksum pkg list\n"
                "  aksum pkg info <name>\n");
         return 1;
     }
     const char *sub = argv[2];
     if (strcmp(sub, "init") == 0) return cmd_pkg_init();
-    if (strcmp(sub, "build") == 0) {
+    if (strcmp(sub, "build") == 0 || strcmp(sub, "pack") == 0) {
         const char *out = NULL;
         for (int i = 3; i < argc; i++) {
             if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out = argv[++i];
         }
         return cmd_pkg_build(out);
     }
+    if (strcmp(sub, "publish") == 0) return cmd_pkg_publish(argc, argv);
+    if (strcmp(sub, "audit") == 0) return cmd_pkg_audit();
     if (strcmp(sub, "add") == 0) return cmd_pkg_add(argc, argv);
     if (strcmp(sub, "remove") == 0) return cmd_pkg_remove(argc, argv);
     if (strcmp(sub, "install") == 0) return cmd_pkg_install_or_update(false, argc, argv);

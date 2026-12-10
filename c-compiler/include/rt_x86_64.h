@@ -87,6 +87,10 @@ typedef struct {
 } RTLabels;
 
 void rt_x86_64_emit(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn_label, bool has_entry);
+void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn_label,
+                       bool has_entry, bool emit_start, bool external_entry);
 uint32_t rt_x86_64_lookup(const RTLabels *rt, const char *name);
+size_t rt_x86_64_export_count(void);
+const char *rt_x86_64_export_at(const RTLabels *rt, size_t idx, uint32_t *out_label);
 
 #endif

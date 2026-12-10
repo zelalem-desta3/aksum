@@ -10,9 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/user.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -80,7 +83,20 @@ typedef struct {
     uint32_t line;
     long orig_word;
     bool enabled;
+    bool has_cond;
+    char cond_var[64];
+    char cond_op[4];
+    long long cond_val;
 } Breakpoint;
+
+typedef struct {
+    int id;
+    char name[64];
+    bool is_addr;
+    uint64_t fixed_addr;
+    long last_val;
+    bool initialized;
+} Watchpoint;
 
 static void dbg_info_free(DbgInfo *d) {
     for (size_t i = 0; i < d->func_count; i++) free(d->funcs[i].name);
@@ -212,12 +228,17 @@ static const DbgLineRec *find_line_for_addr(const DbgInfo *d, uint64_t addr) {
 }
 
 static const char *find_func_for_addr(const DbgInfo *d, uint64_t addr) {
+    const char *best_name = NULL;
+    uint64_t best_lo = 0;
     for (size_t i = 0; i < d->func_count; i++) {
         uint64_t lo = d->funcs[i].vaddr;
         uint64_t hi = d->funcs[i].size > 0 ? lo + d->funcs[i].size : lo + 4096;
-        if (addr >= lo && addr < hi) return d->funcs[i].name;
+        if (addr >= lo && addr < hi && lo >= best_lo) {
+            best_lo = lo;
+            best_name = d->funcs[i].name;
+        }
     }
-    return "<unknown>";
+    return best_name ? best_name : "<unknown>";
 }
 
 static uint64_t find_addr_for_line(const DbgInfo *d, uint32_t line) {
@@ -238,6 +259,65 @@ static uint64_t find_addr_for_func(const DbgInfo *d, const char *name) {
         }
     }
     return 0;
+}
+
+static bool find_var_addr_in_frame(const DbgInfo *d, pid_t pid, const char *var_name,
+                                   uint64_t *out_addr, long *out_val) {
+    struct user_regs_struct regs;
+    if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) != 0) return false;
+    const DbgLineRec *lr = find_line_for_addr(d, regs.rip);
+    if (!lr) return false;
+    for (size_t i = 0; i < d->var_count; i++) {
+        if (d->vars[i].fn_index == lr->fn_index && strcmp(d->vars[i].name, var_name) == 0) {
+            uint64_t addr = regs.rbp + (uint64_t)(int64_t)d->vars[i].rbp_off;
+            errno = 0;
+            long val = ptrace(PTRACE_PEEKDATA, pid, (void *)(uintptr_t)addr, NULL);
+            if (errno != 0) return false;
+            if (out_addr) *out_addr = addr;
+            if (out_val) *out_val = val;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool eval_bp_condition(const DbgInfo *d, pid_t pid, const Breakpoint *bp) {
+    if (!bp->has_cond) return true;
+    long val = 0;
+    if (!find_var_addr_in_frame(d, pid, bp->cond_var, NULL, &val)) {
+        return true; /* Variable not in current frame; stop safely */
+    }
+    if (strcmp(bp->cond_op, "==") == 0) return val == bp->cond_val;
+    if (strcmp(bp->cond_op, "!=") == 0) return val != bp->cond_val;
+    if (strcmp(bp->cond_op, "<") == 0) return val < bp->cond_val;
+    if (strcmp(bp->cond_op, ">") == 0) return val > bp->cond_val;
+    if (strcmp(bp->cond_op, "<=") == 0) return val <= bp->cond_val;
+    if (strcmp(bp->cond_op, ">=") == 0) return val >= bp->cond_val;
+    return true;
+}
+
+static void check_watchpoints(const DbgInfo *d, pid_t pid, Watchpoint *wps, size_t wp_cnt) {
+    for (size_t i = 0; i < wp_cnt; i++) {
+        long val = 0;
+        bool ok = false;
+        if (wps[i].is_addr) {
+            errno = 0;
+            val = ptrace(PTRACE_PEEKDATA, pid, (void *)(uintptr_t)wps[i].fixed_addr, NULL);
+            ok = (errno == 0);
+        } else {
+            ok = find_var_addr_in_frame(d, pid, wps[i].name, NULL, &val);
+        }
+        if (ok) {
+            if (!wps[i].initialized) {
+                wps[i].last_val = val;
+                wps[i].initialized = true;
+            } else if (wps[i].last_val != val) {
+                printf("Watchpoint %d (%s) changed: %ld -> %ld (0x%lx)\n",
+                       wps[i].id, wps[i].name, wps[i].last_val, val, (unsigned long)val);
+                wps[i].last_val = val;
+            }
+        }
+    }
 }
 
 static void enable_bp(pid_t pid, Breakpoint *bp) {
@@ -318,7 +398,7 @@ int debug_cmd(int argc, char **argv) {
         return 1;
     }
 
-    printf("AKSUM Native Debugger (ptrace) attached to '%s' (pid %d)\n", exe, pid);
+    printf("AKSUM Native Debugger 2.0 (ptrace) attached to '%s' (pid %d)\n", exe, pid);
     printf("Loaded %zu symbols, %zu source line mappings, %zu variables.\n",
            dbg.func_count, dbg.line_count, dbg.var_count);
     printf("Type 'help' for commands.\n");
@@ -326,6 +406,9 @@ int debug_cmd(int argc, char **argv) {
     Breakpoint bps[64];
     size_t bp_count = 0;
     memset(bps, 0, sizeof(bps));
+    Watchpoint wps[32];
+    size_t wp_count = 0;
+    memset(wps, 0, sizeof(wps));
     bool alive = true;
 
     char cmd_buf[512];
@@ -343,7 +426,13 @@ int debug_cmd(int argc, char **argv) {
         if (s[0] == '\0') continue;
 
         if (strcmp(s, "help") == 0 || strcmp(s, "h") == 0) {
-            printf("Commands: b <line|func>, c/continue, s/step, n/next, si, regs, vars, bt, info, q/quit\n");
+            printf("Commands:\n"
+                   "  b <line|func> [if <var> <op> <val>]  Set (optional conditional) breakpoint\n"
+                   "  watch <var|0xaddr>                    Watch variable or memory address\n"
+                   "  x/<n> <0xaddr|var|$rsp|$rbp|$rip>     Hex + ASCII memory dump\n"
+                   "  set <var> = <val>                     Modify local variable\n"
+                   "  c/continue, s/step, n/next, si        Execution control\n"
+                   "  regs, vars, bt, info, q/quit          Inspect state / exit\n");
             continue;
         }
         if (strcmp(s, "q") == 0 || strcmp(s, "quit") == 0) {
@@ -357,11 +446,113 @@ int debug_cmd(int argc, char **argv) {
                 printf("  [%zu] %s @ 0x%llx (size %llu)\n", i, dbg.funcs[i].name,
                        (unsigned long long)dbg.funcs[i].vaddr, (unsigned long long)dbg.funcs[i].size);
             }
+            if (wp_count > 0) {
+                printf("Watchpoints:\n");
+                for (size_t i = 0; i < wp_count; i++) {
+                    printf("  #%d %s (last=%ld)\n", wps[i].id, wps[i].name, wps[i].last_val);
+                }
+            }
+            continue;
+        }
+        if (strncmp(s, "watch ", 6) == 0) {
+            const char *arg = s + 6;
+            while (*arg && isspace((unsigned char)*arg)) arg++;
+            if (wp_count < 32 && arg[0]) {
+                Watchpoint *wp = &wps[wp_count];
+                wp->id = (int)(wp_count + 1);
+                snprintf(wp->name, sizeof(wp->name), "%s", arg);
+                if (arg[0] == '0' && (arg[1] == 'x' || arg[1] == 'X')) {
+                    wp->is_addr = true;
+                    wp->fixed_addr = (uint64_t)strtoull(arg, NULL, 16);
+                    errno = 0;
+                    wp->last_val = ptrace(PTRACE_PEEKDATA, pid, (void *)(uintptr_t)wp->fixed_addr, NULL);
+                    wp->initialized = (errno == 0);
+                } else {
+                    wp->is_addr = false;
+                    wp->initialized = find_var_addr_in_frame(&dbg, pid, arg, NULL, &wp->last_val);
+                }
+                wp_count++;
+                printf("Watchpoint %d set on '%s'\n", wp->id, wp->name);
+            }
+            continue;
+        }
+        if (strncmp(s, "x/", 2) == 0 || strncmp(s, "x ", 2) == 0) {
+            size_t cnt = 4;
+            const char *arg = s + 2;
+            if (s[1] == '/') {
+                cnt = (size_t)strtoul(s + 2, (char **)&arg, 10);
+                if (cnt == 0) cnt = 4;
+                if (cnt > 64) cnt = 64;
+            }
+            while (*arg && isspace((unsigned char)*arg)) arg++;
+            uint64_t addr = 0;
+            if (strcmp(arg, "$rsp") == 0 || strcmp(arg, "$rbp") == 0 || strcmp(arg, "$rip") == 0) {
+                struct user_regs_struct regs;
+                if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0) {
+                    if (strcmp(arg, "$rsp") == 0) addr = regs.rsp;
+                    else if (strcmp(arg, "$rbp") == 0) addr = regs.rbp;
+                    else addr = regs.rip;
+                }
+            } else if (arg[0] == '0' && (arg[1] == 'x' || arg[1] == 'X')) {
+                addr = (uint64_t)strtoull(arg, NULL, 16);
+            } else {
+                find_var_addr_in_frame(&dbg, pid, arg, &addr, NULL);
+            }
+            if (addr == 0) {
+                printf("Cannot resolve address '%s'\n", arg);
+            } else {
+                for (size_t k = 0; k < cnt; k++) {
+                    uint64_t cur = addr + k * 8;
+                    errno = 0;
+                    long w = ptrace(PTRACE_PEEKDATA, pid, (void *)(uintptr_t)cur, NULL);
+                    if (errno != 0) {
+                        printf("0x%llx: <unreadable>\n", (unsigned long long)cur);
+                        break;
+                    }
+                    uint8_t bytes[8];
+                    memcpy(bytes, &w, 8);
+                    char ascii[9];
+                    for (int b = 0; b < 8; b++) ascii[b] = isprint(bytes[b]) ? (char)bytes[b] : '.';
+                    ascii[8] = '\0';
+                    printf("0x%016llx: 0x%016lx  %s\n", (unsigned long long)cur, (unsigned long)w, ascii);
+                }
+            }
+            continue;
+        }
+        if (strncmp(s, "set ", 4) == 0) {
+            char vname[64] = "";
+            long long new_val = 0;
+            if (sscanf(s + 4, "%63s = %lld", vname, &new_val) == 2) {
+                uint64_t addr = 0;
+                if (find_var_addr_in_frame(&dbg, pid, vname, &addr, NULL)) {
+                    ptrace(PTRACE_POKEDATA, pid, (void *)(uintptr_t)addr, (void *)(uintptr_t)new_val);
+                    printf("Updated %s = %lld\n", vname, new_val);
+                } else {
+                    printf("Variable '%s' not found in current frame.\n", vname);
+                }
+            } else {
+                printf("Usage: set <var> = <int_val>\n");
+            }
             continue;
         }
         if (strncmp(s, "b ", 2) == 0 || strncmp(s, "break ", 6) == 0) {
-            const char *arg = (s[1] == ' ') ? s + 2 : s + 6;
+            char arg_buf[256];
+            snprintf(arg_buf, sizeof(arg_buf), "%s", (s[1] == ' ') ? s + 2 : s + 6);
+            char *if_pos = strstr(arg_buf, " if ");
+            char cond_var[64] = "", cond_op[4] = "";
+            long long cond_val = 0;
+            bool has_cond = false;
+            if (if_pos) {
+                *if_pos = '\0';
+                if (sscanf(if_pos + 4, "%63s %3s %lld", cond_var, cond_op, &cond_val) == 3) {
+                    has_cond = true;
+                }
+            }
+            char *arg = arg_buf;
             while (*arg && isspace((unsigned char)*arg)) arg++;
+            size_t al = strlen(arg);
+            while (al > 0 && isspace((unsigned char)arg[al - 1])) arg[--al] = '\0';
+
             uint64_t addr = 0;
             uint32_t ln = 0;
             if (isdigit((unsigned char)arg[0])) {
@@ -377,9 +568,16 @@ int debug_cmd(int argc, char **argv) {
                 bp->id = (int)(bp_count + 1);
                 bp->addr = addr;
                 bp->line = ln;
+                bp->has_cond = has_cond;
+                if (has_cond) {
+                    snprintf(bp->cond_var, sizeof(bp->cond_var), "%s", cond_var);
+                    snprintf(bp->cond_op, sizeof(bp->cond_op), "%s", cond_op);
+                    bp->cond_val = cond_val;
+                }
                 enable_bp(pid, bp);
                 bp_count++;
-                printf("Breakpoint %d set at 0x%llx\n", bp->id, (unsigned long long)addr);
+                printf("Breakpoint %d set at 0x%llx%s\n", bp->id, (unsigned long long)addr,
+                       has_cond ? " (conditional)" : "");
             }
             continue;
         }
@@ -453,7 +651,8 @@ int debug_cmd(int argc, char **argv) {
         const DbgLineRec *slr = find_line_for_addr(&dbg, regs.rip);
         if (slr) start_line = slr->line;
 
-        /* Step past breakpoint if currently paused right on one */
+    resume_exec:
+        ptrace(PTRACE_GETREGS, pid, NULL, &regs);
         Breakpoint *cur_bp = find_bp_at(bps, bp_count, regs.rip);
         if (cur_bp) {
             disable_bp(pid, cur_bp);
@@ -467,6 +666,7 @@ int debug_cmd(int argc, char **argv) {
             }
             if (is_si) {
                 ptrace(PTRACE_GETREGS, pid, NULL, &regs);
+                check_watchpoints(&dbg, pid, wps, wp_count);
                 print_stop_location(&dbg, regs.rip);
                 continue;
             }
@@ -506,15 +706,182 @@ int debug_cmd(int argc, char **argv) {
                 if (hit) {
                     regs.rip -= 1;
                     ptrace(PTRACE_SETREGS, pid, NULL, &regs);
+                    if (hit->has_cond && !eval_bp_condition(&dbg, pid, hit)) {
+                        goto resume_exec;
+                    }
                     printf("Hit breakpoint %d: ", hit->id);
                 }
             } else {
                 printf("Signal %d received: ", WSTOPSIG(status));
             }
+            check_watchpoints(&dbg, pid, wps, wp_count);
             print_stop_location(&dbg, regs.rip);
         }
     }
 
     dbg_info_free(&dbg);
     return 0;
+}
+
+typedef struct {
+    char *name;
+    size_t samples;
+} ProfBucket;
+
+static int cmp_prof_bucket(const void *a, const void *b) {
+    const ProfBucket *pa = (const ProfBucket *)a;
+    const ProfBucket *pb = (const ProfBucket *)b;
+    if (pb->samples > pa->samples) return 1;
+    if (pb->samples < pa->samples) return -1;
+    return strcmp(pa->name, pb->name);
+}
+
+int prof_cmd(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "Usage: aksum prof <executable> [--freq <hz>] [--out <file.prof>] [-- <args...>]\n");
+        return 1;
+    }
+    const char *exe = argv[2];
+    int freq_hz = 1000;
+    const char *out_prof = NULL;
+    int prog_argc = 0;
+    char *const *prog_argv = NULL;
+
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) {
+            prog_argc = argc - (i + 1);
+            prog_argv = &argv[i + 1];
+            break;
+        } else if (strcmp(argv[i], "--freq") == 0 && i + 1 < argc) {
+            freq_hz = atoi(argv[++i]);
+            if (freq_hz < 50) freq_hz = 50;
+            if (freq_hz > 10000) freq_hz = 10000;
+        } else if ((strcmp(argv[i], "--out") == 0 || strcmp(argv[i], "-o") == 0) && i + 1 < argc) {
+            out_prof = argv[++i];
+        }
+    }
+
+    DbgInfo dbg;
+    if (!load_elf_debug_info(exe, &dbg)) {
+        fprintf(stderr, "aksum prof error: '%s' is not a valid ELF64 executable\n", exe);
+        return 1;
+    }
+
+    struct timespec ts_start, ts_end;
+    clock_gettime(CLOCK_MONOTONIC, &ts_start);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        dbg_info_free(&dbg);
+        return 1;
+    }
+    if (pid == 0) {
+        if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0) _exit(127);
+        char **cargv = (char **)ak_malloc((size_t)(prog_argc + 2) * sizeof(char *));
+        cargv[0] = (char *)exe;
+        for (int i = 0; i < prog_argc; i++) cargv[i + 1] = prog_argv[i];
+        cargv[prog_argc + 1] = NULL;
+        execv(exe, cargv);
+        _exit(127);
+    }
+
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0 || !WIFSTOPPED(status)) {
+        dbg_info_free(&dbg);
+        return 1;
+    }
+
+    ProfBucket *buckets = NULL;
+    size_t bucket_cnt = 0, bucket_cap = 0;
+    size_t total_samples = 0;
+    long sleep_ns = 1000000000L / (long)freq_hz;
+    struct timespec sl = {0, sleep_ns};
+
+    ptrace(PTRACE_CONT, pid, NULL, NULL);
+    int exit_code = 0;
+    while (1) {
+        nanosleep(&sl, NULL);
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) {
+            if (WIFEXITED(status)) { exit_code = WEXITSTATUS(status); break; }
+            if (WIFSIGNALED(status)) { exit_code = 128 + WTERMSIG(status); break; }
+            if (WIFSTOPPED(status)) {
+                ptrace(PTRACE_CONT, pid, NULL, (void *)(uintptr_t)(WSTOPSIG(status) == SIGTRAP ? 0 : WSTOPSIG(status)));
+                continue;
+            }
+        }
+        if (kill(pid, SIGSTOP) != 0) {
+            if (waitpid(pid, &status, 0) == pid) {
+                if (WIFEXITED(status)) exit_code = WEXITSTATUS(status);
+                else if (WIFSIGNALED(status)) exit_code = 128 + WTERMSIG(status);
+            }
+            break;
+        }
+        if (waitpid(pid, &status, 0) != pid) break;
+        if (WIFEXITED(status)) { exit_code = WEXITSTATUS(status); break; }
+        if (WIFSIGNALED(status)) { exit_code = 128 + WTERMSIG(status); break; }
+
+        struct user_regs_struct regs;
+        if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0) {
+            const char *fn = find_func_for_addr(&dbg, regs.rip);
+            total_samples++;
+            bool found = false;
+            for (size_t i = 0; i < bucket_cnt; i++) {
+                if (strcmp(buckets[i].name, fn) == 0) {
+                    buckets[i].samples++;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (bucket_cnt == bucket_cap) {
+                    bucket_cap = bucket_cap == 0 ? 16 : bucket_cap * 2;
+                    buckets = (ProfBucket *)ak_realloc(buckets, bucket_cap * sizeof(ProfBucket));
+                }
+                buckets[bucket_cnt].name = ak_strdup(fn);
+                buckets[bucket_cnt].samples = 1;
+                bucket_cnt++;
+            }
+        }
+        ptrace(PTRACE_CONT, pid, NULL, NULL);
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &ts_end);
+    double wall_ms = ((double)(ts_end.tv_sec - ts_start.tv_sec) * 1000.0) +
+                     ((double)(ts_end.tv_nsec - ts_start.tv_nsec) / 1e6);
+
+    struct rusage ru;
+    memset(&ru, 0, sizeof(ru));
+    getrusage(RUSAGE_CHILDREN, &ru);
+    double user_ms = (double)ru.ru_utime.tv_sec * 1000.0 + (double)ru.ru_utime.tv_usec / 1000.0;
+    double sys_ms  = (double)ru.ru_stime.tv_sec * 1000.0 + (double)ru.ru_stime.tv_usec / 1000.0;
+
+    if (bucket_cnt > 1) {
+        qsort(buckets, bucket_cnt, sizeof(ProfBucket), cmp_prof_bucket);
+    }
+
+    FILE *out_f = out_prof ? fopen(out_prof, "wb") : stdout;
+    if (!out_f) out_f = stdout;
+    fprintf(out_f, "AKSUM Profile Report for '%s' (exit=%d)\n", exe, exit_code);
+    fprintf(out_f, "  Wall time   : %.2f ms\n", wall_ms);
+    fprintf(out_f, "  CPU time    : %.2f ms user + %.2f ms sys\n", user_ms, sys_ms);
+    fprintf(out_f, "  Peak RSS    : %ld KB (minor_flt=%ld)\n", ru.ru_maxrss, ru.ru_minflt);
+    fprintf(out_f, "  PC Samples  : %zu (@ %d Hz)\n", total_samples, freq_hz);
+    if (total_samples > 0) {
+        fprintf(out_f, "  %-8s %-8s %s\n", "%Time", "Samples", "Function");
+        for (size_t i = 0; i < bucket_cnt; i++) {
+            double pct = (100.0 * (double)buckets[i].samples) / (double)total_samples;
+            fprintf(out_f, "  %6.1f%%  %-8zu %s\n", pct, buckets[i].samples, buckets[i].name);
+        }
+    }
+    if (out_f != stdout) {
+        fclose(out_f);
+        printf("Wrote profile report to '%s' (wall=%.2f ms, samples=%zu)\n", out_prof, wall_ms, total_samples);
+    }
+
+    for (size_t i = 0; i < bucket_cnt; i++) free(buckets[i].name);
+    free(buckets);
+    dbg_info_free(&dbg);
+    return exit_code;
 }

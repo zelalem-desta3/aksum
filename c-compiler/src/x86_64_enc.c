@@ -36,7 +36,7 @@ static void emit_rex(X64Buf *b, bool w, bool r, bool x, bool bbit) {
     if (v != 0x40u) emit_u8(b, v);
 }
 
-static void add_fixup(X64Buf *b, X64FixupKind kind, size_t patch_off, uint32_t target) {
+static void add_fixup_ext(X64Buf *b, X64FixupKind kind, size_t patch_off, uint32_t target, const char *sym) {
     if (b->fixup_count == b->fixup_cap) {
         b->fixup_cap = b->fixup_cap == 0 ? 64 : b->fixup_cap * 2;
         b->fixups = (X64Fixup *)ak_realloc(b->fixups, b->fixup_cap * sizeof(X64Fixup));
@@ -44,7 +44,12 @@ static void add_fixup(X64Buf *b, X64FixupKind kind, size_t patch_off, uint32_t t
     b->fixups[b->fixup_count].kind = kind;
     b->fixups[b->fixup_count].patch_offset = patch_off;
     b->fixups[b->fixup_count].target = target;
+    b->fixups[b->fixup_count].sym_name = sym ? ak_strdup(sym) : NULL;
     b->fixup_count++;
+}
+
+static void add_fixup(X64Buf *b, X64FixupKind kind, size_t patch_off, uint32_t target) {
+    add_fixup_ext(b, kind, patch_off, target, NULL);
 }
 
 void x64_buf_init(X64Buf *b) {
@@ -56,6 +61,7 @@ void x64_buf_free(X64Buf *b) {
     free(b->code);
     free(b->label_offsets);
     free(b->label_bound);
+    for (size_t i = 0; i < b->fixup_count; i++) free(b->fixups[i].sym_name);
     free(b->fixups);
     memset(b, 0, sizeof(*b));
 }
@@ -91,8 +97,26 @@ bool x64_patch_fixups(X64Buf *b, uint64_t text_vaddr, uint64_t rodata_vaddr, uin
             target_vaddr = rodata_vaddr + fx->target;
         } else if (fx->kind == X64_FIXUP_DATA_REL32) {
             target_vaddr = data_vaddr + fx->target;
+        } else {
+            return false;
         }
         int64_t rel = (int64_t)target_vaddr - (int64_t)rip_after;
+        if (rel < INT32_MIN || rel > INT32_MAX) return false;
+        uint32_t u = (uint32_t)(int32_t)rel;
+        b->code[fx->patch_offset + 0] = (uint8_t)(u & 0xFFu);
+        b->code[fx->patch_offset + 1] = (uint8_t)((u >> 8) & 0xFFu);
+        b->code[fx->patch_offset + 2] = (uint8_t)((u >> 16) & 0xFFu);
+        b->code[fx->patch_offset + 3] = (uint8_t)((u >> 24) & 0xFFu);
+    }
+    return true;
+}
+
+bool x64_patch_local_labels(X64Buf *b) {
+    for (size_t i = 0; i < b->fixup_count; i++) {
+        const X64Fixup *fx = &b->fixups[i];
+        if (fx->kind != X64_FIXUP_LABEL_REL32) continue;
+        if (fx->target >= b->label_count || !b->label_bound[fx->target]) return false;
+        int64_t rel = (int64_t)b->label_offsets[fx->target] - (int64_t)(fx->patch_offset + 4);
         if (rel < INT32_MIN || rel > INT32_MAX) return false;
         uint32_t u = (uint32_t)(int32_t)rel;
         b->code[fx->patch_offset + 0] = (uint8_t)(u & 0xFFu);
@@ -469,6 +493,26 @@ void x64_jcc_lbl(X64Buf *b, X64CC cc, uint32_t lbl) {
 void x64_call_lbl(X64Buf *b, uint32_t lbl) {
     emit_u8(b, 0xE8u);
     add_fixup(b, X64_FIXUP_LABEL_REL32, b->len, lbl);
+    emit_i32(b, 0);
+}
+
+void x64_call_ext(X64Buf *b, const char *sym_name) {
+    emit_u8(b, 0xE8u);
+    add_fixup_ext(b, X64_FIXUP_EXT_PLT32, b->len, 0, sym_name);
+    emit_i32(b, 0);
+}
+
+void x64_jmp_ext(X64Buf *b, const char *sym_name) {
+    emit_u8(b, 0xE9u);
+    add_fixup_ext(b, X64_FIXUP_EXT_PLT32, b->len, 0, sym_name);
+    emit_i32(b, 0);
+}
+
+void x64_mov_ext_got(X64Buf *b, X64Reg dst, const char *sym_name) {
+    emit_rex(b, true, dst >= 8, false, false);
+    emit_u8(b, 0x8Bu);
+    emit_u8(b, modrm(0, (uint8_t)dst, 5));
+    add_fixup_ext(b, X64_FIXUP_EXT_GOTPCREL, b->len, 0, sym_name);
     emit_i32(b, 0);
 }
 
