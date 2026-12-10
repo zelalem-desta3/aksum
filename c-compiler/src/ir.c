@@ -170,6 +170,15 @@ typedef struct {
 } LowerVar;
 
 typedef struct {
+    int slot_id;
+    int flag_slot;
+    char *name;
+    const ASTNode *drop_fn;
+    size_t scope_depth;
+    bool is_ref_self;
+} DropVar;
+
+typedef struct {
     IRModule *mod;
     const SemanticContext *ctx;
     DiagList *diags;
@@ -180,8 +189,15 @@ typedef struct {
     size_t var_count;
     size_t var_cap;
 
+    DropVar *drop_vars;
+    size_t drop_count;
+    size_t drop_cap;
+    size_t scope_depth;
+    bool is_drop_fn;
+
     size_t *break_bbs;
     size_t *continue_bbs;
+    size_t *loop_scope_depths;
     size_t loop_depth;
 
     const ASTNode **defers;
@@ -299,6 +315,133 @@ static const char *infer_struct_name(Lowerer *l, const ASTNode *n) {
         if (v) return v->struct_name;
     }
     if (n->kind == AST_STRUCT_LIT) return n->as.struct_lit.struct_name;
+    return NULL;
+}
+
+static size_t ptr_elem_size(const Lowerer *l, const TypeDesc *ptr_td) {
+    if (!ptr_td || !ptr_td->inner || ptr_td->inner->kind == TYPE_VOID) return 1;
+    size_t sz = 1;
+    semantic_type_layout(l->ctx, ptr_td->inner, &sz, NULL);
+    return sz > 0 ? sz : 1;
+}
+
+static const ASTNode *find_c_struct_for_td(const Lowerer *l, const TypeDesc *td) {
+    if (!td || td->kind != TYPE_STRUCT) return NULL;
+    char *m = typedesc_mangle(td);
+    const ASTNode *st = semantic_find_struct(l->ctx, m);
+    if (!st && td->name) st = semantic_find_struct(l->ctx, td->name);
+    free(m);
+    if (st && semantic_struct_is_c_layout(st)) return st;
+    return NULL;
+}
+
+static void register_drop_var(Lowerer *l, const char *name, int slot_id, const TypeDesc *td) {
+    if (!l || l->is_drop_fn || !td) return;
+    const ASTNode *drop_fn = semantic_find_drop_fn(l->ctx, td);
+    if (!drop_fn) return;
+
+    char flag_name[128];
+    snprintf(flag_name, sizeof(flag_name), "__drop_flag_%s_%d", name, slot_id);
+    int flag_slot = alloc_var_slot(l, flag_name, IR_TY_I64, NULL);
+    IRInst init_f = {0};
+    init_f.opcode = IR_MOV;
+    init_f.dest = op_var(flag_name, flag_slot, IR_TY_I64);
+    init_f.src1 = op_i64(1, IR_TY_I64);
+    emit_inst(l, init_f);
+
+    if (l->drop_count == l->drop_cap) {
+        l->drop_cap = l->drop_cap == 0 ? 8 : l->drop_cap * 2;
+        l->drop_vars = (DropVar *)ak_realloc(l->drop_vars, l->drop_cap * sizeof(DropVar));
+    }
+    DropVar *dv = &l->drop_vars[l->drop_count++];
+    dv->slot_id = slot_id;
+    dv->flag_slot = flag_slot;
+    dv->name = ak_strdup(name);
+    dv->drop_fn = drop_fn;
+    dv->scope_depth = l->scope_depth;
+    dv->is_ref_self = (drop_fn->as.func.param_count > 0 && drop_fn->as.func.params[0].type == TYPE_REF);
+}
+
+static void emit_drop_one(Lowerer *l, const DropVar *dv, bool clear_flag) {
+    if (!l || !dv || l->fn->blocks[l->cur_bb].terminated) return;
+    int ft = new_temp(l);
+    IROperand flag = op_temp(ft, IR_TY_BOOL);
+    IRInst cmp = {0};
+    cmp.opcode = IR_NEQ;
+    cmp.dest = op_clone(&flag);
+    cmp.src1 = op_var("__drop_flag", dv->flag_slot, IR_TY_I64);
+    cmp.src2 = op_i64(0, IR_TY_I64);
+    emit_inst(l, cmp);
+
+    size_t do_bb = new_block(l->fn, "drop_do");
+    size_t skip_bb = new_block(l->fn, "drop_skip");
+    IRInst br = {0};
+    br.opcode = IR_BR;
+    br.src1 = flag;
+    br.target_bb = do_bb;
+    br.false_bb = skip_bb;
+    emit_inst(l, br);
+
+    l->cur_bb = do_bb;
+    if (clear_flag) {
+        IRInst clr = {0};
+        clr.opcode = IR_MOV;
+        clr.dest = op_var("__drop_flag", dv->flag_slot, IR_TY_I64);
+        clr.src1 = op_i64(0, IR_TY_I64);
+        emit_inst(l, clr);
+    }
+
+    IROperand arg0;
+    if (dv->is_ref_self) {
+        int at = new_temp(l);
+        arg0 = op_temp(at, IR_TY_PTR);
+        IRInst ao = {0};
+        ao.opcode = IR_ADDR_OF;
+        ao.dest = op_clone(&arg0);
+        ao.src1 = op_var(dv->name, dv->slot_id, IR_TY_STRUCT);
+        emit_inst(l, ao);
+    } else {
+        arg0 = op_var(dv->name, dv->slot_id, IR_TY_STRUCT);
+    }
+    IRInst a = {0}; a.opcode = IR_ARG; a.src1 = arg0;
+    emit_inst(l, a);
+
+    const char *dname = dv->drop_fn->as.func.mangled_override
+                            ? dv->drop_fn->as.func.mangled_override
+                            : dv->drop_fn->as.func.name;
+    int dt = new_temp(l);
+    IRInst call = {0};
+    call.opcode = IR_CALL;
+    call.dest = op_temp(dt, IR_TY_I64);
+    call.call_target = ir_mangle_func_name(dname);
+    call.call_argc = 1;
+    emit_inst(l, call);
+
+    IRInst j = {0}; j.opcode = IR_JMP; j.target_bb = skip_bb;
+    emit_inst(l, j);
+    l->cur_bb = skip_bb;
+}
+
+static void emit_drops_down_to(Lowerer *l, size_t min_depth, bool pop) {
+    if (!l || l->drop_count == 0) return;
+    if (!l->fn->blocks[l->cur_bb].terminated) {
+        for (size_t i = l->drop_count; i > 0; i--) {
+            if (l->drop_vars[i - 1].scope_depth < min_depth) break;
+            emit_drop_one(l, &l->drop_vars[i - 1], true);
+        }
+    }
+    if (pop) {
+        while (l->drop_count > 0 && l->drop_vars[l->drop_count - 1].scope_depth >= min_depth) {
+            free(l->drop_vars[l->drop_count - 1].name);
+            l->drop_count--;
+        }
+    }
+}
+
+static DropVar *find_drop_var_by_slot(Lowerer *l, int slot_id) {
+    for (size_t i = l->drop_count; i > 0; i--) {
+        if (l->drop_vars[i - 1].slot_id == slot_id) return &l->drop_vars[i - 1];
+    }
     return NULL;
 }
 
@@ -617,6 +760,16 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
             }
             int slot = v ? v->slot_id : alloc_var_slot(l, n->as.ident.name, dt_to_ir(n->inferred_type), n->inferred_struct_name);
             IRType ty = v ? v->type : dt_to_ir(n->inferred_type);
+            if (n->is_move_out) {
+                DropVar *dv = find_drop_var_by_slot(l, slot);
+                if (dv) {
+                    IRInst clr = {0};
+                    clr.opcode = IR_MOV;
+                    clr.dest = op_var("__drop_flag", dv->flag_slot, IR_TY_I64);
+                    clr.src1 = op_i64(0, IR_TY_I64);
+                    emit_inst(l, clr);
+                }
+            }
             return op_var(n->as.ident.name, slot, ty);
         }
 
@@ -810,6 +963,41 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
 
         case AST_STRUCT_LIT: {
             const ASTNode *st = semantic_find_struct(l->ctx, n->as.struct_lit.struct_name);
+            if (st && semantic_struct_is_c_layout(st)) {
+                TypeDesc *std_td = typedesc_named(TYPE_STRUCT, st->as.struct_decl.name);
+                size_t total_sz = 0, al = 1;
+                semantic_type_layout(l->ctx, std_td, &total_sz, &al);
+                typedesc_free(std_td);
+                if (total_sz == 0) total_sz = 1;
+
+                IRInst a0 = {0}; a0.opcode = IR_ARG; a0.src1 = op_i64((int64_t)total_sz, IR_TY_I64);
+                emit_inst(l, a0);
+                int tmp = new_temp(l);
+                IROperand sptr = op_temp(tmp, IR_TY_STRUCT);
+                IRInst mk = {0};
+                mk.opcode = IR_CALL;
+                mk.dest = op_clone(&sptr);
+                mk.call_target = ak_strdup("aksum_rt_alloc");
+                mk.call_argc = 1;
+                mk.line = n->line; mk.column = n->column;
+                emit_inst(l, mk);
+
+                for (size_t i = 0; i < n->as.struct_lit.field_count; i++) {
+                    size_t foff = 0;
+                    const ASTStructField *sf = NULL;
+                    semantic_struct_field_layout(l->ctx, st, n->as.struct_lit.fields[i].name, &foff, &sf);
+                    IROperand val = lower_expr(l, n->as.struct_lit.fields[i].value);
+                    if (sf) val.type = dt_to_ir(sf->type);
+                    IRInst store = {0};
+                    store.opcode = IR_STORE;
+                    store.dest = op_clone(&sptr);
+                    store.src1 = op_i64((int64_t)foff, IR_TY_I64);
+                    store.src2 = val;
+                    store.line = n->line; store.column = n->column;
+                    emit_inst(l, store);
+                }
+                return sptr;
+            }
             size_t fcount = st ? st->as.struct_decl.field_count : n->as.struct_lit.field_count;
             int tmp = new_temp(l);
             IROperand sptr = op_temp(tmp, IR_TY_STRUCT);
@@ -834,21 +1022,6 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
         }
 
         case AST_MEMBER_EXPR: {
-            if (n->as.member_expr.tuple_index >= 0) {
-                IROperand obj = lower_expr(l, n->as.member_expr.object);
-                IRType ety = dt_to_ir(n->inferred_type);
-                if (ety == IR_TY_VOID) ety = IR_TY_I64;
-                int tmp = new_temp(l);
-                IROperand dst = op_temp(tmp, ety);
-                IRInst get = {0};
-                get.opcode = IR_STRUCT_GET;
-                get.dest = op_clone(&dst);
-                get.src1 = obj;
-                get.src2 = op_i64(n->as.member_expr.tuple_index, IR_TY_I64);
-                emit_inst(l, get);
-                return dst;
-            }
-
             if (n->is_enum_variant ||
                 (n->as.member_expr.object->kind == AST_IDENTIFIER &&
                  semantic_find_enum(l->ctx, n->as.member_expr.object->as.ident.name) != NULL)) {
@@ -884,13 +1057,81 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
                 return op_i64(vidx, IR_TY_I64);
             }
 
-            const char *sname = infer_struct_name(l, n->as.member_expr.object);
+            /* Resolve base expression, peeling refs & ptrs cleanly without copying C-layout structs */
+            const ASTNode *base_expr = n->as.member_expr.object;
+            const TypeDesc *cur_td = base_expr->inferred_type_desc;
+            bool suppress_one_ptr_deref = false;
+            if (base_expr->kind == AST_UNARY_OP && base_expr->as.unary.op == TOKEN_STAR &&
+                base_expr->as.unary.operand && base_expr->as.unary.operand->inferred_type == TYPE_PTR) {
+                const TypeDesc *ptd = base_expr->as.unary.operand->inferred_type_desc;
+                if (ptd && ptd->inner && find_c_struct_for_td(l, ptd->inner) != NULL) {
+                    base_expr = base_expr->as.unary.operand;
+                    cur_td = base_expr->inferred_type_desc;
+                    suppress_one_ptr_deref = true;
+                }
+            }
+            IROperand obj = lower_expr(l, base_expr);
+            while (cur_td && (cur_td->kind == TYPE_REF || cur_td->kind == TYPE_PTR)) {
+                if (cur_td->kind == TYPE_PTR && find_c_struct_for_td(l, cur_td->inner) != NULL) {
+                    (void)suppress_one_ptr_deref;
+                    cur_td = cur_td->inner;
+                    break;
+                }
+                int dt = new_temp(l);
+                IRType inner_ir = cur_td->inner ? dt_to_ir(cur_td->inner->kind) : IR_TY_I64;
+                if (inner_ir == IR_TY_VOID) inner_ir = IR_TY_I64;
+                IROperand derefed = op_temp(dt, inner_ir);
+                IRInst ld = {0};
+                ld.opcode = IR_LOAD;
+                ld.dest = op_clone(&derefed);
+                ld.src1 = obj;
+                ld.src2 = op_i64(0, IR_TY_I64);
+                emit_inst(l, ld);
+                obj = derefed;
+                cur_td = cur_td->inner;
+            }
+
+            if (n->as.member_expr.tuple_index >= 0) {
+                IRType ety = dt_to_ir(n->inferred_type);
+                if (ety == IR_TY_VOID) ety = IR_TY_I64;
+                int tmp = new_temp(l);
+                IROperand dst = op_temp(tmp, ety);
+                IRInst get = {0};
+                get.opcode = IR_STRUCT_GET;
+                get.dest = op_clone(&dst);
+                get.src1 = obj;
+                get.src2 = op_i64(n->as.member_expr.tuple_index, IR_TY_I64);
+                emit_inst(l, get);
+                return dst;
+            }
+
+            char *peeled_sname = (cur_td && (cur_td->kind == TYPE_STRUCT || cur_td->kind == TYPE_ENUM))
+                                     ? typedesc_mangle(cur_td) : NULL;
+            const char *sname = peeled_sname ? peeled_sname : infer_struct_name(l, base_expr);
             const ASTNode *st = semantic_find_struct(l->ctx, sname);
+            free(peeled_sname);
+
+            if (st && semantic_struct_is_c_layout(st)) {
+                size_t foff = 0;
+                const ASTStructField *sf = NULL;
+                semantic_struct_field_layout(l->ctx, st, n->as.member_expr.property, &foff, &sf);
+                IRType fty = sf ? dt_to_ir(sf->type) : dt_to_ir(n->inferred_type);
+                if (fty == IR_TY_VOID) fty = IR_TY_I64;
+                int tmp = new_temp(l);
+                IROperand dst = op_temp(tmp, fty);
+                IRInst ld = {0};
+                ld.opcode = IR_LOAD;
+                ld.dest = op_clone(&dst);
+                ld.src1 = obj;
+                ld.src2 = op_i64((int64_t)foff, IR_TY_I64);
+                ld.line = n->line; ld.column = n->column;
+                emit_inst(l, ld);
+                return dst;
+            }
+
             DataType ftype = TYPE_I64;
             int fidx = st ? semantic_struct_field_index(st, n->as.member_expr.property, &ftype) : 0;
             if (fidx < 0) fidx = 0;
-
-            IROperand obj = lower_expr(l, n->as.member_expr.object);
             int tmp = new_temp(l);
             IROperand dst = op_temp(tmp, dt_to_ir(ftype));
             IRInst get = {0};
@@ -904,6 +1145,20 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
 
         case AST_CAST: {
             IROperand src = lower_expr(l, n->as.cast_expr.expr);
+            const TypeDesc *src_td = n->as.cast_expr.expr->inferred_type_desc;
+            const TypeDesc *dst_td = n->as.cast_expr.target_type_desc;
+            if (src_td && src_td->kind == TYPE_REF && dst_td && dst_td->kind == TYPE_PTR &&
+                find_c_struct_for_td(l, src_td->inner) != NULL) {
+                int tmp = new_temp(l);
+                IROperand dst = op_temp(tmp, IR_TY_PTR);
+                IRInst ld = {0};
+                ld.opcode = IR_LOAD;
+                ld.dest = op_clone(&dst);
+                ld.src1 = src;
+                ld.src2 = op_i64(0, IR_TY_I64);
+                emit_inst(l, ld);
+                return dst;
+            }
             IRType dst_ty = dt_to_ir(n->as.cast_expr.target_type);
             if (dst_ty == IR_TY_VOID) dst_ty = IR_TY_I64;
             if (src.type == dst_ty) return src;
@@ -919,7 +1174,123 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
             return dst;
         }
 
+        case AST_BLOCK:
+        case AST_UNSAFE_BLOCK: {
+            l->scope_depth++;
+            size_t cnt = n->as.block.stmt_count;
+            IROperand res = op_i64(0, IR_TY_I64);
+            bool has_val = false;
+            for (size_t i = 0; i < cnt; i++) {
+                if (l->fn->blocks[l->cur_bb].terminated) break;
+                const ASTNode *st = n->as.block.statements[i];
+                if (i + 1 == cnt && !is_stmt_only_ir(st->kind) &&
+                    st->inferred_type != TYPE_VOID && st->inferred_type != TYPE_ERROR) {
+                    IROperand v = lower_expr(l, st);
+                    int rt = new_temp(l);
+                    res = op_temp(rt, v.type);
+                    IRInst mv = {0}; mv.opcode = IR_MOV; mv.dest = op_clone(&res); mv.src1 = v;
+                    emit_inst(l, mv);
+                    has_val = true;
+                } else {
+                    lower_stmt(l, st);
+                }
+            }
+            emit_drops_down_to(l, l->scope_depth, true);
+            l->scope_depth--;
+            return has_val ? res : op_i64(0, IR_TY_I64);
+        }
+
         case AST_UNARY_OP: {
+            if (n->as.unary.op == TOKEN_AMPERSAND) {
+                const ASTNode *opnd = n->as.unary.operand;
+                if (n->as.unary.is_raw_addr && opnd && opnd->inferred_type == TYPE_STRUCT &&
+                    find_c_struct_for_td(l, opnd->inferred_type_desc) != NULL) {
+                    return lower_expr(l, opnd);
+                }
+                if (opnd && opnd->kind == AST_UNARY_OP && opnd->as.unary.op == TOKEN_STAR) {
+                    return lower_expr(l, opnd->as.unary.operand);
+                }
+                if (opnd && opnd->kind == AST_MEMBER_EXPR &&
+                    find_c_struct_for_td(l, opnd->as.member_expr.object->inferred_type_desc) != NULL) {
+                    const ASTNode *st = find_c_struct_for_td(l, opnd->as.member_expr.object->inferred_type_desc);
+                    size_t foff = 0;
+                    semantic_struct_field_layout(l->ctx, st, opnd->as.member_expr.property, &foff, NULL);
+                    IROperand base = lower_expr(l, opnd->as.member_expr.object);
+                    if (foff == 0) return base;
+                    int tmp = new_temp(l);
+                    IROperand dst = op_temp(tmp, IR_TY_PTR);
+                    IRInst add = {0};
+                    add.opcode = IR_ADD;
+                    add.dest = op_clone(&dst);
+                    add.src1 = base;
+                    add.src2 = op_i64((int64_t)foff, IR_TY_I64);
+                    emit_inst(l, add);
+                    return dst;
+                }
+                IROperand target = lower_expr(l, opnd);
+                if (target.kind != OP_VAR && target.kind != OP_TEMP) {
+                    int st = new_temp(l);
+                    IROperand spilled = op_temp(st, target.type);
+                    IRInst mv = {0}; mv.opcode = IR_MOV; mv.dest = op_clone(&spilled); mv.src1 = target;
+                    emit_inst(l, mv);
+                    target = spilled;
+                }
+                int tmp = new_temp(l);
+                IROperand dst = op_temp(tmp, IR_TY_PTR);
+                IRInst ao = {0};
+                ao.opcode = IR_ADDR_OF;
+                ao.dest = op_clone(&dst);
+                ao.src1 = target;
+                ao.line = n->line; ao.column = n->column;
+                emit_inst(l, ao);
+                return dst;
+            }
+            if (n->as.unary.op == TOKEN_STAR) {
+                IROperand ptr = lower_expr(l, n->as.unary.operand);
+                const TypeDesc *ptd = n->as.unary.operand->inferred_type_desc;
+                const ASTNode *cst = (ptd && ptd->kind == TYPE_PTR)
+                                         ? find_c_struct_for_td(l, ptd->inner) : NULL;
+                if (cst) {
+                    size_t sz = 0, al = 1;
+                    semantic_type_layout(l->ctx, ptd->inner, &sz, &al);
+                    if (sz == 0) sz = 1;
+                    IRInst a0 = {0}; a0.opcode = IR_ARG; a0.src1 = op_i64((int64_t)sz, IR_TY_I64);
+                    emit_inst(l, a0);
+                    int ct = new_temp(l);
+                    IROperand copy = op_temp(ct, IR_TY_STRUCT);
+                    IRInst mk = {0};
+                    mk.opcode = IR_CALL;
+                    mk.dest = op_clone(&copy);
+                    mk.call_target = ak_strdup("aksum_rt_alloc");
+                    mk.call_argc = 1;
+                    emit_inst(l, mk);
+
+                    IRInst m0 = {0}; m0.opcode = IR_ARG; m0.src1 = op_clone(&copy); emit_inst(l, m0);
+                    IRInst m1 = {0}; m1.opcode = IR_ARG; m1.src1 = ptr; emit_inst(l, m1);
+                    IRInst m2 = {0}; m2.opcode = IR_ARG; m2.src1 = op_i64((int64_t)sz, IR_TY_I64); emit_inst(l, m2);
+                    int mt = new_temp(l);
+                    IRInst mc = {0};
+                    mc.opcode = IR_CALL;
+                    mc.dest = op_temp(mt, IR_TY_PTR);
+                    mc.call_target = ak_strdup("aksum_rt_memcpy");
+                    mc.call_argc = 3;
+                    emit_inst(l, mc);
+                    return copy;
+                }
+                IRType rty = dt_to_ir(n->inferred_type);
+                if (rty == IR_TY_VOID) rty = IR_TY_I64;
+                int tmp = new_temp(l);
+                IROperand dst = op_temp(tmp, rty);
+                IRInst ld = {0};
+                ld.opcode = IR_LOAD;
+                ld.dest = op_clone(&dst);
+                ld.src1 = ptr;
+                ld.src2 = op_i64(0, IR_TY_I64);
+                ld.line = n->line; ld.column = n->column;
+                emit_inst(l, ld);
+                return dst;
+            }
+
             IROperand sub = lower_expr(l, n->as.unary.operand);
             int tmp = new_temp(l);
             IRType rty = sub.type;
@@ -985,6 +1356,62 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
 
             IROperand lhs = lower_expr(l, n->as.binary.left);
             IROperand rhs = lower_expr(l, n->as.binary.right);
+
+            if ((n->as.binary.left->inferred_type == TYPE_PTR && datatype_is_int(n->as.binary.right->inferred_type)) ||
+                (datatype_is_int(n->as.binary.left->inferred_type) && n->as.binary.right->inferred_type == TYPE_PTR)) {
+                bool left_ptr = (n->as.binary.left->inferred_type == TYPE_PTR);
+                const TypeDesc *ptd = left_ptr ? n->as.binary.left->inferred_type_desc
+                                               : n->as.binary.right->inferred_type_desc;
+                size_t esz = ptr_elem_size(l, ptd);
+                IROperand ptr_op = left_ptr ? lhs : rhs;
+                IROperand idx_op = left_ptr ? rhs : lhs;
+                if (esz > 1) {
+                    int mt = new_temp(l);
+                    IROperand scaled = op_temp(mt, IR_TY_I64);
+                    IRInst mul = {0};
+                    mul.opcode = IR_MUL;
+                    mul.dest = op_clone(&scaled);
+                    mul.src1 = idx_op;
+                    mul.src2 = op_i64((int64_t)esz, IR_TY_I64);
+                    emit_inst(l, mul);
+                    idx_op = scaled;
+                }
+                int rt = new_temp(l);
+                IROperand dst = op_temp(rt, IR_TY_PTR);
+                IRInst bin = {0};
+                bin.opcode = (op == TOKEN_MINUS) ? IR_SUB : IR_ADD;
+                bin.dest = op_clone(&dst);
+                bin.src1 = ptr_op;
+                bin.src2 = idx_op;
+                bin.line = n->line; bin.column = n->column;
+                emit_inst(l, bin);
+                return dst;
+            }
+            if (n->as.binary.left->inferred_type == TYPE_PTR &&
+                n->as.binary.right->inferred_type == TYPE_PTR &&
+                op == TOKEN_MINUS) {
+                size_t esz = ptr_elem_size(l, n->as.binary.left->inferred_type_desc);
+                int dt = new_temp(l);
+                IROperand diff = op_temp(dt, IR_TY_I64);
+                IRInst sub = {0};
+                sub.opcode = IR_SUB;
+                sub.dest = op_clone(&diff);
+                sub.src1 = lhs;
+                sub.src2 = rhs;
+                emit_inst(l, sub);
+                if (esz > 1) {
+                    int qt = new_temp(l);
+                    IROperand q = op_temp(qt, IR_TY_I64);
+                    IRInst div = {0};
+                    div.opcode = IR_DIV;
+                    div.dest = op_clone(&q);
+                    div.src1 = diff;
+                    div.src2 = op_i64((int64_t)esz, IR_TY_I64);
+                    emit_inst(l, div);
+                    return q;
+                }
+                return diff;
+            }
 
             if (op == TOKEN_PLUS && (lhs.type == IR_TY_STR || rhs.type == IR_TY_STR)) {
                 int tmp = new_temp(l);
@@ -1542,10 +1969,13 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
     switch (n->kind) {
         case AST_BLOCK:
         case AST_UNSAFE_BLOCK:
+            l->scope_depth++;
             for (size_t i = 0; i < n->as.block.stmt_count; i++) {
                 if (l->fn->blocks[l->cur_bb].terminated) break;
                 lower_stmt(l, n->as.block.statements[i]);
             }
+            emit_drops_down_to(l, l->scope_depth, true);
+            l->scope_depth--;
             break;
 
         case AST_VAR_DECL: {
@@ -1572,6 +2002,7 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
                     get.src1 = op_clone(&tup);
                     get.src2 = op_i64((int64_t)i, IR_TY_I64);
                     emit_inst(l, get);
+                    register_drop_var(l, n->as.var_decl.tuple_names[i], slot, etd);
                 }
                 op_free(&tup);
                 break;
@@ -1590,6 +2021,9 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
             mov.dest = op_var(n->as.var_decl.name, slot, ty);
             mov.src1 = rhs;
             emit_inst(l, mov);
+            if (n->as.var_decl.init != NULL) {
+                register_drop_var(l, n->as.var_decl.name, slot, n->inferred_type_desc);
+            }
             break;
         }
 
@@ -1601,8 +2035,17 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
                 int slot = v ? v->slot_id : alloc_var_slot(l, n->as.assign.var_name, ty, NULL);
                 IROperand dst = op_var(n->as.assign.var_name, slot, ty);
                 if (n->as.assign.op == TOKEN_EQUAL) {
+                    DropVar *dv = find_drop_var_by_slot(l, slot);
+                    if (dv) emit_drop_one(l, dv, true);
                     IRInst mov = {0}; mov.opcode = IR_MOV; mov.dest = dst; mov.src1 = rhs;
                     emit_inst(l, mov);
+                    if (dv) {
+                        IRInst setf = {0};
+                        setf.opcode = IR_MOV;
+                        setf.dest = op_var("__drop_flag", dv->flag_slot, IR_TY_I64);
+                        setf.src1 = op_i64(1, IR_TY_I64);
+                        emit_inst(l, setf);
+                    }
                 } else {
                     bool is_flt = ir_type_is_float(ty);
                     bool is_uns = ir_type_is_unsigned(ty);
@@ -1652,13 +2095,153 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
                 set.src1 = idx;
                 set.src2 = val;
                 emit_inst(l, set);
+            } else if (n->as.assign.target_kind == ASSIGN_TARGET_DEREF) {
+                IROperand ptr = lower_expr(l, n->as.assign.target_obj);
+                const TypeDesc *ptd = n->as.assign.target_obj->inferred_type_desc;
+                const ASTNode *cst = (ptd && ptd->kind == TYPE_PTR)
+                                         ? find_c_struct_for_td(l, ptd->inner) : NULL;
+                if (cst && n->as.assign.op == TOKEN_EQUAL) {
+                    size_t sz = 0, al = 1;
+                    semantic_type_layout(l->ctx, ptd->inner, &sz, &al);
+                    if (sz == 0) sz = 1;
+                    IRInst m0 = {0}; m0.opcode = IR_ARG; m0.src1 = ptr; emit_inst(l, m0);
+                    IRInst m1 = {0}; m1.opcode = IR_ARG; m1.src1 = rhs; emit_inst(l, m1);
+                    IRInst m2 = {0}; m2.opcode = IR_ARG; m2.src1 = op_i64((int64_t)sz, IR_TY_I64); emit_inst(l, m2);
+                    int mt = new_temp(l);
+                    IRInst mc = {0};
+                    mc.opcode = IR_CALL;
+                    mc.dest = op_temp(mt, IR_TY_PTR);
+                    mc.call_target = ak_strdup("aksum_rt_memcpy");
+                    mc.call_argc = 3;
+                    mc.line = n->line; mc.column = n->column;
+                    emit_inst(l, mc);
+                } else {
+                    IRType ety = (ptd && ptd->inner) ? dt_to_ir(ptd->inner->kind) : rhs.type;
+                    if (ety == IR_TY_VOID) ety = IR_TY_I64;
+                    IROperand val = rhs;
+                    if (n->as.assign.op != TOKEN_EQUAL) {
+                        int cur_t = new_temp(l);
+                        IROperand cur_op = op_temp(cur_t, ety);
+                        IRInst ld = {0};
+                        ld.opcode = IR_LOAD;
+                        ld.dest = op_clone(&cur_op);
+                        ld.src1 = op_clone(&ptr);
+                        ld.src2 = op_i64(0, IR_TY_I64);
+                        ld.line = n->line; ld.column = n->column;
+                        emit_inst(l, ld);
+
+                        bool is_flt = ir_type_is_float(ety);
+                        bool is_uns = ir_type_is_unsigned(ety);
+                        IROpcode irop = IR_ADD;
+                        if (n->as.assign.op == TOKEN_MINUS_EQUAL) irop = is_flt ? IR_FSUB : IR_SUB;
+                        else if (n->as.assign.op == TOKEN_STAR_EQUAL) irop = is_flt ? IR_FMUL : IR_MUL;
+                        else if (n->as.assign.op == TOKEN_SLASH_EQUAL) irop = is_flt ? IR_FDIV : (is_uns ? IR_UDIV : IR_DIV);
+                        else if (is_flt) irop = IR_FADD;
+
+                        int res_t = new_temp(l);
+                        val = op_temp(res_t, ety);
+                        IRInst bin = {0};
+                        bin.opcode = irop;
+                        bin.dest = op_clone(&val);
+                        bin.src1 = cur_op;
+                        bin.src2 = rhs;
+                        emit_inst(l, bin);
+                    }
+                    val.type = ety;
+                    IRInst store = {0};
+                    store.opcode = IR_STORE;
+                    store.dest = ptr;
+                    store.src1 = op_i64(0, IR_TY_I64);
+                    store.src2 = val;
+                    store.line = n->line; store.column = n->column;
+                    emit_inst(l, store);
+                }
             } else {
-                const char *sname = infer_struct_name(l, n->as.assign.target_obj);
+                const ASTNode *base_expr = n->as.assign.target_obj;
+                const TypeDesc *cur_td = base_expr->inferred_type_desc;
+                if (base_expr->kind == AST_UNARY_OP && base_expr->as.unary.op == TOKEN_STAR &&
+                    base_expr->as.unary.operand && base_expr->as.unary.operand->inferred_type == TYPE_PTR) {
+                    const TypeDesc *ptd = base_expr->as.unary.operand->inferred_type_desc;
+                    if (ptd && ptd->inner && find_c_struct_for_td(l, ptd->inner) != NULL) {
+                        base_expr = base_expr->as.unary.operand;
+                        cur_td = base_expr->inferred_type_desc;
+                    }
+                }
+                IROperand obj = lower_expr(l, base_expr);
+                while (cur_td && (cur_td->kind == TYPE_REF || cur_td->kind == TYPE_PTR)) {
+                    if (cur_td->kind == TYPE_PTR && find_c_struct_for_td(l, cur_td->inner) != NULL) {
+                        cur_td = cur_td->inner;
+                        break;
+                    }
+                    int dt = new_temp(l);
+                    IRType inner_ir = cur_td->inner ? dt_to_ir(cur_td->inner->kind) : IR_TY_I64;
+                    if (inner_ir == IR_TY_VOID) inner_ir = IR_TY_I64;
+                    IROperand derefed = op_temp(dt, inner_ir);
+                    IRInst ld = {0};
+                    ld.opcode = IR_LOAD;
+                    ld.dest = op_clone(&derefed);
+                    ld.src1 = obj;
+                    ld.src2 = op_i64(0, IR_TY_I64);
+                    emit_inst(l, ld);
+                    obj = derefed;
+                    cur_td = cur_td->inner;
+                }
+
+                char *peeled_sname = (cur_td && (cur_td->kind == TYPE_STRUCT || cur_td->kind == TYPE_ENUM))
+                                         ? typedesc_mangle(cur_td) : NULL;
+                const char *sname = peeled_sname ? peeled_sname : infer_struct_name(l, base_expr);
                 const ASTNode *st = semantic_find_struct(l->ctx, sname);
+                free(peeled_sname);
+
+                if (st && semantic_struct_is_c_layout(st)) {
+                    size_t foff = 0;
+                    const ASTStructField *sf = NULL;
+                    semantic_struct_field_layout(l->ctx, st, n->as.assign.target_prop, &foff, &sf);
+                    IRType fty = sf ? dt_to_ir(sf->type) : rhs.type;
+                    if (fty == IR_TY_VOID) fty = IR_TY_I64;
+                    IROperand val = rhs;
+                    if (n->as.assign.op != TOKEN_EQUAL) {
+                        int cur_t = new_temp(l);
+                        IROperand cur_op = op_temp(cur_t, fty);
+                        IRInst ld = {0};
+                        ld.opcode = IR_LOAD;
+                        ld.dest = op_clone(&cur_op);
+                        ld.src1 = op_clone(&obj);
+                        ld.src2 = op_i64((int64_t)foff, IR_TY_I64);
+                        ld.line = n->line; ld.column = n->column;
+                        emit_inst(l, ld);
+
+                        bool is_flt = ir_type_is_float(fty);
+                        bool is_uns = ir_type_is_unsigned(fty);
+                        IROpcode irop = IR_ADD;
+                        if (n->as.assign.op == TOKEN_MINUS_EQUAL) irop = is_flt ? IR_FSUB : IR_SUB;
+                        else if (n->as.assign.op == TOKEN_STAR_EQUAL) irop = is_flt ? IR_FMUL : IR_MUL;
+                        else if (n->as.assign.op == TOKEN_SLASH_EQUAL) irop = is_flt ? IR_FDIV : (is_uns ? IR_UDIV : IR_DIV);
+                        else if (is_flt) irop = IR_FADD;
+
+                        int res_t = new_temp(l);
+                        val = op_temp(res_t, fty);
+                        IRInst bin = {0};
+                        bin.opcode = irop;
+                        bin.dest = op_clone(&val);
+                        bin.src1 = cur_op;
+                        bin.src2 = rhs;
+                        emit_inst(l, bin);
+                    }
+                    val.type = fty;
+                    IRInst store = {0};
+                    store.opcode = IR_STORE;
+                    store.dest = obj;
+                    store.src1 = op_i64((int64_t)foff, IR_TY_I64);
+                    store.src2 = val;
+                    store.line = n->line; store.column = n->column;
+                    emit_inst(l, store);
+                    break;
+                }
+
                 int fidx = st ? semantic_struct_field_index(st, n->as.assign.target_prop, NULL) : 0;
                 if (fidx < 0) fidx = 0;
 
-                IROperand obj = lower_expr(l, n->as.assign.target_obj);
                 IROperand val = rhs;
                 if (n->as.assign.op != TOKEN_EQUAL) {
                     int cur_t = new_temp(l);
@@ -1709,6 +2292,7 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
             emit_inst(l, mov);
 
             emit_defers(l);
+            emit_drops_down_to(l, 0, false);
 
             IRInst ret = {0}; ret.opcode = IR_RET; ret.src1 = saved;
             emit_inst(l, ret);
@@ -1763,8 +2347,10 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
 
             l->break_bbs = (size_t *)ak_realloc(l->break_bbs, (l->loop_depth + 1) * sizeof(size_t));
             l->continue_bbs = (size_t *)ak_realloc(l->continue_bbs, (l->loop_depth + 1) * sizeof(size_t));
+            l->loop_scope_depths = (size_t *)ak_realloc(l->loop_scope_depths, (l->loop_depth + 1) * sizeof(size_t));
             l->break_bbs[l->loop_depth] = end_bb;
             l->continue_bbs[l->loop_depth] = cond_bb;
+            l->loop_scope_depths[l->loop_depth] = l->scope_depth;
             l->loop_depth++;
 
             l->cur_bb = body_bb;
@@ -1780,6 +2366,7 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
         }
 
         case AST_FOR: {
+            l->scope_depth++;
             if (n->as.for_stmt.init) lower_stmt(l, n->as.for_stmt.init);
             size_t cond_bb = new_block(l->fn, "for_cond");
             size_t body_bb = new_block(l->fn, "for_body");
@@ -1801,8 +2388,10 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
 
             l->break_bbs = (size_t *)ak_realloc(l->break_bbs, (l->loop_depth + 1) * sizeof(size_t));
             l->continue_bbs = (size_t *)ak_realloc(l->continue_bbs, (l->loop_depth + 1) * sizeof(size_t));
+            l->loop_scope_depths = (size_t *)ak_realloc(l->loop_scope_depths, (l->loop_depth + 1) * sizeof(size_t));
             l->break_bbs[l->loop_depth] = end_bb;
             l->continue_bbs[l->loop_depth] = upd_bb;
+            l->loop_scope_depths[l->loop_depth] = l->scope_depth;
             l->loop_depth++;
 
             l->cur_bb = body_bb;
@@ -1821,6 +2410,8 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
 
             l->loop_depth--;
             l->cur_bb = end_bb;
+            emit_drops_down_to(l, l->scope_depth, true);
+            l->scope_depth--;
             break;
         }
 
@@ -1861,8 +2452,10 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
 
                 l->break_bbs = (size_t *)ak_realloc(l->break_bbs, (l->loop_depth + 1) * sizeof(size_t));
                 l->continue_bbs = (size_t *)ak_realloc(l->continue_bbs, (l->loop_depth + 1) * sizeof(size_t));
+                l->loop_scope_depths = (size_t *)ak_realloc(l->loop_scope_depths, (l->loop_depth + 1) * sizeof(size_t));
                 l->break_bbs[l->loop_depth] = end_bb;
                 l->continue_bbs[l->loop_depth] = upd_bb;
+                l->loop_scope_depths[l->loop_depth] = l->scope_depth;
                 l->loop_depth++;
 
                 l->cur_bb = body_bb;
@@ -1927,8 +2520,10 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
 
                 l->break_bbs = (size_t *)ak_realloc(l->break_bbs, (l->loop_depth + 1) * sizeof(size_t));
                 l->continue_bbs = (size_t *)ak_realloc(l->continue_bbs, (l->loop_depth + 1) * sizeof(size_t));
+                l->loop_scope_depths = (size_t *)ak_realloc(l->loop_scope_depths, (l->loop_depth + 1) * sizeof(size_t));
                 l->break_bbs[l->loop_depth] = end_bb;
                 l->continue_bbs[l->loop_depth] = upd_bb;
+                l->loop_scope_depths[l->loop_depth] = l->scope_depth;
                 l->loop_depth++;
 
                 l->cur_bb = body_bb;
@@ -2018,6 +2613,7 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
 
         case AST_BREAK:
             if (l->loop_depth > 0) {
+                emit_drops_down_to(l, l->loop_scope_depths[l->loop_depth - 1] + 1, false);
                 IRInst j = {0}; j.opcode = IR_JMP; j.target_bb = l->break_bbs[l->loop_depth - 1];
                 emit_inst(l, j);
             }
@@ -2025,6 +2621,7 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
 
         case AST_CONTINUE:
             if (l->loop_depth > 0) {
+                emit_drops_down_to(l, l->loop_scope_depths[l->loop_depth - 1] + 1, false);
                 IRInst j = {0}; j.opcode = IR_JMP; j.target_bb = l->continue_bbs[l->loop_depth - 1];
                 emit_inst(l, j);
             }
@@ -2060,6 +2657,10 @@ static void lower_function(IRModule *mod, const SemanticContext *ctx, DiagList *
     l.diags = diags;
     l.fn = fn;
     l.cur_bb = new_block(fn, "entry");
+    {
+        size_t nl = strlen(eff_name);
+        l.is_drop_fn = (nl > 6 && strcmp(eff_name + nl - 6, "__drop") == 0);
+    }
 
     if (fn->param_count > 0) {
         fn->param_names = (char **)ak_malloc((size_t)fn->param_count * sizeof(char *));
@@ -2076,6 +2677,7 @@ static void lower_function(IRModule *mod, const SemanticContext *ctx, DiagList *
             fn->param_names[i] = ak_strdup(p->name);
             fn->param_types[i] = pt;
             fn->param_slots[i] = slot;
+            register_drop_var(&l, p->name, slot, p->type_desc);
         }
     }
 
@@ -2083,12 +2685,15 @@ static void lower_function(IRModule *mod, const SemanticContext *ctx, DiagList *
 
     if (!fn->blocks[l.cur_bb].terminated) {
         emit_defers(&l);
+        emit_drops_down_to(&l, 0, true);
         IRInst ret = {0};
         ret.opcode = IR_RET;
         ret.src1 = op_i64(0, IR_TY_I64);
         emit_inst(&l, ret);
     }
 
+    for (size_t i = 0; i < l.drop_count; i++) free(l.drop_vars[i].name);
+    free(l.drop_vars);
     for (size_t i = 0; i < l.var_count; i++) {
         free(l.vars[i].name);
         free(l.vars[i].struct_name);
@@ -2096,6 +2701,7 @@ static void lower_function(IRModule *mod, const SemanticContext *ctx, DiagList *
     free(l.vars);
     free(l.break_bbs);
     free(l.continue_bbs);
+    free(l.loop_scope_depths);
     free(l.defers);
 }
 
@@ -2159,12 +2765,15 @@ static void lower_closure_fn(IRModule *mod, const SemanticContext *ctx, DiagList
 
     if (!fn->blocks[l.cur_bb].terminated) {
         emit_defers(&l);
+        emit_drops_down_to(&l, 0, true);
         IRInst ret = {0};
         ret.opcode = IR_RET;
         ret.src1 = op_i64(0, IR_TY_I64);
         emit_inst(&l, ret);
     }
 
+    for (size_t i = 0; i < l.drop_count; i++) free(l.drop_vars[i].name);
+    free(l.drop_vars);
     for (size_t i = 0; i < l.var_count; i++) {
         free(l.vars[i].name);
         free(l.vars[i].struct_name);
@@ -2172,6 +2781,7 @@ static void lower_closure_fn(IRModule *mod, const SemanticContext *ctx, DiagList
     free(l.vars);
     free(l.break_bbs);
     free(l.continue_bbs);
+    free(l.loop_scope_depths);
     free(l.defers);
 }
 
@@ -2277,6 +2887,9 @@ void ir_module_dump(const IRModule *mod) {
                     case IR_GT: case IR_UGT: case IR_FGT: print_op(&ins->dest); printf(" = "); print_op(&ins->src1); printf(" > "); print_op(&ins->src2); break;
                     case IR_GTE: case IR_UGTE: case IR_FGTE: print_op(&ins->dest); printf(" = "); print_op(&ins->src1); printf(" >= "); print_op(&ins->src2); break;
                     case IR_CAST: print_op(&ins->dest); printf(" = cast "); print_op(&ins->src1); break;
+                    case IR_ADDR_OF: print_op(&ins->dest); printf(" = addrof "); print_op(&ins->src1); break;
+                    case IR_LOAD: print_op(&ins->dest); printf(" = load ["); print_op(&ins->src1); printf(" + "); print_op(&ins->src2); printf("]"); break;
+                    case IR_STORE: printf("store ["); print_op(&ins->dest); printf(" + "); print_op(&ins->src1); printf("] = "); print_op(&ins->src2); break;
                     case IR_ARG: printf("param "); print_op(&ins->src1); break;
                     case IR_CALL: print_op(&ins->dest); printf(" = call %s(%d)", ins->call_target, ins->call_argc); break;
                     case IR_CALL_INDIRECT: print_op(&ins->dest); printf(" = call_indirect "); print_op(&ins->src1); printf("(%d)", ins->call_argc); break;

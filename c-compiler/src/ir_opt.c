@@ -494,7 +494,8 @@ static void eliminate_dead_temps_in_fn(IRFunction *fn) {
             if (ins->src2.kind == OP_TEMP && ins->src2.as.temp_id < fn->temp_count) {
                 used[ins->src2.as.temp_id] = true;
             }
-            if ((ins->opcode == IR_ARRAY_SET || ins->opcode == IR_STRUCT_SET) &&
+            if ((ins->opcode == IR_ARRAY_SET || ins->opcode == IR_STRUCT_SET ||
+                 ins->opcode == IR_STORE) &&
                 ins->dest.kind == OP_TEMP && ins->dest.as.temp_id < fn->temp_count) {
                 used[ins->dest.as.temp_id] = true;
             }

@@ -618,6 +618,83 @@ bool codegen_elf64_build_executable(const IRModule *mod, const char *exe_path, D
                         x64_call_lbl(&code, rt.lbl_struct_set);
                         break;
 
+                    case IR_ADDR_OF:
+                        x64_lea_rbp(&code, X64_RAX, op_rbp_off(fn, &ins->src1));
+                        emit_store(&code, fn, &ins->dest, X64_RAX);
+                        break;
+
+                    case IR_LOAD: {
+                        emit_load(&code, fn, &ins->src1, str_ro_offs, X64_RAX);
+                        int32_t disp = 0;
+                        if (ins->src2.kind == OP_IMM_I64 &&
+                            ins->src2.as.imm_i64 >= INT32_MIN && ins->src2.as.imm_i64 <= INT32_MAX) {
+                            disp = (int32_t)ins->src2.as.imm_i64;
+                        } else if (ins->src2.kind != OP_NONE) {
+                            emit_load(&code, fn, &ins->src2, str_ro_offs, X64_RCX);
+                            x64_add_rr(&code, X64_RAX, X64_RCX);
+                        }
+                        switch (ins->dest.type) {
+                            case IR_TY_I8:
+                                x64_mov_mem8_load_s_disp(&code, X64_RAX, X64_RAX, disp);
+                                break;
+                            case IR_TY_U8:
+                            case IR_TY_BOOL:
+                                x64_mov_mem8_load_z_disp(&code, X64_RAX, X64_RAX, disp);
+                                break;
+                            case IR_TY_I16:
+                                x64_mov_mem16_load_s(&code, X64_RAX, X64_RAX, disp);
+                                break;
+                            case IR_TY_U16:
+                                x64_mov_mem16_load_z(&code, X64_RAX, X64_RAX, disp);
+                                break;
+                            case IR_TY_I32:
+                                x64_mov_mem32_load_s(&code, X64_RAX, X64_RAX, disp);
+                                break;
+                            case IR_TY_U32:
+                            case IR_TY_F32:
+                                x64_mov_mem32_load_z(&code, X64_RAX, X64_RAX, disp);
+                                break;
+                            default:
+                                x64_mov_mem_load(&code, X64_RAX, X64_RAX, disp);
+                                break;
+                        }
+                        emit_store(&code, fn, &ins->dest, X64_RAX);
+                        break;
+                    }
+
+                    case IR_STORE: {
+                        emit_load(&code, fn, &ins->dest, str_ro_offs, X64_RDX);
+                        int32_t disp = 0;
+                        if (ins->src1.kind == OP_IMM_I64 &&
+                            ins->src1.as.imm_i64 >= INT32_MIN && ins->src1.as.imm_i64 <= INT32_MAX) {
+                            disp = (int32_t)ins->src1.as.imm_i64;
+                        } else if (ins->src1.kind != OP_NONE) {
+                            emit_load(&code, fn, &ins->src1, str_ro_offs, X64_RCX);
+                            x64_add_rr(&code, X64_RDX, X64_RCX);
+                        }
+                        emit_load(&code, fn, &ins->src2, str_ro_offs, X64_RAX);
+                        switch (ins->src2.type) {
+                            case IR_TY_I8:
+                            case IR_TY_U8:
+                            case IR_TY_BOOL:
+                                x64_mov_mem8_store_disp(&code, X64_RDX, disp, X64_RAX);
+                                break;
+                            case IR_TY_I16:
+                            case IR_TY_U16:
+                                x64_mov_mem16_store(&code, X64_RDX, disp, X64_RAX);
+                                break;
+                            case IR_TY_I32:
+                            case IR_TY_U32:
+                            case IR_TY_F32:
+                                x64_mov_mem32_store(&code, X64_RDX, disp, X64_RAX);
+                                break;
+                            default:
+                                x64_mov_mem_store(&code, X64_RDX, disp, X64_RAX);
+                                break;
+                        }
+                        break;
+                    }
+
                     case IR_ARG:
                         if (pending_count == pending_cap) {
                             pending_cap = pending_cap == 0 ? 8 : pending_cap * 2;

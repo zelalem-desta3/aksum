@@ -190,6 +190,73 @@ void x64_mov_mem8_store(X64Buf *b, X64Reg base, X64Reg src_low8) {
     emit_base_disp32(b, (uint8_t)src_low8, base, 0);
 }
 
+void x64_mov_mem8_load_s_disp(X64Buf *b, X64Reg dst, X64Reg base, int32_t disp) {
+    emit_rex(b, true, dst >= 8, false, base >= 8);
+    emit_u8(b, 0x0Fu);
+    emit_u8(b, 0xBEu);
+    emit_base_disp32(b, (uint8_t)dst, base, disp);
+}
+
+void x64_mov_mem8_load_z_disp(X64Buf *b, X64Reg dst, X64Reg base, int32_t disp) {
+    emit_rex(b, true, dst >= 8, false, base >= 8);
+    emit_u8(b, 0x0Fu);
+    emit_u8(b, 0xB6u);
+    emit_base_disp32(b, (uint8_t)dst, base, disp);
+}
+
+void x64_mov_mem16_load_s(X64Buf *b, X64Reg dst, X64Reg base, int32_t disp) {
+    emit_rex(b, true, dst >= 8, false, base >= 8);
+    emit_u8(b, 0x0Fu);
+    emit_u8(b, 0xBFu);
+    emit_base_disp32(b, (uint8_t)dst, base, disp);
+}
+
+void x64_mov_mem16_load_z(X64Buf *b, X64Reg dst, X64Reg base, int32_t disp) {
+    emit_rex(b, true, dst >= 8, false, base >= 8);
+    emit_u8(b, 0x0Fu);
+    emit_u8(b, 0xB7u);
+    emit_base_disp32(b, (uint8_t)dst, base, disp);
+}
+
+void x64_mov_mem32_load_s(X64Buf *b, X64Reg dst, X64Reg base, int32_t disp) {
+    emit_rex(b, true, dst >= 8, false, base >= 8);
+    emit_u8(b, 0x63u);
+    emit_base_disp32(b, (uint8_t)dst, base, disp);
+}
+
+void x64_mov_mem32_load_z(X64Buf *b, X64Reg dst, X64Reg base, int32_t disp) {
+    emit_rex(b, false, dst >= 8, false, base >= 8);
+    emit_u8(b, 0x8Bu);
+    emit_base_disp32(b, (uint8_t)dst, base, disp);
+}
+
+void x64_mov_mem8_store_disp(X64Buf *b, X64Reg base, int32_t disp, X64Reg src_low8) {
+    uint8_t rex = 0x40u | (src_low8 >= 8 ? 0x04u : 0u) | (base >= 8 ? 0x01u : 0u);
+    if (rex != 0x40u || src_low8 >= 4) emit_u8(b, rex);
+    emit_u8(b, 0x88u);
+    emit_base_disp32(b, (uint8_t)src_low8, base, disp);
+}
+
+void x64_mov_mem16_store(X64Buf *b, X64Reg base, int32_t disp, X64Reg src) {
+    emit_u8(b, 0x66u);
+    emit_rex(b, false, src >= 8, false, base >= 8);
+    emit_u8(b, 0x89u);
+    emit_base_disp32(b, (uint8_t)src, base, disp);
+}
+
+void x64_mov_mem32_store(X64Buf *b, X64Reg base, int32_t disp, X64Reg src) {
+    emit_rex(b, false, src >= 8, false, base >= 8);
+    emit_u8(b, 0x89u);
+    emit_base_disp32(b, (uint8_t)src, base, disp);
+}
+
+void x64_lea_rbp(X64Buf *b, X64Reg dst, int32_t disp) {
+    emit_rex(b, true, dst >= 8, false, false);
+    emit_u8(b, 0x8Du);
+    emit_u8(b, modrm(2, (uint8_t)dst, 5));
+    emit_i32(b, disp);
+}
+
 void x64_lea_rodata(X64Buf *b, X64Reg dst, uint32_t rodata_off) {
     emit_rex(b, true, dst >= 8, false, false);
     emit_u8(b, 0x8Du);

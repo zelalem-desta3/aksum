@@ -491,6 +491,89 @@ static void emit_function(FILE *out, const IRFunction *fn, size_t fn_idx) {
                     fprintf(out, "    call aksum_rt_struct_set\n");
                     break;
 
+                case IR_ADDR_OF:
+                    fprintf(out, "    leaq %d(%%rbp), %%rax\n", operand_offset(fn, &ins->src1));
+                    emit_store_reg(out, fn, &ins->dest, "rax");
+                    break;
+
+                case IR_LOAD: {
+                    emit_load_reg(out, fn, &ins->src1, "rax");
+                    int32_t disp = 0;
+                    if (ins->src2.kind == OP_IMM_I64 &&
+                        ins->src2.as.imm_i64 >= INT32_MIN && ins->src2.as.imm_i64 <= INT32_MAX) {
+                        disp = (int32_t)ins->src2.as.imm_i64;
+                    } else if (ins->src2.kind != OP_NONE) {
+                        emit_load_reg(out, fn, &ins->src2, "rcx");
+                        fprintf(out, "    addq %%rcx, %%rax\n");
+                    }
+                    char addr_buf[32];
+                    if (disp == 0) snprintf(addr_buf, sizeof(addr_buf), "(%%rax)");
+                    else snprintf(addr_buf, sizeof(addr_buf), "%d(%%rax)", disp);
+                    switch (ins->dest.type) {
+                        case IR_TY_I8:
+                            fprintf(out, "    movsbq %s, %%rax\n", addr_buf);
+                            break;
+                        case IR_TY_U8:
+                        case IR_TY_BOOL:
+                            fprintf(out, "    movzbq %s, %%rax\n", addr_buf);
+                            break;
+                        case IR_TY_I16:
+                            fprintf(out, "    movswq %s, %%rax\n", addr_buf);
+                            break;
+                        case IR_TY_U16:
+                            fprintf(out, "    movzwq %s, %%rax\n", addr_buf);
+                            break;
+                        case IR_TY_I32:
+                            fprintf(out, "    movslq %s, %%rax\n", addr_buf);
+                            break;
+                        case IR_TY_U32:
+                        case IR_TY_F32:
+                            fprintf(out, "    movl %s, %%eax\n", addr_buf);
+                            break;
+                        default:
+                            fprintf(out, "    movq %s, %%rax\n", addr_buf);
+                            break;
+                    }
+                    emit_store_reg(out, fn, &ins->dest, "rax");
+                    break;
+                }
+
+                case IR_STORE: {
+                    emit_load_reg(out, fn, &ins->dest, "rdx");
+                    int32_t disp = 0;
+                    if (ins->src1.kind == OP_IMM_I64 &&
+                        ins->src1.as.imm_i64 >= INT32_MIN && ins->src1.as.imm_i64 <= INT32_MAX) {
+                        disp = (int32_t)ins->src1.as.imm_i64;
+                    } else if (ins->src1.kind != OP_NONE) {
+                        emit_load_reg(out, fn, &ins->src1, "rcx");
+                        fprintf(out, "    addq %%rcx, %%rdx\n");
+                    }
+                    emit_load_reg(out, fn, &ins->src2, "rax");
+                    char addr_buf[32];
+                    if (disp == 0) snprintf(addr_buf, sizeof(addr_buf), "(%%rdx)");
+                    else snprintf(addr_buf, sizeof(addr_buf), "%d(%%rdx)", disp);
+                    switch (ins->src2.type) {
+                        case IR_TY_I8:
+                        case IR_TY_U8:
+                        case IR_TY_BOOL:
+                            fprintf(out, "    movb %%al, %s\n", addr_buf);
+                            break;
+                        case IR_TY_I16:
+                        case IR_TY_U16:
+                            fprintf(out, "    movw %%ax, %s\n", addr_buf);
+                            break;
+                        case IR_TY_I32:
+                        case IR_TY_U32:
+                        case IR_TY_F32:
+                            fprintf(out, "    movl %%eax, %s\n", addr_buf);
+                            break;
+                        default:
+                            fprintf(out, "    movq %%rax, %s\n", addr_buf);
+                            break;
+                    }
+                    break;
+                }
+
                 case IR_ARG:
                     if (pending_count == pending_cap) {
                         pending_cap = pending_cap == 0 ? 8 : pending_cap * 2;

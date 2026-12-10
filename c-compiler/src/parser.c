@@ -523,6 +523,18 @@ static ASTNode *parse_primary(Parser *p) {
         n->as.bool_lit.value = (t->type == TOKEN_KW_TRUE);
         return n;
     }
+    if (is_tok_ident(peek(p), "unsafe", "ያልተጠበቀ") && peek_n(p, 1)->type == TOKEN_LBRACE) {
+        const Token *ut = advance_tok(p);
+        advance_tok(p); /* { */
+        ASTNode *blk = parse_block(p);
+        blk->kind = AST_UNSAFE_BLOCK;
+        blk->line = ut->line;
+        blk->column = ut->column;
+        return blk;
+    }
+    if (match_tok(p, TOKEN_LBRACE)) {
+        return parse_block(p);
+    }
     if (match_tok(p, TOKEN_LBRACKET)) {
         const Token *t = previous(p);
         if (!check(p, TOKEN_RBRACKET)) {
@@ -766,8 +778,12 @@ static ASTNode *parse_unary(Parser *p) {
         bool is_mut = false;
         bool is_raw = false;
         if (t->type == TOKEN_AMPERSAND) {
-            if (match_ctx_kw(p, "raw", NULL)) is_raw = true;
-            else if (match_ctx_kw(p, "mut", NULL)) is_mut = true;
+            if (match_ctx_kw(p, "raw", NULL)) {
+                is_raw = true;
+                is_mut = match_ctx_kw(p, "mut", NULL);
+            } else if (match_ctx_kw(p, "mut", NULL)) {
+                is_mut = true;
+            }
         }
         p->depth++;
         ASTNode *op = parse_unary(p);
@@ -1489,20 +1505,30 @@ static ASTNode *parse_function_ex(Parser *p, const Token *ft, bool allow_bodyles
     if (!check(p, TOKEN_RPAREN)) {
         do {
             bool is_mut = match_ctx_kw(p, "mut", NULL);
+            bool saw_amp = false;
             if (match_tok(p, TOKEN_AMPERSAND)) {
+                saw_amp = true;
                 is_mut = match_ctx_kw(p, "mut", NULL);
             }
             const Token *pn = consume(p, TOKEN_IDENTIFIER, "የግቤት ስም ተጠበቀ");
             bool is_self = (pn && is_tok_ident(pn, "self", "ራሱ") && !check(p, TOKEN_COLON));
+            bool is_ref_self = (saw_amp && is_self);
             DataType pt = TYPE_I64;
             char *pstruct = NULL;
             TypeDesc *ptd = NULL;
             ASTNode *def_val = NULL;
 
             if (is_self && self_type_desc) {
-                ptd = typedesc_clone(self_type_desc);
-                pt = ptd->kind;
-                pstruct = self_struct_name ? ak_strdup(self_struct_name) : (ptd->name ? ak_strdup(ptd->name) : NULL);
+                if (is_ref_self) {
+                    ptd = typedesc_new(TYPE_REF);
+                    ptd->inner = typedesc_clone(self_type_desc);
+                    ptd->is_mut = is_mut;
+                    pt = TYPE_REF;
+                } else {
+                    ptd = typedesc_clone(self_type_desc);
+                    pt = ptd->kind;
+                    pstruct = self_struct_name ? ak_strdup(self_struct_name) : (ptd->name ? ak_strdup(ptd->name) : NULL);
+                }
             } else if (match_tok(p, TOKEN_COLON)) {
                 pt = parse_type_annotation(p, &pstruct, &ptd);
             } else {
@@ -1526,6 +1552,7 @@ static ASTNode *parse_function_ex(Parser *p, const Token *ft, bool allow_bodyles
                 param->default_val = def_val;
                 param->is_mut = is_mut;
                 param->is_self = is_self;
+                param->is_ref_self = is_ref_self;
                 param->line = pn->line;
                 param->column = pn->column;
             } else {

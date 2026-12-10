@@ -43,6 +43,7 @@ typedef struct {
     ClosureFrame *closure_stack;
     size_t closure_depth;
     size_t closure_counter;
+    int unsafe_depth;
 } Analyzer;
 
 static bool is_builtin_func(const char *name, DataType *out_ret, int *out_min_args, int *out_max_args) {
@@ -250,6 +251,170 @@ const ASTNode *semantic_find_func(const SemanticContext *ctx, const char *name) 
         if (strcmp(fn->as.func.name, name) == 0) return fn;
     }
     return NULL;
+}
+
+bool semantic_struct_is_c_layout(const ASTNode *struct_decl) {
+    return struct_decl && struct_decl->kind == AST_STRUCT_DECL &&
+           (struct_decl->as.struct_decl.is_repr_c || struct_decl->as.struct_decl.is_packed);
+}
+
+static size_t align_up_sz(size_t off, size_t align) {
+    if (align <= 1) return off;
+    return ((off + align - 1) / align) * align;
+}
+
+static void type_layout_rec(const SemanticContext *ctx, const TypeDesc *td, int depth,
+                            size_t *out_size, size_t *out_align) {
+    if (!td || depth > 32) {
+        if (out_size) *out_size = 8;
+        if (out_align) *out_align = 8;
+        return;
+    }
+    switch (td->kind) {
+        case TYPE_VOID:
+        case TYPE_NEVER:
+            if (out_size) *out_size = 0;
+            if (out_align) *out_align = 1;
+            return;
+        case TYPE_I8:
+        case TYPE_U8:
+        case TYPE_BOOL:
+            if (out_size) *out_size = 1;
+            if (out_align) *out_align = 1;
+            return;
+        case TYPE_I16:
+        case TYPE_U16:
+            if (out_size) *out_size = 2;
+            if (out_align) *out_align = 2;
+            return;
+        case TYPE_I32:
+        case TYPE_U32:
+        case TYPE_F32:
+            if (out_size) *out_size = 4;
+            if (out_align) *out_align = 4;
+            return;
+        case TYPE_ARRAY:
+            if (td->array_len > 0 && td->inner) {
+                size_t es = 8, ea = 8;
+                type_layout_rec(ctx, td->inner, depth + 1, &es, &ea);
+                size_t stride = align_up_sz(es, ea);
+                if (out_size) *out_size = stride * td->array_len;
+                if (out_align) *out_align = ea;
+                return;
+            }
+            if (out_size) *out_size = 8;
+            if (out_align) *out_align = 8;
+            return;
+        case TYPE_STRUCT: {
+            char *mangled = typedesc_mangle(td);
+            const ASTNode *st = semantic_find_struct(ctx, mangled);
+            if (!st && td->name) st = semantic_find_struct(ctx, td->name);
+            free(mangled);
+            if (st && semantic_struct_is_c_layout(st)) {
+                size_t off = 0;
+                size_t max_align = 1;
+                bool packed = st->as.struct_decl.is_packed;
+                for (size_t i = 0; i < st->as.struct_decl.field_count; i++) {
+                    const ASTStructField *f = &st->as.struct_decl.fields[i];
+                    size_t fs = 8, fa = 8;
+                    if (f->type_desc) {
+                        type_layout_rec(ctx, f->type_desc, depth + 1, &fs, &fa);
+                    } else {
+                        TypeDesc tmp = {0};
+                        tmp.kind = f->type;
+                        tmp.name = f->struct_name;
+                        type_layout_rec(ctx, &tmp, depth + 1, &fs, &fa);
+                    }
+                    if (packed) fa = 1;
+                    if (fa > max_align) max_align = fa;
+                    off = align_up_sz(off, fa);
+                    off += fs;
+                }
+                size_t total = packed ? off : align_up_sz(off, max_align);
+                if (out_size) *out_size = total;
+                if (out_align) *out_align = packed ? 1 : max_align;
+                return;
+            }
+            if (st) {
+                if (out_size) *out_size = st->as.struct_decl.field_count * 8;
+                if (out_align) *out_align = 8;
+                return;
+            }
+            if (out_size) *out_size = 8;
+            if (out_align) *out_align = 8;
+            return;
+        }
+        default:
+            if (out_size) *out_size = 8;
+            if (out_align) *out_align = 8;
+            return;
+    }
+}
+
+void semantic_type_layout(const SemanticContext *ctx, const TypeDesc *td, size_t *out_size, size_t *out_align) {
+    type_layout_rec(ctx, td, 0, out_size, out_align);
+}
+
+bool semantic_struct_field_layout(const SemanticContext *ctx, const ASTNode *struct_decl,
+                                  const char *field_name, size_t *out_offset,
+                                  const ASTStructField **out_field) {
+    if (!struct_decl || struct_decl->kind != AST_STRUCT_DECL || !field_name) return false;
+    bool c_layout = semantic_struct_is_c_layout(struct_decl);
+    bool packed = struct_decl->as.struct_decl.is_packed;
+    size_t off = 0;
+    for (size_t i = 0; i < struct_decl->as.struct_decl.field_count; i++) {
+        const ASTStructField *f = &struct_decl->as.struct_decl.fields[i];
+        if (!c_layout) {
+            if (strcmp(f->name, field_name) == 0) {
+                if (out_offset) *out_offset = i * 8;
+                if (out_field) *out_field = f;
+                return true;
+            }
+            continue;
+        }
+        size_t fs = 8, fa = 8;
+        if (f->type_desc) {
+            type_layout_rec(ctx, f->type_desc, 0, &fs, &fa);
+        } else {
+            TypeDesc tmp = {0};
+            tmp.kind = f->type;
+            tmp.name = f->struct_name;
+            type_layout_rec(ctx, &tmp, 0, &fs, &fa);
+        }
+        if (packed) fa = 1;
+        off = align_up_sz(off, fa);
+        if (strcmp(f->name, field_name) == 0) {
+            if (out_offset) *out_offset = off;
+            if (out_field) *out_field = f;
+            return true;
+        }
+        off += fs;
+    }
+    return false;
+}
+
+const ASTNode *semantic_find_drop_fn(const SemanticContext *ctx, const TypeDesc *td) {
+    if (!ctx || !td || (td->kind != TYPE_STRUCT && td->kind != TYPE_ENUM)) return NULL;
+    char *m = typedesc_mangle(td);
+    const ASTNode *found = NULL;
+    if (m) {
+        size_t len = strlen(m) + 8;
+        char *buf = (char *)ak_malloc(len);
+        snprintf(buf, len, "%s__drop", m);
+        const ASTNode *fn = semantic_find_func(ctx, buf);
+        if (fn && fn->as.func.param_count == 1) found = fn;
+        free(buf);
+        free(m);
+    }
+    if (!found && td->name) {
+        size_t len = strlen(td->name) + 8;
+        char *buf = (char *)ak_malloc(len);
+        snprintf(buf, len, "%s__drop", td->name);
+        const ASTNode *fn = semantic_find_func(ctx, buf);
+        if (fn && fn->as.func.param_count == 1) found = fn;
+        free(buf);
+    }
+    return found;
 }
 
 static const ASTNode *find_struct_template(const Analyzer *a, const char *name) {
@@ -783,32 +948,42 @@ static void validate_and_lower_impl(Analyzer *a, const ASTNode *im, const TypeDe
         const TypeDesc *td_self = concrete_target ? concrete_target : im->as.impl_block.target_type;
         for (size_t p = 0; p < m->as.func.param_count; p++) {
             if (m->as.func.params[p].is_self && td_self) {
+                bool is_ref_self = m->as.func.params[p].is_ref_self;
+                bool ref_mut = m->as.func.params[p].is_mut ||
+                               (m->as.func.params[p].type_desc && m->as.func.params[p].type_desc->is_mut);
                 typedesc_free(m->as.func.params[p].type_desc);
                 free(m->as.func.params[p].struct_name);
-                m->as.func.params[p].type_desc = typedesc_clone(td_self);
-                m->as.func.params[p].type = td_self->kind;
-                m->as.func.params[p].struct_name = ak_strdup(target_mangled);
-            } else if (m->as.func.params[p].type_desc &&
-                       m->as.func.params[p].type_desc->name &&
-                       strcmp(m->as.func.params[p].type_desc->name, "Self") == 0 && td_self) {
-                typedesc_free(m->as.func.params[p].type_desc);
-                free(m->as.func.params[p].struct_name);
-                m->as.func.params[p].type_desc = typedesc_clone(td_self);
-                m->as.func.params[p].type = td_self->kind;
-                m->as.func.params[p].struct_name = ak_strdup(target_mangled);
+                if (is_ref_self) {
+                    TypeDesc *rtd = typedesc_new(TYPE_REF);
+                    rtd->is_mut = ref_mut;
+                    rtd->inner = typedesc_clone(td_self);
+                    m->as.func.params[p].type_desc = rtd;
+                    m->as.func.params[p].type = TYPE_REF;
+                    m->as.func.params[p].struct_name = NULL;
+                } else {
+                    m->as.func.params[p].type_desc = typedesc_clone(td_self);
+                    m->as.func.params[p].type = td_self->kind;
+                    m->as.func.params[p].struct_name = ak_strdup(target_mangled);
+                }
+            } else if (m->as.func.params[p].type_desc && td_self) {
+                TypeDesc *self_arr[1] = {(TypeDesc *)td_self};
+                char *self_name[1] = {"Self"};
+                substitute_type_fields(&m->as.func.params[p].type,
+                                       &m->as.func.params[p].struct_name,
+                                       &m->as.func.params[p].type_desc,
+                                       self_name, self_arr, 1);
             }
             if (m->as.func.params[p].type_desc) {
                 normalize_td_rec(a, m->as.func.params[p].type_desc, NULL, 0, m->line, m->column);
             }
         }
-        if (m->as.func.return_type_desc &&
-            m->as.func.return_type_desc->name &&
-            strcmp(m->as.func.return_type_desc->name, "Self") == 0 && td_self) {
-            typedesc_free(m->as.func.return_type_desc);
-            free(m->as.func.return_struct_name);
-            m->as.func.return_type_desc = typedesc_clone(td_self);
-            m->as.func.return_type = td_self->kind;
-            m->as.func.return_struct_name = ak_strdup(target_mangled);
+        if (m->as.func.return_type_desc && td_self) {
+            TypeDesc *self_arr[1] = {(TypeDesc *)td_self};
+            char *self_name[1] = {"Self"};
+            substitute_type_fields(&m->as.func.return_type,
+                                   &m->as.func.return_struct_name,
+                                   &m->as.func.return_type_desc,
+                                   self_name, self_arr, 1);
         }
         if (m->as.func.return_type_desc) {
             normalize_td_rec(a, m->as.func.return_type_desc, NULL, 0, m->line, m->column);
@@ -1138,6 +1313,15 @@ static bool eval_const_expr_rec(const Analyzer *a, const ASTNode *n, ConstVar *e
         }
         case AST_CALL: {
             const char *cname = n->as.call.resolved_callee ? n->as.call.resolved_callee : n->as.call.callee;
+            if (cname && n->as.call.arg_count == 0 && n->as.call.type_arg_count == 1 &&
+                (strcmp(cname, "sizeof") == 0 || strcmp(cname, "መጠን") == 0 ||
+                 strcmp(cname, "alignof") == 0 || strcmp(cname, "አሰላለፍ") == 0)) {
+                size_t sz = 0, al = 1;
+                semantic_type_layout(a->ctx, n->as.call.type_args[0], &sz, &al);
+                bool is_al = (strcmp(cname, "alignof") == 0 || strcmp(cname, "አሰላለፍ") == 0);
+                *out = (int64_t)(is_al ? al : sz);
+                return true;
+            }
             const ASTNode *fn = semantic_find_func(a->ctx, cname);
             if (!fn || !fn->as.func.is_const || n->as.call.arg_count != fn->as.func.param_count) return false;
             if (!datatype_is_int(fn->as.func.return_type) && fn->as.func.return_type != TYPE_BOOL) return false;
@@ -1327,9 +1511,99 @@ static bool is_stmt_only_kind(ASTNodeKind k) {
            k == AST_SWITCH || k == AST_BREAK || k == AST_CONTINUE;
 }
 
+static bool is_non_copy_td(const SemanticContext *ctx, const TypeDesc *td) {
+    if (!td) return false;
+    if (td->kind == TYPE_REF && td->is_mut) return true;
+    if (td->kind == TYPE_STRUCT || td->kind == TYPE_ENUM) {
+        return semantic_find_drop_fn(ctx, td) != NULL;
+    }
+    return false;
+}
+
+static void maybe_move_expr(Analyzer *a, ASTNode *expr) {
+    if (!expr || expr->kind != AST_IDENTIFIER) return;
+    if (!is_non_copy_td(a->ctx, expr->inferred_type_desc)) return;
+    Symbol *sym = scope_lookup(a->scope, expr->as.ident.name);
+    if (!sym) return;
+    if (sym->shared_borrows > 0 || sym->mut_borrowed) {
+        diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, expr->line, expr->column,
+                 "Cannot move '%s' while it is borrowed", sym->name);
+        return;
+    }
+    sym->is_moved = true;
+    expr->is_move_out = true;
+}
+
+static void check_borrow_target(Analyzer *a, ASTNode *operand, bool is_mut,
+                                size_t line, size_t col, bool *out_is_local_borrow) {
+    if (out_is_local_borrow) *out_is_local_borrow = false;
+    ASTNode *cur = operand;
+    while (cur && cur->kind == AST_MEMBER_EXPR &&
+           cur->as.member_expr.object &&
+           cur->as.member_expr.object->inferred_type == TYPE_STRUCT) {
+        cur = cur->as.member_expr.object;
+    }
+    if (cur && cur->kind == AST_IDENTIFIER) {
+        Scope *def_sc = NULL;
+        Symbol *sym = scope_lookup_with_scope(a->scope, cur->as.ident.name, &def_sc);
+        if (!sym) return;
+        if (sym->is_moved) {
+            diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, line, col,
+                     "Cannot borrow moved value '%s'", sym->name);
+            return;
+        }
+        if (is_mut && !sym->is_mutable) {
+            diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, line, col,
+                     "Cannot borrow immutable variable '%s' as mutable", sym->name);
+            return;
+        }
+        if (is_mut && (sym->shared_borrows > 0 || sym->mut_borrowed)) {
+            diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, line, col,
+                     "Cannot borrow '%s' as mutable because it is already borrowed", sym->name);
+            return;
+        }
+        if (!is_mut && sym->mut_borrowed) {
+            diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, line, col,
+                     "Cannot borrow '%s' as immutable because it is already mutably borrowed", sym->name);
+            return;
+        }
+        if (is_mut) {
+            sym->mut_borrowed = true;
+        } else {
+            sym->shared_borrows++;
+        }
+        scope_add_borrow(a->scope, def_sc, sym->name, is_mut, true);
+        if (out_is_local_borrow) {
+            *out_is_local_borrow = (def_sc && def_sc->parent != NULL && sym->type != TYPE_REF) ||
+                                   (sym->type == TYPE_REF && sym->borrowed_from_local);
+        }
+        return;
+    }
+    if (cur && cur->kind == AST_UNARY_OP && cur->as.unary.op == TOKEN_STAR && cur->as.unary.operand) {
+        const TypeDesc *ptd = cur->as.unary.operand->inferred_type_desc;
+        if (is_mut && ptd && !ptd->is_mut) {
+            diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, line, col,
+                     "Cannot mutably borrow through immutable reference/pointer");
+        }
+        if (out_is_local_borrow && ptd && ptd->kind == TYPE_REF) {
+            *out_is_local_borrow = cur->as.unary.operand->is_local_borrow;
+        }
+    }
+}
+
+static bool scope_is_strict_ancestor(const Scope *anc, const Scope *desc) {
+    if (!anc || !desc || anc == desc) return false;
+    for (const Scope *s = desc->parent; s != NULL; s = s->parent) {
+        if (s == anc) return true;
+    }
+    return false;
+}
+
 static void analyze_block_with_opt_value(Analyzer *a, ASTNode *blk, const TypeDesc *expected_td) {
     Scope *prev = a->scope;
-    a->scope = scope_create(prev, "block");
+    bool is_unsafe = (blk->kind == AST_UNSAFE_BLOCK);
+    a->scope = scope_create(prev, is_unsafe ? "unsafe" : "block");
+    if (is_unsafe) a->unsafe_depth++;
     bool terminated = false;
     bool warned_unreach = false;
     size_t cnt = blk->as.block.stmt_count;
@@ -1343,13 +1617,32 @@ static void analyze_block_with_opt_value(Analyzer *a, ASTNode *blk, const TypeDe
         if (i + 1 == cnt && !is_stmt_only_kind(st->kind)) {
             analyze_expr_ex(a, st, expected_td, NULL);
             set_node_type_from_td(blk, st->inferred_type_desc);
+            blk->is_local_borrow = st->is_local_borrow;
+            if (st->inferred_type == TYPE_REF) {
+                bool borrows_block_local = false;
+                for (size_t b = 0; b < a->scope->borrow_count; b++) {
+                    if (a->scope->borrows[b].is_temp && a->scope->borrows[b].target_scope == a->scope) {
+                        borrows_block_local = true;
+                        break;
+                    }
+                }
+                if (borrows_block_local) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, st->line, st->column,
+                             "Cannot return reference to local variable from block");
+                } else {
+                    scope_promote_temp_borrows(a->scope, prev);
+                }
+            }
+            scope_release_borrows(a->scope, true);
         } else {
             analyze_stmt(a, st);
+            scope_release_borrows(a->scope, true);
         }
         if (st->kind == AST_RETURN || st->kind == AST_BREAK || st->kind == AST_CONTINUE) {
             terminated = true;
         }
     }
+    if (is_unsafe) a->unsafe_depth--;
     scope_free(a->scope);
     a->scope = prev;
 }
@@ -1603,9 +1896,18 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                          "ስህተት: ተለዋዋጭ '%s' ዋጋ አልተሰጠውም (Variable '%s' used before initialization)",
                          node->as.ident.name, node->as.ident.name);
             }
+            if (sym->is_moved) {
+                diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                         "Use of moved value '%s'", node->as.ident.name);
+            }
+            if (sym->mut_borrowed) {
+                diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                         "Cannot use '%s' because it is mutably borrowed", node->as.ident.name);
+            }
             TypeDesc *td = td_from_node_decl(sym->type, sym->struct_name, sym->type_desc);
             set_node_type_from_td(node, td);
             typedesc_free(td);
+            node->is_local_borrow = sym->borrowed_from_local;
             if (out_struct_name && node->inferred_struct_name) {
                 *out_struct_name = ak_strdup(node->inferred_struct_name);
             }
@@ -1657,6 +1959,7 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                     const TypeDesc *sub_exp = (expected_td && expected_td->kind == TYPE_TUPLE &&
                                                i < expected_td->param_count) ? expected_td->params[i] : NULL;
                     analyze_expr_ex(a, node->as.tuple_lit.elements[i], sub_exp, NULL);
+                    maybe_move_expr(a, node->as.tuple_lit.elements[i]);
                     tup->params[i] = node->as.tuple_lit.elements[i]->inferred_type_desc
                                          ? typedesc_clone(node->as.tuple_lit.elements[i]->inferred_type_desc)
                                          : typedesc_new(TYPE_I64);
@@ -1773,6 +2076,8 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                     diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                              "ስህተት: የመስክ '%s' አይነት አይዛመድም",
                              node->as.struct_lit.fields[i].name);
+                } else {
+                    maybe_move_expr(a, node->as.struct_lit.fields[i].value);
                 }
             }
             free(node->as.struct_lit.struct_name);
@@ -1843,9 +2148,23 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
 
             char *sname = NULL;
             DataType ot = analyze_expr(a, node->as.member_expr.object, &sname);
+            const TypeDesc *otd = node->as.member_expr.object->inferred_type_desc;
+            bool peeled_ptr = false;
+            while (otd && (otd->kind == TYPE_REF || otd->kind == TYPE_PTR)) {
+                if (otd->kind == TYPE_PTR) peeled_ptr = true;
+                otd = otd->inner;
+            }
+            if (peeled_ptr && a->unsafe_depth == 0) {
+                diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                         "Dereferencing raw pointer in field access requires an 'unsafe' block");
+            }
+            if (otd && otd != node->as.member_expr.object->inferred_type_desc) {
+                ot = otd->kind;
+                free(sname);
+                sname = (ot == TYPE_STRUCT || ot == TYPE_ENUM) ? typedesc_mangle(otd) : NULL;
+            }
             if (node->as.member_expr.tuple_index >= 0) {
                 free(sname);
-                const TypeDesc *otd = node->as.member_expr.object->inferred_type_desc;
                 if (ot != TYPE_TUPLE || !otd) {
                     if (ot != TYPE_ERROR) {
                         diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
@@ -1909,9 +2228,14 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
             DataType src = node->as.cast_expr.expr->inferred_type;
             DataType dst = node->as.cast_expr.target_type;
             bool src_ok = (datatype_is_int(src) || datatype_is_float(src) || src == TYPE_BOOL ||
-                           src == TYPE_CHAR || src == TYPE_PTR || src == TYPE_ERROR);
+                           src == TYPE_CHAR || src == TYPE_PTR || src == TYPE_REF || src == TYPE_ERROR);
             bool dst_ok = (datatype_is_int(dst) || datatype_is_float(dst) || dst == TYPE_BOOL ||
-                           dst == TYPE_CHAR || dst == TYPE_PTR || dst == TYPE_ERROR);
+                           dst == TYPE_CHAR || dst == TYPE_PTR ||
+                           (dst == TYPE_REF && (src == TYPE_REF || (src == TYPE_PTR && a->unsafe_depth > 0))) ||
+                           dst == TYPE_ERROR);
+            if (src == TYPE_REF && dst != TYPE_PTR && !datatype_is_int(dst) && dst != TYPE_REF && dst != TYPE_ERROR) {
+                src_ok = false;
+            }
             if (!src_ok || !dst_ok) {
                 diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                          "ስህተት: የ'%s' ወደ '%s' አይነት ለውጥ አይፈቀድም (Invalid cast from '%s' to '%s')",
@@ -1924,7 +2248,81 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
             return dst;
         }
 
+        case AST_BLOCK:
+        case AST_UNSAFE_BLOCK: {
+            analyze_block_with_opt_value(a, node, expected_td);
+            if (out_struct_name && node->inferred_struct_name) {
+                *out_struct_name = ak_strdup(node->inferred_struct_name);
+            }
+            return node->inferred_type;
+        }
+
         case AST_UNARY_OP: {
+            if (node->as.unary.op == TOKEN_AMPERSAND) {
+                ASTNode *opnd = node->as.unary.operand;
+                /* Suppress redundant AST_IDENTIFIER mut_borrowed error if check_borrow_target will check it */
+                analyze_expr(a, opnd, NULL);
+                if (opnd->inferred_type == TYPE_ERROR) {
+                    set_node_simple_type(node, TYPE_ERROR, NULL);
+                    return TYPE_ERROR;
+                }
+                if (node->as.unary.is_raw_addr) {
+                    if (node->as.unary.is_mut_ref && opnd->kind == AST_IDENTIFIER) {
+                        Symbol *sym = scope_lookup(a->scope, opnd->as.ident.name);
+                        if (sym && !sym->is_mutable) {
+                            diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                     "Cannot take '&raw mut' of immutable variable '%s'", sym->name);
+                        }
+                    }
+                    TypeDesc *ptd = typedesc_new(TYPE_PTR);
+                    ptd->is_mut = node->as.unary.is_mut_ref;
+                    ptd->inner = typedesc_clone(opnd->inferred_type_desc);
+                    set_node_type_from_td(node, ptd);
+                    typedesc_free(ptd);
+                    return TYPE_PTR;
+                }
+                bool is_loc = false;
+                check_borrow_target(a, opnd, node->as.unary.is_mut_ref, node->line, node->column, &is_loc);
+                node->is_local_borrow = is_loc;
+                TypeDesc *rtd = typedesc_new(TYPE_REF);
+                rtd->is_mut = node->as.unary.is_mut_ref;
+                rtd->inner = typedesc_clone(opnd->inferred_type_desc);
+                set_node_type_from_td(node, rtd);
+                typedesc_free(rtd);
+                return TYPE_REF;
+            }
+            if (node->as.unary.op == TOKEN_STAR) {
+                DataType ot = analyze_expr(a, node->as.unary.operand, NULL);
+                const TypeDesc *otd = node->as.unary.operand->inferred_type_desc;
+                if (ot == TYPE_ERROR) {
+                    set_node_simple_type(node, TYPE_ERROR, NULL);
+                    return TYPE_ERROR;
+                }
+                if (ot == TYPE_PTR) {
+                    if (a->unsafe_depth == 0) {
+                        diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                 "Dereferencing raw pointer requires an 'unsafe' block");
+                    }
+                } else if (ot != TYPE_REF) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Cannot dereference non-pointer type '%s'", datatype_name(ot));
+                    set_node_simple_type(node, TYPE_ERROR, NULL);
+                    return TYPE_ERROR;
+                }
+                const TypeDesc *inner = otd ? otd->inner : NULL;
+                if (inner) {
+                    set_node_type_from_td(node, inner);
+                } else {
+                    set_node_simple_type(node, TYPE_I64, NULL);
+                }
+                node->is_local_borrow = (node->inferred_type == TYPE_REF) &&
+                                        node->as.unary.operand->is_local_borrow;
+                if (out_struct_name && node->inferred_struct_name) {
+                    *out_struct_name = ak_strdup(node->inferred_struct_name);
+                }
+                return node->inferred_type;
+            }
+
             const TypeDesc *sub_exp = (node->as.unary.op == TOKEN_MINUS) ? expected_td : NULL;
             DataType ot = analyze_expr_ex(a, node->as.unary.operand, sub_exp, NULL);
             if (node->as.unary.op == TOKEN_BANG) {
@@ -1977,7 +2375,8 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
             }
 
             if (is_logic || is_cmp) {
-                if (is_cmp && lt != TYPE_ERROR && rt != TYPE_ERROR &&
+                bool ptr_cmp = (is_cmp && lt == TYPE_PTR && rt == TYPE_PTR);
+                if (is_cmp && !ptr_cmp && lt != TYPE_ERROR && rt != TYPE_ERROR &&
                     !td_compatible(node->as.binary.left->inferred_type_desc,
                                    node->as.binary.right->inferred_type_desc,
                                    node->as.binary.left->is_untyped_lit || node->as.binary.right->is_untyped_lit)) {
@@ -1987,6 +2386,25 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                 }
                 set_node_simple_type(node, TYPE_BOOL, NULL);
                 return TYPE_BOOL;
+            }
+            if ((lt == TYPE_PTR && datatype_is_int(rt) && (op == TOKEN_PLUS || op == TOKEN_MINUS)) ||
+                (datatype_is_int(lt) && rt == TYPE_PTR && op == TOKEN_PLUS)) {
+                if (a->unsafe_depth == 0) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Pointer arithmetic requires an 'unsafe' block");
+                }
+                const TypeDesc *ptd = (lt == TYPE_PTR) ? node->as.binary.left->inferred_type_desc
+                                                     : node->as.binary.right->inferred_type_desc;
+                set_node_type_from_td(node, ptd);
+                return TYPE_PTR;
+            }
+            if (lt == TYPE_PTR && rt == TYPE_PTR && op == TOKEN_MINUS) {
+                if (a->unsafe_depth == 0) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Pointer arithmetic requires an 'unsafe' block");
+                }
+                set_node_simple_type(node, TYPE_I64, NULL);
+                return TYPE_I64;
             }
             if (op == TOKEN_PLUS && (lt == TYPE_STRING || rt == TYPE_STRING)) {
                 set_node_simple_type(node, TYPE_STRING, NULL);
@@ -2329,6 +2747,11 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                             set_node_simple_type(node, TYPE_ERROR, NULL);
                             return TYPE_ERROR;
                         }
+                        if ((sfn->as.func.is_unsafe || sfn->as.func.is_extern) && a->unsafe_depth == 0) {
+                            diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                     "Call to unsafe function '%s::%s' requires an 'unsafe' block",
+                                     owner, ce->as.member_expr.property);
+                        }
                         for (size_t i = 0; i < node->as.call.arg_count; i++) {
                             const TypeDesc *exp = i < sfn->as.func.param_count ? sfn->as.func.params[i].type_desc : NULL;
                             analyze_expr_ex(a, node->as.call.args[i], exp, NULL);
@@ -2346,6 +2769,8 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                                     diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                                              "Argument #%zu type mismatch in '%s::%s'",
                                              i + 1, owner, ce->as.member_expr.property);
+                                } else {
+                                    maybe_move_expr(a, node->as.call.args[i]);
                                 }
                             }
                         }
@@ -2367,18 +2792,56 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                     const TypeDesc *otd = ce->as.member_expr.object->inferred_type_desc;
                     const char *mname = ce->as.member_expr.property;
 
+                    const TypeDesc *base_td = otd;
+                    bool peeled_ptr = false;
+                    while (base_td && (base_td->kind == TYPE_REF || base_td->kind == TYPE_PTR)) {
+                        if (base_td->kind == TYPE_PTR) peeled_ptr = true;
+                        base_td = base_td->inner;
+                    }
+                    char *peeled_sname = base_td && (base_td->kind == TYPE_STRUCT || base_td->kind == TYPE_ENUM)
+                                             ? typedesc_mangle(base_td) : NULL;
+                    const char *type_prefix = peeled_sname ? peeled_sname
+                                                           : (base_td ? datatype_name(base_td->kind)
+                                                                      : (obj_sname ? obj_sname : datatype_name(ot)));
+
                     /* Look up impl method first: MangledType__method or PrimName__method */
-                    const char *type_prefix = obj_sname ? obj_sname : datatype_name(ot);
                     size_t mlen = strlen(type_prefix) + strlen(mname) + 4;
                     char *full = (char *)ak_malloc(mlen);
                     snprintf(full, mlen, "%s__%s", type_prefix, mname);
                     const ASTNode *mfn = semantic_find_func(a->ctx, full);
 
                     if (mfn) {
-                        /* Prepend receiver `ce->as.member_expr.object` as args[0] */
+                        if (peeled_ptr && a->unsafe_depth == 0) {
+                            diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                     "Method call through raw pointer requires an 'unsafe' block");
+                        }
+                        if ((mfn->as.func.is_unsafe || mfn->as.func.is_extern) && a->unsafe_depth == 0) {
+                            diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                     "Call to unsafe method '%s' requires an 'unsafe' block", mname);
+                        }
+                        /* Auto-borrow receiver if method takes &self / &mut self and receiver is value */
+                        ASTNode *recv = ce->as.member_expr.object;
+                        if (mfn->as.func.param_count > 0 && mfn->as.func.params[0].type == TYPE_REF &&
+                            ot != TYPE_REF && ot != TYPE_PTR) {
+                            bool need_mut = mfn->as.func.params[0].type_desc &&
+                                            mfn->as.func.params[0].type_desc->is_mut;
+                            check_borrow_target(a, recv, need_mut, node->line, node->column, NULL);
+                            ASTNode *borrow_node = ast_new(AST_UNARY_OP, recv->line, recv->column);
+                            borrow_node->as.unary.op = TOKEN_AMPERSAND;
+                            borrow_node->as.unary.operand = recv;
+                            borrow_node->as.unary.is_mut_ref = need_mut;
+                            borrow_node->as.unary.is_raw_addr = false;
+                            TypeDesc *rtd = typedesc_new(TYPE_REF);
+                            rtd->is_mut = need_mut;
+                            rtd->inner = typedesc_clone(recv->inferred_type_desc);
+                            set_node_type_from_td(borrow_node, rtd);
+                            typedesc_free(rtd);
+                            recv = borrow_node;
+                        }
+                        /* Prepend receiver as args[0] */
                         size_t old_cnt = node->as.call.arg_count;
                         ASTNode **new_args = (ASTNode **)ak_malloc((old_cnt + 1) * sizeof(ASTNode *));
-                        new_args[0] = ce->as.member_expr.object;
+                        new_args[0] = recv;
                         ce->as.member_expr.object = NULL;
                         for (size_t i = 0; i < old_cnt; i++) new_args[i + 1] = node->as.call.args[i];
                         free(node->as.call.args);
@@ -2404,9 +2867,12 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                                                    node->as.call.args[i]->is_untyped_lit)) {
                                     diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                                              "Argument #%zu type mismatch in method '%s'", i, mname);
+                                } else {
+                                    maybe_move_expr(a, node->as.call.args[i]);
                                 }
                             }
                         }
+                        free(peeled_sname);
                         free(obj_sname);
                         TypeDesc *rtd = td_from_node_decl(mfn->as.func.return_type, mfn->as.func.return_struct_name,
                                                           mfn->as.func.return_type_desc);
@@ -2418,6 +2884,12 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                         return node->inferred_type;
                     }
                     free(full);
+                    if (peeled_sname) {
+                        free(obj_sname);
+                        obj_sname = peeled_sname;
+                        ot = base_td ? base_td->kind : ot;
+                        otd = base_td;
+                    }
 
                     /* Built-in Option<T> & Result<T, E> helper methods */
                     if (ot == TYPE_ENUM && otd && otd->name &&
@@ -2531,6 +3003,21 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
 
             /* Case B: Direct named callee `c(args)` */
             const char *callee = node->as.call.callee ? node->as.call.callee : "";
+
+            /* Compile-time layout intrinsics: sizeof<T>(), alignof<T>() */
+            if (node->as.call.arg_count == 0 && node->as.call.type_arg_count == 1 &&
+                (strcmp(callee, "sizeof") == 0 || strcmp(callee, "መጠን") == 0 ||
+                 strcmp(callee, "alignof") == 0 || strcmp(callee, "አሰላለፍ") == 0)) {
+                size_t sz = 0, al = 1;
+                semantic_type_layout(a->ctx, node->as.call.type_args[0], &sz, &al);
+                bool is_al = (strcmp(callee, "alignof") == 0 || strcmp(callee, "አሰላለፍ") == 0);
+                int64_t val = (int64_t)(is_al ? al : sz);
+                DataType dt = (expected_td && datatype_is_int(expected_td->kind)) ? expected_td->kind : TYPE_I64;
+                fold_call_to_const_int_or_bool(node, val, dt);
+                set_node_simple_type(node, dt, NULL);
+                node->is_untyped_lit = true;
+                return dt;
+            }
 
             /* Check local/captured closure variable before builtins/global funcs */
             Symbol *csym = lookup_and_capture(a, callee);
@@ -2684,6 +3171,10 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                 const ASTNode *inst = ensure_mono_func(a, ftmpl, targs, tp_cnt, node->line, node->column);
                 for (size_t i = 0; i < tp_cnt; i++) typedesc_free(targs[i]);
                 free(targs);
+                if ((inst->as.func.is_unsafe || inst->as.func.is_extern) && a->unsafe_depth == 0) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Call to unsafe function '%s' requires an 'unsafe' block", callee);
+                }
                 fill_default_args(a, node, inst);
                 if (inst->as.func.param_count != node->as.call.arg_count) {
                     diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
@@ -2696,6 +3187,8 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                                            node->as.call.args[i]->is_untyped_lit)) {
                             diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                                      "Argument #%zu type mismatch in '%s'", i + 1, callee);
+                        } else {
+                            maybe_move_expr(a, node->as.call.args[i]);
                         }
                     }
                 }
@@ -2752,6 +3245,8 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                             diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                                      "ስህተት: በተግባር '%s' ግቤት #%zu ላይ የአይነት አለመመሳሰል",
                                      callee, i + 1);
+                        } else {
+                            maybe_move_expr(a, node->as.call.args[i]);
                         }
                     }
                 }
@@ -2770,8 +3265,16 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                     return TYPE_ERROR;
                 }
                 fill_default_args(a, node, chosen);
+                for (size_t i = 0; i < chosen->as.func.param_count && i < node->as.call.arg_count; i++) {
+                    maybe_move_expr(a, node->as.call.args[i]);
+                }
             }
             free(cands);
+
+            if ((chosen->as.func.is_unsafe || chosen->as.func.is_extern) && a->unsafe_depth == 0) {
+                diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                         "Call to unsafe function '%s' requires an 'unsafe' block", callee);
+            }
 
             const char *resolved = chosen->as.func.mangled_override
                                        ? chosen->as.func.mangled_override : chosen->as.func.name;
@@ -2811,7 +3314,9 @@ static void analyze_stmt(Analyzer *a, ASTNode *node) {
         case AST_BLOCK:
         case AST_UNSAFE_BLOCK: {
             Scope *prev = a->scope;
-            a->scope = scope_create(prev, node->kind == AST_UNSAFE_BLOCK ? "unsafe" : "block");
+            bool is_unsafe = (node->kind == AST_UNSAFE_BLOCK);
+            a->scope = scope_create(prev, is_unsafe ? "unsafe" : "block");
+            if (is_unsafe) a->unsafe_depth++;
             bool terminated = false;
             bool warned_unreach = false;
             for (size_t i = 0; i < node->as.block.stmt_count; i++) {
@@ -2822,10 +3327,12 @@ static void analyze_stmt(Analyzer *a, ASTNode *node) {
                     warned_unreach = true;
                 }
                 analyze_stmt(a, st);
+                scope_release_borrows(a->scope, true);
                 if (st->kind == AST_RETURN || st->kind == AST_BREAK || st->kind == AST_CONTINUE) {
                     terminated = true;
                 }
             }
+            if (is_unsafe) a->unsafe_depth--;
             scope_free(a->scope);
             a->scope = prev;
             break;
@@ -2904,13 +3411,14 @@ static void analyze_stmt(Analyzer *a, ASTNode *node) {
                                  "ስህተት: የአይነት አለመመሳሰል ተለዋዋጭ '%s' ሲደነገግ (Expected %s, got %s)",
                                  node->as.var_decl.name, datatype_name(decl_td->kind), datatype_name(init_t));
                     }
-                } else if (init_t != TYPE_VOID && init_t != TYPE_ERROR) {
-                    typedesc_free(decl_td);
-                    decl_td = typedesc_clone(node->as.var_decl.init->inferred_type_desc);
-                    if (!decl_td) decl_td = typedesc_named(init_t, init_sname);
+                    } else if (init_t != TYPE_VOID && init_t != TYPE_ERROR) {
+                        typedesc_free(decl_td);
+                        decl_td = typedesc_clone(node->as.var_decl.init->inferred_type_desc);
+                        if (!decl_td) decl_td = typedesc_named(init_t, init_sname);
+                    }
+                    maybe_move_expr(a, node->as.var_decl.init);
+                    free(init_sname);
                 }
-                free(init_sname);
-            }
             if (!decl_td) decl_td = typedesc_new(TYPE_I64);
 
             Symbol sym = {0};
@@ -2924,6 +3432,11 @@ static void analyze_stmt(Analyzer *a, ASTNode *node) {
             sym.type_desc = decl_td;
             sym.is_mutable = node->as.var_decl.is_mutable;
             sym.is_initialized = has_init;
+            if (decl_td->kind == TYPE_REF) {
+                scope_promote_temp_borrows(a->scope, a->scope);
+                sym.borrowed_from_local = has_init && node->as.var_decl.init->is_local_borrow;
+            }
+            scope_release_borrows(a->scope, true);
             sym.line = node->line;
             if (!node->as.var_decl.is_mutable && has_init && datatype_is_int(decl_td->kind)) {
                 int64_t cv = 0;
@@ -2941,7 +3454,9 @@ static void analyze_stmt(Analyzer *a, ASTNode *node) {
 
         case AST_ASSIGN: {
             if (node->as.assign.target_kind == ASSIGN_TARGET_VAR) {
-                Symbol *sym = lookup_and_capture(a, node->as.assign.var_name);
+                Scope *def_sc = NULL;
+                Symbol *sym = scope_lookup_with_scope(a->scope, node->as.assign.var_name, &def_sc);
+                (void)lookup_and_capture(a, node->as.assign.var_name);
                 if (!sym) {
                     diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                              "ስህተት: ያልታወቀ ተለዋዋጭ '%s' በዋጋ ምደባ ላይ (Undeclared variable '%s')",
@@ -2953,25 +3468,94 @@ static void analyze_stmt(Analyzer *a, ASTNode *node) {
                              "ስህተት: ቋሚ '%s' ሊቀየር አይችልም (Cannot reassign const '%s')",
                              node->as.assign.var_name, node->as.assign.var_name);
                 }
+                if (node->as.assign.op == TOKEN_EQUAL && (sym->shared_borrows > 0 || sym->mut_borrowed)) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Cannot assign to '%s' while it is borrowed", node->as.assign.var_name);
+                } else if (node->as.assign.op != TOKEN_EQUAL && sym->is_moved) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Use of moved value '%s'", node->as.assign.var_name);
+                }
                 analyze_expr_ex(a, node->as.assign.expr, sym->type_desc, NULL);
                 if (!td_compatible(sym->type_desc, node->as.assign.expr->inferred_type_desc,
                                    node->as.assign.expr->is_untyped_lit)) {
                     diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                              "ስህተት: የአይነት አለመመሳሰል በምደባ ላይ ለ'%s'",
                              node->as.assign.var_name);
+                } else {
+                    maybe_move_expr(a, node->as.assign.expr);
                 }
+                if (sym->type == TYPE_REF) {
+                    bool dangling = false;
+                    for (size_t b = 0; b < a->scope->borrow_count; b++) {
+                        if (a->scope->borrows[b].is_temp &&
+                            scope_is_strict_ancestor(def_sc, a->scope->borrows[b].target_scope)) {
+                            dangling = true;
+                            break;
+                        }
+                    }
+                    if (dangling) {
+                        diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                 "Borrowed value does not live long enough for '%s'",
+                                 node->as.assign.var_name);
+                    } else if (def_sc) {
+                        scope_promote_temp_borrows(a->scope, def_sc);
+                    }
+                    sym->borrowed_from_local = node->as.assign.expr->is_local_borrow;
+                }
+                if (node->as.assign.op == TOKEN_EQUAL) sym->is_moved = false;
                 sym->is_initialized = true;
             } else if (node->as.assign.target_kind == ASSIGN_TARGET_INDEX) {
                 analyze_expr(a, node->as.assign.target_obj, NULL);
                 analyze_expr(a, node->as.assign.target_index, NULL);
                 const TypeDesc *arr_td = node->as.assign.target_obj->inferred_type_desc;
                 analyze_expr_ex(a, node->as.assign.expr, arr_td ? arr_td->inner : NULL, NULL);
+                maybe_move_expr(a, node->as.assign.expr);
             } else if (node->as.assign.target_kind == ASSIGN_TARGET_DEREF) {
-                analyze_expr(a, node->as.assign.target_obj, NULL);
-                analyze_expr(a, node->as.assign.expr, NULL);
+                DataType tt = analyze_expr(a, node->as.assign.target_obj, NULL);
+                if (tt == TYPE_PTR && a->unsafe_depth == 0) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Assigning through raw pointer requires an 'unsafe' block");
+                } else if (tt != TYPE_PTR && tt != TYPE_REF && tt != TYPE_ERROR) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Dereference assignment target must be a pointer or reference");
+                }
+                const TypeDesc *ptd = node->as.assign.target_obj->inferred_type_desc;
+                if (ptd && (tt == TYPE_PTR || tt == TYPE_REF) && !ptd->is_mut) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Cannot assign through immutable %s", tt == TYPE_PTR ? "pointer" : "reference");
+                }
+                const TypeDesc *inner = ptd ? ptd->inner : NULL;
+                analyze_expr_ex(a, node->as.assign.expr, inner, NULL);
+                if (inner && !td_compatible(inner, node->as.assign.expr->inferred_type_desc,
+                                            node->as.assign.expr->is_untyped_lit)) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Type mismatch in dereference assignment");
+                }
+                maybe_move_expr(a, node->as.assign.expr);
             } else {
                 char *sname = NULL;
                 analyze_expr(a, node->as.assign.target_obj, &sname);
+                const TypeDesc *obj_td = node->as.assign.target_obj->inferred_type_desc;
+                bool peeled_ptr = false;
+                bool peeled_immut = false;
+                while (obj_td && (obj_td->kind == TYPE_REF || obj_td->kind == TYPE_PTR)) {
+                    if (obj_td->kind == TYPE_PTR) peeled_ptr = true;
+                    if (!obj_td->is_mut) peeled_immut = true;
+                    obj_td = obj_td->inner;
+                }
+                if (peeled_ptr && a->unsafe_depth == 0) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Mutating field through raw pointer requires an 'unsafe' block");
+                }
+                if (peeled_immut) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Cannot mutate field through immutable reference or pointer");
+                }
+                if (obj_td && obj_td != node->as.assign.target_obj->inferred_type_desc &&
+                    (obj_td->kind == TYPE_STRUCT || obj_td->kind == TYPE_ENUM)) {
+                    free(sname);
+                    sname = typedesc_mangle(obj_td);
+                }
                 const TypeDesc *ftd = NULL;
                 if (sname) {
                     const ASTNode *st = semantic_find_struct(a->ctx, sname);
@@ -2986,7 +3570,14 @@ static void analyze_stmt(Analyzer *a, ASTNode *node) {
                     free(sname);
                 }
                 analyze_expr_ex(a, node->as.assign.expr, ftd, NULL);
+                if (ftd && !td_compatible(ftd, node->as.assign.expr->inferred_type_desc,
+                                          node->as.assign.expr->is_untyped_lit)) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Type mismatch in field assignment");
+                }
+                maybe_move_expr(a, node->as.assign.expr);
             }
+            scope_release_borrows(a->scope, true);
             break;
         }
 
@@ -3004,7 +3595,13 @@ static void analyze_stmt(Analyzer *a, ASTNode *node) {
                              "ስህተት: የተመለሰው አይነት '%s' ከተግባሩ '%s' ጋር አይዛመድም (Return type mismatch)",
                              datatype_name(rt), datatype_name(a->current_return_type));
                 }
+                if (node->as.ret.expr->is_local_borrow) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Cannot return reference to local variable");
+                }
+                maybe_move_expr(a, node->as.ret.expr);
             }
+            scope_release_borrows(a->scope, true);
             break;
         }
 
@@ -3091,12 +3688,15 @@ static void analyze_stmt(Analyzer *a, ASTNode *node) {
 
         default:
             analyze_expr(a, node, NULL);
+            scope_release_borrows(a->scope, true);
             break;
     }
 }
 
 static void analyze_concrete_function(Analyzer *a, ASTNode *fn) {
     Scope *prev = a->scope;
+    int prev_unsafe = a->unsafe_depth;
+    if (fn->as.func.is_unsafe || fn->as.func.is_extern) a->unsafe_depth++;
     a->scope = scope_create(prev, fn->as.func.name);
     a->in_function = true;
     a->current_return_type = fn->as.func.return_type;
@@ -3115,6 +3715,7 @@ static void analyze_concrete_function(Analyzer *a, ASTNode *fn) {
         ps.type_desc = fn->as.func.params[p].type_desc;
         ps.is_mutable = true;
         ps.is_initialized = true;
+        ps.borrowed_from_local = false;
         ps.line = fn->as.func.params[p].line;
         if (!scope_insert(a->scope, &ps)) {
             diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, ps.line, 1,
@@ -3132,12 +3733,17 @@ static void analyze_concrete_function(Analyzer *a, ASTNode *fn) {
     }
 
     ASTNode *body = fn->as.func.body;
-    if (body && body->kind == AST_BLOCK) {
+    if (body && (body->kind == AST_BLOCK || body->kind == AST_UNSAFE_BLOCK)) {
+        bool body_unsafe = (body->kind == AST_UNSAFE_BLOCK);
+        if (body_unsafe) a->unsafe_depth++;
         for (size_t s = 0; s < body->as.block.stmt_count; s++) {
             analyze_stmt(a, body->as.block.statements[s]);
+            scope_release_borrows(a->scope, true);
         }
+        if (body_unsafe) a->unsafe_depth--;
     }
 
+    a->unsafe_depth = prev_unsafe;
     a->in_function = false;
     scope_free(a->scope);
     a->scope = prev;
@@ -3152,11 +3758,17 @@ static bool func_signatures_same(const ASTNode *a, const ASTNode *b) {
 }
 
 static void inject_prelude_enums(ASTNode *program) {
-    bool has_opt = false, has_res = false;
+    bool has_opt = false, has_res = false, has_drop = false;
     for (size_t i = 0; i < program->as.program.enum_count; i++) {
         const char *n = program->as.program.enums[i]->as.enum_decl.name;
         if (strcmp(n, "Option") == 0) has_opt = true;
         if (strcmp(n, "Result") == 0) has_res = true;
+    }
+    for (size_t i = 0; i < program->as.program.trait_count; i++) {
+        if (strcmp(program->as.program.traits[i]->as.trait_decl.name, "Drop") == 0) {
+            has_drop = true;
+            break;
+        }
     }
     if (!has_opt) {
         ASTNode *opt = ast_new(AST_ENUM_DECL, 0, 0);
@@ -3201,6 +3813,32 @@ static void inject_prelude_enums(ASTNode *program) {
         program->as.program.enums = (ASTNode **)ak_realloc(
             program->as.program.enums, (program->as.program.enum_count + 1) * sizeof(ASTNode *));
         program->as.program.enums[program->as.program.enum_count++] = res;
+    }
+    if (!has_drop) {
+        ASTNode *tr = ast_new(AST_TRAIT_DECL, 0, 0);
+        tr->as.trait_decl.name = ak_strdup("Drop");
+        ASTNode *fn = ast_new(AST_FUNCTION, 0, 0);
+        fn->as.func.name = ak_strdup("drop");
+        fn->as.func.return_type = TYPE_VOID;
+        fn->as.func.return_type_desc = typedesc_new(TYPE_VOID);
+        fn->as.func.param_count = 1;
+        fn->as.func.params = (ASTParam *)ak_calloc(1, sizeof(ASTParam));
+        fn->as.func.params[0].name = ak_strdup("self");
+        fn->as.func.params[0].is_self = true;
+        fn->as.func.params[0].is_ref_self = true;
+        fn->as.func.params[0].is_mut = true;
+        fn->as.func.params[0].type = TYPE_REF;
+        TypeDesc *rtd = typedesc_new(TYPE_REF);
+        rtd->is_mut = true;
+        rtd->inner = typedesc_named(TYPE_STRUCT, "Self");
+        fn->as.func.params[0].type_desc = rtd;
+        tr->as.trait_decl.method_count = 1;
+        tr->as.trait_decl.methods = (ASTNode **)ak_malloc(sizeof(ASTNode *));
+        tr->as.trait_decl.methods[0] = fn;
+
+        program->as.program.traits = (ASTNode **)ak_realloc(
+            program->as.program.traits, (program->as.program.trait_count + 1) * sizeof(ASTNode *));
+        program->as.program.traits[program->as.program.trait_count++] = tr;
     }
 }
 

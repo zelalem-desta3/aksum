@@ -72,6 +72,22 @@ void aksum_free(void *ptr) {
     free(hdr);
 }
 
+void *aksum_rt_alloc(int64_t size) {
+    if (size <= 0) return aksum_alloc(1);
+    return aksum_alloc((size_t)size);
+}
+
+void aksum_rt_free(void *ptr) {
+    aksum_free(ptr);
+}
+
+void *aksum_rt_memcpy(void *dst, const void *src, int64_t n) {
+    if (dst && src && n > 0) {
+        memcpy(dst, src, (size_t)n);
+    }
+    return dst;
+}
+
 static void rt_panic(const char *msg) {
     fprintf(stderr, "%s\n", msg);
     aksum_rt_shutdown();

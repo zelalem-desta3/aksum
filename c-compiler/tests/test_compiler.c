@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ast.h"
 #include "codegen_elf64.h"
+#include "codegen_x86_64.h"
 #include "diag.h"
 #include "ir.h"
 #include "lexer.h"
@@ -959,6 +960,279 @@ static void test_v2_closures_and_fn_pointers(void) {
     diag_list_free(&r.diags);
 }
 
+static void test_v2_borrows_and_lifetimes(void) {
+    /* Positive: &T, &mut T, scoped borrows, &self/&mut self methods, block-expr outer borrow */
+    {
+        const char *src =
+            "struct Counter { n: i64 }\n"
+            "impl Counter {\n"
+            "  func get(&self) -> i64 { return self.n }\n"
+            "  func add(&mut self, d: i64) -> void { self.n += d }\n"
+            "}\n"
+            "func bump(r: &mut i64, d: i64) -> void {\n"
+            "  *r += d\n"
+            "}\n"
+            "func read_sum(a: &i64, b: &i64) -> i64 {\n"
+            "  return *a + *b\n"
+            "}\n"
+            "func main() -> i32 {\n"
+            "  var x = 10\n"
+            "  {\n"
+            "    var rx = &mut x\n"
+            "    bump(rx, 5)\n"
+            "  }\n"
+            "  var s1 = &x\n"
+            "  var s2 = &x\n"
+            "  var total = read_sum(s1, s2)\n"
+            "  var c = Counter { n: 4 }\n"
+            "  c.add(6)\n"
+            "  var br: &i64 = { &x }\n"
+            "  println(total, c.get(), *br)\n"
+            "  return (total + c.get() + *br) as i32\n"
+            "}\n";
+        E2EResult r = compile_and_exec_source(src, true);
+        assert(r.compiled);
+        /* 30 + 10 + 15 = 55 */
+        assert(r.exit_code == 55);
+        assert(strcmp(r.stdout_buf, "30 10 15\n") == 0);
+        diag_list_free(&r.diags);
+    }
+
+    /* Negative 1: cannot write through immutable reference */
+    {
+        const char *bad =
+            "func main() -> i32 {\n"
+            "  var x = 5\n"
+            "  var r = &x\n"
+            "  *r = 9\n"
+            "  return 0\n"
+            "}\n";
+        E2EResult r = compile_and_exec_source(bad, false);
+        assert(!r.compiled && diag_has_errors(&r.diags));
+        diag_list_free(&r.diags);
+    }
+
+    /* Negative 2: conflicting &mut borrow and shared/mutable borrows */
+    {
+        const char *bad1 =
+            "func main() -> i32 {\n"
+            "  var x = 5\n"
+            "  var r1 = &mut x\n"
+            "  var r2 = &mut x\n"
+            "  *r1 = 1\n"
+            "  return *r2 as i32\n"
+            "}\n";
+        E2EResult r1 = compile_and_exec_source(bad1, false);
+        assert(!r1.compiled && diag_has_errors(&r1.diags));
+        diag_list_free(&r1.diags);
+
+        const char *bad2 =
+            "func main() -> i32 {\n"
+            "  var x = 5\n"
+            "  var r1 = &x\n"
+            "  var r2 = &mut x\n"
+            "  *r2 = 8\n"
+            "  return *r1 as i32\n"
+            "}\n";
+        E2EResult r2 = compile_and_exec_source(bad2, false);
+        assert(!r2.compiled && diag_has_errors(&r2.diags));
+        diag_list_free(&r2.diags);
+
+        const char *bad3 =
+            "func main() -> i32 {\n"
+            "  var x = 5\n"
+            "  var r1 = &x\n"
+            "  x = 12\n"
+            "  return *r1 as i32\n"
+            "}\n";
+        E2EResult r3 = compile_and_exec_source(bad3, false);
+        assert(!r3.compiled && diag_has_errors(&r3.diags));
+        diag_list_free(&r3.diags);
+    }
+
+    /* Negative 3: dangling reference escape rejected */
+    {
+        const char *bad_ret =
+            "func bad() -> &i64 {\n"
+            "  var x = 42\n"
+            "  return &x\n"
+            "}\n"
+            "func main() -> i32 { return 0 }\n";
+        E2EResult rr = compile_and_exec_source(bad_ret, false);
+        assert(!rr.compiled && diag_has_errors(&rr.diags));
+        diag_list_free(&rr.diags);
+
+        const char *bad_blk =
+            "func main() -> i32 {\n"
+            "  var r: &i64 = { var y = 9; &y }\n"
+            "  return *r as i32\n"
+            "}\n";
+        E2EResult rb = compile_and_exec_source(bad_blk, false);
+        assert(!rb.compiled && diag_has_errors(&rb.diags));
+        diag_list_free(&rb.diags);
+    }
+}
+
+static void test_v2_unsafe_raw_ptrs_and_layouts(void) {
+    /* Positive: unsafe raw pointers, pointer arithmetic, @repr(C) & @packed layouts, sizeof/alignof */
+    {
+        const char *src =
+            "@repr(C)\n"
+            "struct CHeader {\n"
+            "  tag: u8,\n"
+            "  len: i32,\n"
+            "  ptr: i64,\n"
+            "}\n"
+            "@packed\n"
+            "struct PackedHdr {\n"
+            "  tag: u8,\n"
+            "  len: i32,\n"
+            "  flag: u16,\n"
+            "}\n"
+            "unsafe func poke(p: *mut i64, idx: i64, val: i64) -> void {\n"
+            "  *(p + idx) = val\n"
+            "}\n"
+            "func main() -> i32 {\n"
+            "  var cs = sizeof<CHeader>();\n"
+            "  var ca = alignof<CHeader>();\n"
+            "  var ps = sizeof<PackedHdr>();\n"
+            "  var pa = alignof<PackedHdr>();\n"
+            "  var h = CHeader { tag: 7, len: 123, ptr: 900 };\n"
+            "  var ph = PackedHdr { tag: 3, len: -44, flag: 55 };\n"
+            "  var buf = __ak_alloc(32) as *mut i64;\n"
+            "  ያልተጠበቀ {\n"
+            "    poke(buf, 0, 11);\n"
+            "    poke(buf, 1, 22);\n"
+            "    var q = buf + 2;\n"
+            "    *q = 33;\n"
+            "    var diff = q - buf;\n"
+            "    var hp: *mut CHeader = &raw mut h;\n"
+            "    (*hp).len += 7;\n"
+            "    hp.tag = 9;\n"
+            "    var sum = *buf + *(buf + 1) + *q + diff + (h.tag as i64) + (h.len as i64) + (ph.flag as i64);\n"
+            "    __ak_free(buf as i64);\n"
+            "    println(cs, ca, ps, pa, ph.len, sum);\n"
+            "    return (cs + ca + ps + pa) as i32;\n"
+            "  }\n"
+            "}\n";
+        E2EResult r = compile_and_exec_source(src, true);
+        assert(r.compiled);
+        /* CHeader: tag(1)+pad(3)+len(4)+ptr(8) = 16, align=8; PackedHdr: 1+4+2 = 7, align=1 */
+        /* 16 + 8 + 7 + 1 = 32; sum = 11+22+33+2+9+130+55 = 262 */
+        assert(r.exit_code == 32);
+        assert(strcmp(r.stdout_buf, "16 8 7 1 -44 262\n") == 0);
+        diag_list_free(&r.diags);
+
+        /* Also verify --emit-asm + gcc -no-pie produces identical output */
+        DiagList asm_diags;
+        diag_list_init(&asm_diags);
+        TokenList toks = {0};
+        char *nbuf = NULL;
+        assert(lexer_tokenize(src, strlen(src), &toks, &asm_diags, &nbuf));
+        assert(!diag_has_errors(&asm_diags));
+        ASTNode *prog = parser_parse(&toks, &asm_diags);
+        assert(prog && !diag_has_errors(&asm_diags));
+        SemanticContext sctx = {0};
+        assert(semantic_analyze(prog, &sctx, &asm_diags));
+        IRModule *ir = ir_lower(prog, &sctx, &asm_diags);
+        assert(ir != NULL);
+        ir_optimize_level(ir, 2, false);
+        assert(ir_verify(ir, &asm_diags));
+        assert(codegen_x86_64_emit(ir, "/tmp/aksum_s1_asm_test.s", &asm_diags));
+        int rc = system("gcc -no-pie /tmp/aksum_s1_asm_test.s runtime/runtime.c -Iinclude -lm -lpthread -o /tmp/aksum_s1_asm_bin && /tmp/aksum_s1_asm_bin > /tmp/aksum_s1_asm.out");
+        assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 32);
+        ir_module_free(ir);
+        semantic_context_free(&sctx);
+        ast_free(prog);
+        token_list_free(&toks);
+        free(nbuf);
+        diag_list_free(&asm_diags);
+    }
+
+    /* Negative: raw ptr deref & unsafe fn call outside unsafe block rejected */
+    {
+        const char *bad1 =
+            "func main() -> i32 {\n"
+            "  var x = 1\n"
+            "  var p = &raw x\n"
+            "  return *p as i32\n"
+            "}\n";
+        E2EResult r1 = compile_and_exec_source(bad1, false);
+        assert(!r1.compiled && diag_has_errors(&r1.diags));
+        diag_list_free(&r1.diags);
+
+        const char *bad2 =
+            "unsafe func danger() -> i32 { return 7 }\n"
+            "func main() -> i32 { return danger() }\n";
+        E2EResult r2 = compile_and_exec_source(bad2, false);
+        assert(!r2.compiled && diag_has_errors(&r2.diags));
+        diag_list_free(&r2.diags);
+    }
+}
+
+static void test_v2_moves_and_raii_drop(void) {
+    /* Positive: RAII LIFO drop order, move-out suppresses double-drop, reassignment drops old value */
+    {
+        const char *src =
+            "struct Guard { id: i64 }\n"
+            "impl Drop for Guard {\n"
+            "  func drop(&mut self) -> void {\n"
+            "    println(\"drop\", self.id)\n"
+            "  }\n"
+            "}\n"
+            "func make_guard(id: i64) -> Guard {\n"
+            "  var g = Guard { id: id }\n"
+            "  return g\n"
+            "}\n"
+            "func main() -> i32 {\n"
+            "  var a = make_guard(1)\n"
+            "  {\n"
+            "    var b = make_guard(2)\n"
+            "    var c = b\n"
+            "    var d = make_guard(3)\n"
+            "    d = make_guard(4)\n"
+            "  }\n"
+            "  println(\"after\")\n"
+            "  return 0\n"
+            "}\n";
+        E2EResult r = compile_and_exec_source(src, true);
+        assert(r.compiled);
+        assert(r.exit_code == 0);
+        /* Assignment d = make_guard(4) drops 3 first; block exits dropping d(4) then c(2);
+           then println("after"); then main exits dropping a(1) */
+        assert(strcmp(r.stdout_buf, "drop 3\ndrop 4\ndrop 2\nafter\ndrop 1\n") == 0);
+        diag_list_free(&r.diags);
+    }
+
+    /* Negative: use-after-move and move-while-borrowed rejected */
+    {
+        const char *bad_uam =
+            "struct Res { id: i64 }\n"
+            "impl Drop for Res { func drop(&mut self) -> void {} }\n"
+            "func main() -> i32 {\n"
+            "  var a = Res { id: 1 }\n"
+            "  var b = a\n"
+            "  return (a.id + b.id) as i32\n"
+            "}\n";
+        E2EResult r1 = compile_and_exec_source(bad_uam, false);
+        assert(!r1.compiled && diag_has_errors(&r1.diags));
+        diag_list_free(&r1.diags);
+
+        const char *bad_mwb =
+            "struct Res { id: i64 }\n"
+            "impl Drop for Res { func drop(&mut self) -> void {} }\n"
+            "func main() -> i32 {\n"
+            "  var a = Res { id: 1 }\n"
+            "  var r = &a\n"
+            "  var b = a\n"
+            "  return (r.id + b.id) as i32\n"
+            "}\n";
+        E2EResult r2 = compile_and_exec_source(bad_mwb, false);
+        assert(!r2.compiled && diag_has_errors(&r2.diags));
+        diag_list_free(&r2.diags);
+    }
+}
+
 int main(void) {
     printf("Running AKSUM C Compiler Test Suite:\n");
     RUN_TEST(test_utf8_and_normalization);
@@ -979,6 +1253,9 @@ int main(void) {
     RUN_TEST(test_v2_enums_option_result_and_match);
     RUN_TEST(test_v2_generics_traits_defaults_overloading_const);
     RUN_TEST(test_v2_closures_and_fn_pointers);
+    RUN_TEST(test_v2_borrows_and_lifetimes);
+    RUN_TEST(test_v2_unsafe_raw_ptrs_and_layouts);
+    RUN_TEST(test_v2_moves_and_raii_drop);
     printf("All %d/%d C compiler tests passed.\n", g_tests_passed, g_tests_run);
     return 0;
 }

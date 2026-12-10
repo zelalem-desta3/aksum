@@ -111,6 +111,7 @@ typedef struct {
     ASTNode *default_val;
     bool is_mut;
     bool is_self;
+    bool is_ref_self;
     bool type_inferred;
     size_t line;
     size_t column;
@@ -193,6 +194,8 @@ struct ASTNode {
     bool is_untyped_lit;
     bool is_enum_variant;
     int resolved_variant_idx;
+    bool is_move_out;
+    bool is_local_borrow;
 
     union {
         struct {

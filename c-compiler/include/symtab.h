@@ -15,23 +15,43 @@ typedef struct {
     bool is_func;
     bool is_const_val;
     int64_t const_int_val;
+    int shared_borrows;
+    bool mut_borrowed;
+    bool is_moved;
+    bool borrowed_from_local;
     size_t line;
 } Symbol;
 
-typedef struct Scope {
-    struct Scope *parent;
+typedef struct Scope Scope;
+
+typedef struct {
+    Scope *target_scope;
+    char *target_name;
+    bool is_mut;
+    bool is_temp;
+} BorrowRecord;
+
+struct Scope {
+    Scope *parent;
     char *label;
     Symbol *symbols;
     size_t count;
     size_t capacity;
     bool is_closure_boundary;
-} Scope;
+    BorrowRecord *borrows;
+    size_t borrow_count;
+    size_t borrow_cap;
+};
 
 Scope *scope_create(Scope *parent, const char *label);
 void scope_free(Scope *scope);
 bool scope_insert(Scope *scope, const Symbol *sym);
 Symbol *scope_lookup_local(Scope *scope, const char *name);
 Symbol *scope_lookup(Scope *scope, const char *name);
+Symbol *scope_lookup_with_scope(Scope *scope, const char *name, Scope **out_scope);
 Symbol *scope_lookup_closure(Scope *scope, const char *name, bool *crossed_closure_boundary);
+void scope_add_borrow(Scope *scope, Scope *target_scope, const char *target_name, bool is_mut, bool is_temp);
+void scope_release_borrows(Scope *scope, bool temp_only);
+void scope_promote_temp_borrows(Scope *scope, Scope *dest_scope);
 
 #endif

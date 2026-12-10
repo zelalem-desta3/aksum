@@ -311,6 +311,7 @@ static ASTParam clone_param(const ASTParam *p) {
     c.default_val = ast_clone(p->default_val);
     c.is_mut = p->is_mut;
     c.is_self = p->is_self;
+    c.is_ref_self = p->is_ref_self;
     c.type_inferred = p->type_inferred;
     c.line = p->line;
     c.column = p->column;
@@ -333,6 +334,8 @@ ASTNode *ast_clone(const ASTNode *node) {
     c->is_untyped_lit = node->is_untyped_lit;
     c->is_enum_variant = node->is_enum_variant;
     c->resolved_variant_idx = node->resolved_variant_idx;
+    c->is_move_out = node->is_move_out;
+    c->is_local_borrow = node->is_local_borrow;
 
     switch (node->kind) {
         case AST_FUNCTION:

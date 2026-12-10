@@ -30,6 +30,9 @@ void aksum_rt_shutdown(void);
 
 void *aksum_alloc(size_t size);
 void aksum_free(void *ptr);
+void *aksum_rt_alloc(int64_t size);
+void aksum_rt_free(void *ptr);
+void *aksum_rt_memcpy(void *dst, const void *src, int64_t n);
 
 void aksum_rt_div_check(int64_t divisor, int64_t line, int64_t col);
 

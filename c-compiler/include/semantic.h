@@ -34,4 +34,11 @@ bool semantic_enum_has_payload(const ASTNode *enum_decl);
 const ASTNode *semantic_find_trait(const SemanticContext *ctx, const char *name);
 const ASTNode *semantic_find_func(const SemanticContext *ctx, const char *name);
 
+bool semantic_struct_is_c_layout(const ASTNode *struct_decl);
+void semantic_type_layout(const SemanticContext *ctx, const TypeDesc *td, size_t *out_size, size_t *out_align);
+bool semantic_struct_field_layout(const SemanticContext *ctx, const ASTNode *struct_decl,
+                                  const char *field_name, size_t *out_offset,
+                                  const ASTStructField **out_field);
+const ASTNode *semantic_find_drop_fn(const SemanticContext *ctx, const TypeDesc *td);
+
 #endif

@@ -159,7 +159,7 @@ void rt_x86_64_emit(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn_la
     rt->lbl_file_read = x64_new_label(b);
     rt->lbl_file_write = x64_new_label(b);
 
-    uint32_t lbl_memcpy = x64_new_label(b);
+    rt->lbl_memcpy = x64_new_label(b);
     uint32_t lbl_panic_oom = x64_new_label(b);
 
     /* Static read-only strings */
@@ -225,7 +225,7 @@ void rt_x86_64_emit(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn_la
 
     /* ---------------- memcpy(rdi=dst, rsi=src, rdx=n) ---------------- */
     {
-        x64_bind_label(b, lbl_memcpy);
+        x64_bind_label(b, rt->lbl_memcpy);
         uint32_t l_loop = x64_new_label(b);
         uint32_t l_done = x64_new_label(b);
         x64_mov_rr(b, X64_RAX, X64_RDI);
@@ -763,7 +763,7 @@ void rt_x86_64_emit(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn_la
         x64_mov_rr(b, X64_RDI, X64_RAX);
         x64_lea_rodata(b, X64_RSI, ro_int_min);
         x64_mov_imm32(b, X64_RDX, 21);
-        x64_call_lbl(b, lbl_memcpy);
+        x64_call_lbl(b, rt->lbl_memcpy);
         x64_leave(b);
         x64_ret(b);
 
@@ -1920,6 +1920,7 @@ uint32_t rt_x86_64_lookup(const RTLabels *rt, const char *name) {
     if (strcmp(name, "aksum_rt_syscall6") == 0) return rt->lbl_syscall6;
     if (strcmp(name, "aksum_rt_alloc") == 0) return rt->lbl_alloc;
     if (strcmp(name, "aksum_rt_free") == 0) return rt->lbl_free;
+    if (strcmp(name, "aksum_rt_memcpy") == 0) return rt->lbl_memcpy;
     if (strcmp(name, "aksum_rt_mem_read8") == 0) return rt->lbl_mem_read8;
     if (strcmp(name, "aksum_rt_mem_write8") == 0) return rt->lbl_mem_write8;
     if (strcmp(name, "aksum_rt_mem_read64") == 0) return rt->lbl_mem_read64;
