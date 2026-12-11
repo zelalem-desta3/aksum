@@ -1,209 +1,153 @@
-/// AKSUM Stage 2 Self-Hosting Frontend Prototype (written in AKSUM 2.0)
-/// Implements Lexer (English + Ge'ez UTF-8 identifiers/keywords), Parser, and Evaluator.
+/// AKSUM 2.1 Self-Hosting Native Compiler Driver (Stage 2/3)
+/// Directly compiles AKSUM programs to statically linked x86_64-linux ELF64 binaries.
 
 import "std/core";
+import "std/io";
+import "std/fs";
 import "std/str";
 import "std/collections";
-import "std/io";
+import "std/process";
+import "common";
+import "lexer";
+import "ast";
+import "parser";
+import "sema";
+import "x64_rt";
+import "codegen";
+import "elf64";
 
-const SH_TOK_INT = 1;
-const SH_TOK_IDENT = 2;
-const SH_TOK_KW_FUNC = 3;
-const SH_TOK_KW_VAR = 4;
-const SH_TOK_KW_RETURN = 5;
-const SH_TOK_OP = 6;
-const SH_TOK_STR = 7;
-
-func sh_is_digit(b: int): bool {
-    return b >= 48 && b <= 57;
+func sh_find_std_dir(user_std: str): str {
+    if (user_std != "" && fs_is_dir(user_std)) { return user_std; }
+    if (fs_is_dir("lib/std")) { return "lib/std"; }
+    if (fs_is_dir("../../lib/std")) { return "../../lib/std"; }
+    if (fs_is_dir("/usr/local/lib/aksum/std")) { return "/usr/local/lib/aksum/std"; }
+    return "lib/std";
 }
 
-func sh_is_ident_start(b: int): bool {
-    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128;
-}
-
-func sh_is_ident_cont(b: int): bool {
-    return sh_is_ident_start(b) || sh_is_digit(b);
-}
-
-/// Lexer returns a svec of "KIND:LEXEME" tokens.
-func sh_lex(src: str): int {
-    var out = vec_new();
-    var n = __ak_str_byte_len(src);
-    var p = __ak_str_ptr(src);
-    var i = 0;
-    while (i < n) {
-        var b = __ak_mem_read8(p, i);
-        if (b == 32 || b == 9 || b == 10 || b == 13) {
-            i += 1;
-            continue;
-        }
-        if (b == 47 && i + 1 < n && __ak_mem_read8(p, i + 1) == 47) {
-            while (i < n && __ak_mem_read8(p, i) != 10) { i += 1; }
-            continue;
-        }
-        if (b == 34) {
-            i += 1;
-            var start = i;
-            while (i < n && __ak_mem_read8(p, i) != 34) {
-                if (__ak_mem_read8(p, i) == 92 && i + 1 < n) { i += 2; }
-                else { i += 1; }
-            }
-            svec_push(out, int_to_str(SH_TOK_STR) + ":" + str_slice_bytes(src, start, i));
-            if (i < n) { i += 1; }
-            continue;
-        }
-        if (sh_is_digit(b)) {
-            var start = i;
-            while (i < n && sh_is_digit(__ak_mem_read8(p, i))) { i += 1; }
-            svec_push(out, int_to_str(SH_TOK_INT) + ":" + str_slice_bytes(src, start, i));
-            continue;
-        }
-        if (sh_is_ident_start(b)) {
-            var start = i;
-            while (i < n && sh_is_ident_cont(__ak_mem_read8(p, i))) { i += 1; }
-            var word = str_slice_bytes(src, start, i);
-            var kind = SH_TOK_IDENT;
-            if (word == "func" || word == "ተግባር") { kind = SH_TOK_KW_FUNC; }
-            else if (word == "var" || word == "ለውጥ") { kind = SH_TOK_KW_VAR; }
-            else if (word == "return" || word == "ተመለስ") { kind = SH_TOK_KW_RETURN; }
-            svec_push(out, int_to_str(kind) + ":" + word);
-            continue;
-        }
-        svec_push(out, int_to_str(SH_TOK_OP) + ":" + str_slice_bytes(src, i, i + 1));
-        i += 1;
+func sh_compile(in_path: str, out_path: str, inc_dirs: int, std_dir: str, check_only: int): int {
+    var eb = sh_err_new();
+    var prog = mod_load_program(eb, in_path, inc_dirs, std_dir);
+    if (sh_err_count(eb) > 0) {
+        __ak_free(eb);
+        return 1;
     }
-    return out;
-}
-
-func sh_tok_kind(tok: str): int {
-    var c = str_find(tok, ":");
-    if (c <= 0) { return 0; }
-    return str_parse_int(str_slice_bytes(tok, 0, c));
-}
-
-func sh_tok_lexeme(tok: str): str {
-    var c = str_find(tok, ":");
-    if (c < 0) { return tok; }
-    return str_slice_bytes(tok, c + 1, str_byte_len(tok));
-}
-
-/// Self-hosted recursive-descent arithmetic + var + return interpreter over token stream.
-/// State box (16 bytes): [0]=tokens_svec, [8]=pos
-func sh_peek_lex(st: int): str {
-    var v = __ak_mem_read64(st, 0);
-    var pos = __ak_mem_read64(st, 8);
-    if (pos >= vec_len(v)) { return ""; }
-    return sh_tok_lexeme(svec_get(v, pos));
-}
-
-func sh_peek_kind(st: int): int {
-    var v = __ak_mem_read64(st, 0);
-    var pos = __ak_mem_read64(st, 8);
-    if (pos >= vec_len(v)) { return 0; }
-    return sh_tok_kind(svec_get(v, pos));
-}
-
-func sh_advance(st: int): str {
-    var lex = sh_peek_lex(st);
-    __ak_mem_write64(st, 8, __ak_mem_read64(st, 8) + 1);
-    return lex;
-}
-
-func sh_eval_primary(st: int, env: int): int {
-    var k = sh_peek_kind(st);
-    var lex = sh_peek_lex(st);
-    if (lex == "(") {
-        sh_advance(st);
-        var v = sh_eval_expr(st, env);
-        if (sh_peek_lex(st) == ")") { sh_advance(st); }
-        return v;
+    var sc = sema_analyze(eb, prog);
+    if (sh_err_count(eb) > 0) {
+        __ak_free(eb);
+        return 1;
     }
-    if (lex == "-") {
-        sh_advance(st);
-        return -sh_eval_primary(st, env);
+    if (check_only != 0) {
+        __ak_free(eb);
+        return 0;
     }
-    sh_advance(st);
-    if (k == SH_TOK_INT) { return str_parse_int(lex); }
-    if (k == SH_TOK_IDENT) { return smap_get(env, lex, 0); }
+
+    var xa = x64_new();
+    var cg = cg_compile_program(eb, sc, xa);
+    if (sh_err_count(eb) > 0) {
+        __ak_free(eb);
+        return 1;
+    }
+    var ok = elf64_emit_exe(xa, out_path, rt_lbl(cg_rt(cg), RT_START), cg_sym_names(cg), cg_sym_lbls(cg));
+    __ak_free(eb);
+    if (!ok) {
+        io_eprintln("error: failed to write output ELF64 executable: " + out_path);
+        return 1;
+    }
     return 0;
 }
 
-func sh_eval_mul(st: int, env: int): int {
-    var lhs = sh_eval_primary(st, env);
-    while (true) {
-        var op = sh_peek_lex(st);
-        if (op == "*" || op == "/" || op == "%") {
-            sh_advance(st);
-            var rhs = sh_eval_primary(st, env);
-            if (op == "*") { lhs = lhs * rhs; }
-            else if (op == "/" && rhs != 0) { lhs = lhs / rhs; }
-            else if (op == "%" && rhs != 0) { lhs = lhs % rhs; }
-        } else {
-            break;
-        }
-    }
-    return lhs;
-}
-
-func sh_eval_expr(st: int, env: int): int {
-    var lhs = sh_eval_mul(st, env);
-    while (true) {
-        var op = sh_peek_lex(st);
-        if (op == "+" || op == "-") {
-            sh_advance(st);
-            var rhs = sh_eval_mul(st, env);
-            if (op == "+") { lhs = lhs + rhs; }
-            else { lhs = lhs - rhs; }
-        } else {
-            break;
-        }
-    }
-    return lhs;
-}
-
-/// Parse and execute a mini AKSUM block (`var x = ...; return ...;`) in Stage 2 frontend.
-func sh_run_mini_program(src: str): int {
-    var toks = sh_lex(src);
-    var st = __ak_alloc(16);
-    __ak_mem_write64(st, 0, toks);
-    __ak_mem_write64(st, 8, 0);
-    var env = smap_new();
-    var result = 0;
-
-    while (sh_peek_kind(st) != 0) {
-        var k = sh_peek_kind(st);
-        var lx = sh_peek_lex(st);
-        if (k == SH_TOK_KW_VAR) {
-            sh_advance(st);
-            var vname = sh_advance(st);
-            if (sh_peek_lex(st) == "=") { sh_advance(st); }
-            var val = sh_eval_expr(st, env);
-            smap_set(env, vname, val);
-            if (sh_peek_lex(st) == ";") { sh_advance(st); }
-        } else if (k == SH_TOK_KW_RETURN) {
-            sh_advance(st);
-            result = sh_eval_expr(st, env);
-            break;
-        } else if (k == SH_TOK_KW_FUNC) {
-            /* Skip header `func name(...) {` to evaluate body directly */
-            while (sh_peek_kind(st) != 0 && sh_peek_lex(st) != "{") { sh_advance(st); }
-            if (sh_peek_lex(st) == "{") { sh_advance(st); }
-        } else {
-            if (lx == "}" || lx == ";") { sh_advance(st); }
-            else { result = sh_eval_expr(st, env); }
-        }
-    }
-
-    smap_free(env);
-    __ak_free(st);
-    vec_free(toks);
-    return result;
+func sh_usage(): void {
+    io_println("AKSUM Self-Hosting Native Compiler " + sh_version() + " (x86_64-linux ELF64)");
+    io_println("Usage:");
+    io_println("  aksum_selfhost build <file.ak> [-o <out>] [--std-dir <dir>] [-I <dir>]");
+    io_println("  aksum_selfhost check <file.ak> [--std-dir <dir>] [-I <dir>]");
+    io_println("  aksum_selfhost run <file.ak> [--std-dir <dir>] [-I <dir>] [-- args...]");
+    io_println("  aksum_selfhost version");
 }
 
 func main(): int {
-    var sample = "ተግባር ዋና(): int {\n  ለውጥ ሀ = 6 * (4 + 3);\n  var b = ሀ - 5;\n  ተመለስ b + 5;\n}";
-    var r = sh_run_mini_program(sample);
-    io_println("AKSUM Stage 2 Self-Host Frontend eval = " + int_to_str(r));
+    var n = argc();
+    if (n < 2) {
+        sh_usage();
+        return 0;
+    }
+
+    var cmd = argv(1);
+    if (cmd == "version" || cmd == "--version" || cmd == "-V") {
+        io_println("aksum_selfhost " + sh_version() + " (target x86_64-linux ELF64)");
+        return 0;
+    }
+    if (cmd == "help" || cmd == "--help" || cmd == "-h") {
+        sh_usage();
+        return 0;
+    }
+
+    var is_build = (cmd == "build");
+    var is_check = (cmd == "check");
+    var is_run   = (cmd == "run");
+    if (!is_build && !is_check && !is_run) {
+        io_eprintln("error: unknown command '" + cmd + "'");
+        return 1;
+    }
+
+    var in_path = "";
+    var out_path = "";
+    var std_dir = "";
+    var inc_dirs = vec_new();
+    var prog_args = vec_new();
+
+    var i = 2;
+    var after_dashdash = false;
+    while (i < n) {
+        var a = argv(i);
+        if (after_dashdash) {
+            svec_push(prog_args, a);
+        } else if (a == "--") {
+            after_dashdash = true;
+        } else if (a == "-o" && i + 1 < n) {
+            i += 1;
+            out_path = argv(i);
+        } else if (a == "--std-dir" && i + 1 < n) {
+            i += 1;
+            std_dir = argv(i);
+        } else if (a == "-I" && i + 1 < n) {
+            i += 1;
+            svec_push(inc_dirs, argv(i));
+        } else if (in_path == "") {
+            in_path = a;
+        } else {
+            svec_push(prog_args, a);
+        }
+        i += 1;
+    }
+
+    if (in_path == "") {
+        io_eprintln("error: missing input source file");
+        return 1;
+    }
+
+    var resolved_std = sh_find_std_dir(std_dir);
+    svec_push(inc_dirs, sh_path_dir(in_path));
+
+    if (is_check) {
+        return sh_compile(in_path, "", inc_dirs, resolved_std, 1);
+    }
+
+    if (out_path == "") {
+        if (is_run) {
+            out_path = "/tmp/aksum_sh_run_" + int_to_str(proc_pid());
+        } else {
+            out_path = "a.out";
+        }
+    }
+
+    var rc = sh_compile(in_path, out_path, inc_dirs, resolved_std, 0);
+    if (rc != 0) { return rc; }
+
+    if (is_run) {
+        var rcode = proc_run(out_path, prog_args);
+        fs_remove(out_path);
+        return rcode;
+    }
     return 0;
 }

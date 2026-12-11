@@ -1,5 +1,10 @@
+cache_v=2
 entry=src/main.ak
 out=target/release/csvproc
 opt=2
 size=0
-mtime=1796887943
+freestanding=0
+ver=aksum 2.1.0 (AKSUM Native 2.0 C11 standalone compiler, target x86_64-linux ELF64)
+mtime=1796987876
+cfg_hash=d448568b4144db19961842b5ee559d633053b414ae84a02af7c5cd411dbd6bdf
+hash=eba07467730fb961d6d9a70f7c441d73af120fef1b1e9a0f10db7977ab50c492

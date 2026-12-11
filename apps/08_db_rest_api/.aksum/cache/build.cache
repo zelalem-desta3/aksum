@@ -1,0 +1,10 @@
+cache_v=2
+entry=src/main.ak
+out=target/release/db_rest_api
+opt=2
+size=0
+freestanding=0
+ver=aksum 2.1.0 (AKSUM Native 2.0 C11 standalone compiler, target x86_64-linux ELF64)
+mtime=1796987876
+cfg_hash=a8318ee5c0fcae76dd6c5186146359bd04caf2dd9779fb645603cebdd514bcce
+hash=564a1c79d9d5c5d155fb33d5bf744fdad6ede7919fd09a6a44d2428f27cdbef1

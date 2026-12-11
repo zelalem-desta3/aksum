@@ -2,7 +2,7 @@
 
 ## Option 1: Distributable Bundle (`dist/AKSUM/`)
 
-Build or extract `dist/aksum-2.0.0-linux-x86_64.tar.gz`, verify checksums, and install to any prefix (no root required when using `--prefix`):
+Build or extract `dist/aksum-2.1.0-linux-x86_64.tar.gz` (includes `SHA256SUMS`, `MANIFEST.json`, and `SBOM.spdx.json`), verify checksums, and install to any prefix (no root required when using `--prefix`):
 
 ```sh
 cd dist/AKSUM

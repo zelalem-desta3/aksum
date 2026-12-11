@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+echo "[1/8] Clean build & unit tests (O2 + ASan/UBSan)..."
+make -C c-compiler clean
+make -C c-compiler test
+make -C c-compiler test-san
+
+AKSUM="${ROOT}/c-compiler/build/aksum"
+
+echo "[2/8] Deterministic Stage 2 == Stage 3 self-hosting bootstrap..."
+TMP_BOOT="$(mktemp -d /tmp/ak_ci_boot_XXXXXX)"
+trap 'rm -rf "$TMP_BOOT"' EXIT
+(
+  cd tools/aksum_selfhost
+  "$AKSUM" build --std-dir ../../lib/std src/main.ak -o "${TMP_BOOT}/stage1"
+)
+"${TMP_BOOT}/stage1" build tools/aksum_selfhost/src/main.ak -o "${TMP_BOOT}/stage2"
+"${TMP_BOOT}/stage2" build tools/aksum_selfhost/src/main.ak -o "${TMP_BOOT}/stage3"
+h2=$(sha256sum "${TMP_BOOT}/stage2" | awk '{print $1}')
+h3=$(sha256sum "${TMP_BOOT}/stage3" | awk '{print $1}')
+test "$h2" = "$h3"
+echo "Bootstrap fixpoint OK: sha256=${h2}"
+
+echo "[3/8] Conformance, concurrency stress, and 23-module stdlib stability..."
+"$AKSUM" run tests/conformance_v21.ak
+"$AKSUM" run tests/concurrency_stress.ak
+"$AKSUM" run tests/stdlib_stability.ak
+
+echo "[4/8] Showcase apps 01..11 build + test..."
+for d in apps/01_task_cli apps/02_file_util apps/03_http_api apps/04_net_diag apps/05_csv_proc apps/06_concurrent apps/07_pkg_consumer/mathlib apps/07_pkg_consumer/app apps/08_db_rest_api apps/09_gui_app apps/10_freestanding apps/11_c_ffi; do
+  (cd "$d" && timeout 15s "$AKSUM" build && timeout 15s "$AKSUM" test)
+done
+
+echo "[5/8] Cross-arch target honesty check..."
+if "$AKSUM" build --target aarch64-linux examples/hello_geez.ak -o "${TMP_BOOT}/bad" 2>/dev/null; then
+  echo "ERROR: expected --target aarch64-linux to fail" >&2
+  exit 1
+fi
+
+echo "[6/8] Benchmarks & regression gates..."
+bash benchmarks/run_benchmarks.sh
+
+echo "[7/8] Distribution tarball, SBOM, and offline install/uninstall..."
+bash scripts/build_dist.sh
+
+echo "[8/8] Web workbench tests & TypeScript lint..."
+npm run lint
+npm test
+
+echo "AKSUM 2.1 CI VERIFICATION COMPLETE — ALL GATES PASSED"

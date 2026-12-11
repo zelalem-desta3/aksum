@@ -17,6 +17,7 @@
 #include "sha256.h"
 #include "source.h"
 #include "toolchain.h"
+#include "tools.h"
 #include "utf8.h"
 
 #include <assert.h>
@@ -2097,6 +2098,465 @@ static void test_v21_elf_linker_security_hardening(void) {
     diag_list_free(&diags);
 }
 
+static void test_v21_cache_and_pkg_hardening(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+
+    /* A. 11 Incremental Build Cache Invalidation Scenarios */
+    char proj_dir[512], src_dir[768], pkgs_dir[768], std_dir[512], inc_dir[512];
+    snprintf(proj_dir, sizeof(proj_dir), "%s/proj", tmp_dir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", proj_dir);
+    snprintf(pkgs_dir, sizeof(pkgs_dir), "%s/.aksum/pkgs/dep1", proj_dir);
+    snprintf(std_dir, sizeof(std_dir), "%s/std_custom", tmp_dir);
+    snprintf(inc_dir, sizeof(inc_dir), "%s/inc_dir", tmp_dir);
+    assert(project_mkdir_p(src_dir));
+    assert(project_mkdir_p(pkgs_dir));
+    assert(project_mkdir_p(std_dir));
+    assert(project_mkdir_p(inc_dir));
+
+    char entry_p[1024], helper_p[1024], toml_p[1024], pkg_f[1024], std_f[1024], inc_f[1024], out_p[1024], cache_f[1024];
+    snprintf(entry_p, sizeof(entry_p), "%s/main.ak", src_dir);
+    snprintf(helper_p, sizeof(helper_p), "%s/helper.ak", src_dir);
+    snprintf(toml_p, sizeof(toml_p), "%s/aksum.toml", proj_dir);
+    snprintf(pkg_f, sizeof(pkg_f), "%s/lib.ak", pkgs_dir);
+    snprintf(std_f, sizeof(std_f), "%s/io.ak", std_dir);
+    snprintf(inc_f, sizeof(inc_f), "%s/ext.ak", inc_dir);
+    snprintf(out_p, sizeof(out_p), "%s/app_bin", proj_dir);
+    snprintf(cache_f, sizeof(cache_f), "%s/.aksum/cache/build.cache", proj_dir);
+
+    write_text_file(entry_p, "func main(): int { return 0; }\n");
+    write_text_file(helper_p, "func h(): int { return 1; }\n");
+    write_text_file(toml_p, "[package]\nname=\"p\"\nversion=\"0.1.0\"\n");
+    write_text_file(pkg_f, "func p(): int { return 2; }\n");
+    write_text_file(std_f, "func io_nop(): void {}\n");
+    write_text_file(inc_f, "func ext_nop(): int { return 3; }\n");
+
+    const char *extra_dirs[1] = {inc_dir};
+    ProjectCacheOpts opts = {
+        .opt_level = 2,
+        .opt_size = false,
+        .freestanding = false,
+        .compiler_version = "2.1.0",
+        .std_dir = std_dir,
+        .extra_dirs = extra_dirs,
+        .extra_dir_count = 1
+    };
+
+    /* 1. Missing output / cache -> stale */
+    assert(!project_cache_is_fresh_ex(proj_dir, entry_p, out_p, &opts));
+
+    /* 2. Recorded -> fresh hit */
+    write_text_file(out_p, "elf");
+    project_cache_record_ex(proj_dir, entry_p, out_p, &opts);
+    assert(project_cache_is_fresh_ex(proj_dir, entry_p, out_p, &opts));
+
+    /* 3. Corrupt cache file -> stale, then re-record */
+    write_text_file(cache_f, "cache_v=1\ngarbage=bad\n");
+    assert(!project_cache_is_fresh_ex(proj_dir, entry_p, out_p, &opts));
+    project_cache_record_ex(proj_dir, entry_p, out_p, &opts);
+    assert(project_cache_is_fresh_ex(proj_dir, entry_p, out_p, &opts));
+
+    /* 4. Entry file changed -> stale */
+    write_text_file(entry_p, "func main(): int { return 1; }\n");
+    assert(!project_cache_is_fresh_ex(proj_dir, entry_p, out_p, &opts));
+    project_cache_record_ex(proj_dir, entry_p, out_p, &opts);
+
+    /* 5. Helper under src/ changed -> stale */
+    write_text_file(helper_p, "func h(): int { return 9; }\n");
+    assert(!project_cache_is_fresh_ex(proj_dir, entry_p, out_p, &opts));
+    project_cache_record_ex(proj_dir, entry_p, out_p, &opts);
+
+    /* 6. aksum.toml changed -> stale */
+    write_text_file(toml_p, "[package]\nname=\"p\"\nversion=\"0.2.0\"\n");
+    assert(!project_cache_is_fresh_ex(proj_dir, entry_p, out_p, &opts));
+    project_cache_record_ex(proj_dir, entry_p, out_p, &opts);
+
+    /* 7. Dependency under .aksum/pkgs/ changed -> stale */
+    write_text_file(pkg_f, "func p(): int { return 22; }\n");
+    assert(!project_cache_is_fresh_ex(proj_dir, entry_p, out_p, &opts));
+    project_cache_record_ex(proj_dir, entry_p, out_p, &opts);
+
+    /* 8. File under std_dir changed -> stale */
+    write_text_file(std_f, "func io_nop(): void { var z = 1; }\n");
+    assert(!project_cache_is_fresh_ex(proj_dir, entry_p, out_p, &opts));
+    project_cache_record_ex(proj_dir, entry_p, out_p, &opts);
+
+    /* 9. File under -I extra_dir changed -> stale */
+    write_text_file(inc_f, "func ext_nop(): int { return 99; }\n");
+    assert(!project_cache_is_fresh_ex(proj_dir, entry_p, out_p, &opts));
+    project_cache_record_ex(proj_dir, entry_p, out_p, &opts);
+
+    /* 10. Opt level / size change -> stale */
+    ProjectCacheOpts opts_o0 = opts; opts_o0.opt_level = 0;
+    assert(!project_cache_is_fresh_ex(proj_dir, entry_p, out_p, &opts_o0));
+    ProjectCacheOpts opts_os = opts; opts_os.opt_size = true;
+    assert(!project_cache_is_fresh_ex(proj_dir, entry_p, out_p, &opts_os));
+
+    /* 11. Freestanding / compiler version change -> stale */
+    ProjectCacheOpts opts_fs = opts; opts_fs.freestanding = true;
+    assert(!project_cache_is_fresh_ex(proj_dir, entry_p, out_p, &opts_fs));
+    ProjectCacheOpts opts_ver = opts; opts_ver.compiler_version = "2.1.1";
+    assert(!project_cache_is_fresh_ex(proj_dir, entry_p, out_p, &opts_ver));
+
+    /* B. Manifest freestanding parse/save */
+    AksumManifest fsm = {0};
+    fsm.name = ak_strdup("fsapp"); fsm.version = ak_strdup("0.1.0");
+    fsm.entry = ak_strdup("src/main.ak"); fsm.opt_level = 2;
+    fsm.freestanding = true; fsm.target = ak_strdup("x86_64-linux"); fsm.test_dir = ak_strdup("tests");
+    char fs_toml[512];
+    snprintf(fs_toml, sizeof(fs_toml), "%s/fs_aksum.toml", tmp_dir);
+    assert(manifest_save(fs_toml, &fsm, &diags));
+    manifest_free(&fsm);
+    AksumManifest fsm_loaded = {0};
+    assert(manifest_load(fs_toml, &fsm_loaded, &diags));
+    assert(fsm_loaded.freestanding == true);
+    manifest_free(&fsm_loaded);
+
+    /* C. Package Archive Bomb + Symlink Parent Escape + HMAC Sign/Verify/Revoke */
+    char bomb_tar[512], keys_dir[512], pkg_proj[512], pkg_out[512], sig_out[512], sym_dir[512], outside_dir[512];
+    snprintf(bomb_tar, sizeof(bomb_tar), "%s/bomb.akpkg", tmp_dir);
+    snprintf(keys_dir, sizeof(keys_dir), "%s/keys", tmp_dir);
+    snprintf(pkg_proj, sizeof(pkg_proj), "%s/mypkg", tmp_dir);
+    snprintf(pkg_out, sizeof(pkg_out), "%s/mypkg-1.0.0.akpkg", tmp_dir);
+    snprintf(sig_out, sizeof(sig_out), "%s/mypkg-1.0.0.akpkg.sig", tmp_dir);
+    snprintf(sym_dir, sizeof(sym_dir), "%s/sym_consumer", tmp_dir);
+    snprintf(outside_dir, sizeof(outside_dir), "%s/outside_target", tmp_dir);
+    assert(project_mkdir_p(pkg_proj));
+    assert(project_mkdir_p(sym_dir));
+    assert(project_mkdir_p(outside_dir));
+
+    /* 1. Crafted archive claiming 128 MiB single entry (>64 MiB cap) rejected */
+    {
+        uint8_t hdr[512];
+        memset(hdr, 0, sizeof(hdr));
+        snprintf((char *)hdr, 100, "big.bin");
+        memcpy(hdr + 100, "0000644\0", 8);
+        memcpy(hdr + 108, "0000000\0", 8);
+        memcpy(hdr + 116, "0000000\0", 8);
+        /* 128 MiB in octal = 01000000000 */
+        memcpy(hdr + 124, "01000000000\0", 12);
+        memcpy(hdr + 136, "00000000000\0", 12);
+        memset(hdr + 148, ' ', 8);
+        hdr[156] = '0';
+        memcpy(hdr + 257, "ustar", 6);
+        memcpy(hdr + 263, "00", 2);
+        unsigned int sum = 0;
+        for (size_t k = 0; k < 512; k++) sum += hdr[k];
+        snprintf((char *)hdr + 148, 7, "%06o", sum);
+        hdr[154] = '\0'; hdr[155] = ' ';
+        FILE *bf = fopen(bomb_tar, "wb");
+        assert(bf != NULL);
+        fwrite(hdr, 1, 512, bf);
+        fclose(bf);
+
+        pid_t p = fork(); assert(p >= 0);
+        if (p == 0) {
+            assert(chdir(sym_dir) == 0);
+            write_text_file("aksum.toml", "[package]\nname=\"s\"\nversion=\"0.1.0\"\n");
+            FILE *dn = freopen("/dev/null", "w", stderr); (void)dn;
+            char *args[] = {"aksum", "pkg", "add", bomb_tar, NULL};
+            _exit(pkg_cmd_dispatch(4, args));
+        }
+        int st = 0; while (waitpid(p, &st, 0) < 0 && errno == EINTR) {}
+        assert(WIFEXITED(st) && WEXITSTATUS(st) != 0);
+    }
+
+    /* 2. Build real package + keygen + sign + verify + tamper + revoke + trust */
+    {
+        char p_toml[768], p_src[768], p_main[1024];
+        snprintf(p_src, sizeof(p_src), "%s/src", pkg_proj);
+        assert(project_mkdir_p(p_src));
+        snprintf(p_toml, sizeof(p_toml), "%s/aksum.toml", pkg_proj);
+        snprintf(p_main, sizeof(p_main), "%s/lib.ak", p_src);
+        write_text_file(p_toml, "[package]\nname=\"mypkg\"\nversion=\"1.0.0\"\nentry=\"src/lib.ak\"\nlib=\"src/lib.ak\"\n");
+        write_text_file(p_main, "func hi(): int { return 42; }\n");
+
+        pid_t p1 = fork(); assert(p1 >= 0);
+        if (p1 == 0) {
+            assert(chdir(pkg_proj) == 0);
+            char *args[] = {"aksum", "pkg", "build", "-o", pkg_out, NULL};
+            _exit(pkg_cmd_dispatch(5, args));
+        }
+        int st = 0; while (waitpid(p1, &st, 0) < 0 && errno == EINTR) {}
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+        char key_path[768];
+        snprintf(key_path, sizeof(key_path), "%s/rel.key", keys_dir);
+        char *kg_args[] = {"aksum", "pkg", "keygen", "--name", "rel", "--keys-dir", keys_dir, NULL};
+        assert(pkg_cmd_dispatch(7, kg_args) == 0);
+        char *sg_args[] = {"aksum", "pkg", "sign", pkg_out, "--key", key_path, "--sig", sig_out, "--keys-dir", keys_dir, NULL};
+        assert(pkg_cmd_dispatch(10, sg_args) == 0);
+        char *vf_args[] = {"aksum", "pkg", "verify", pkg_out, "--sig", sig_out, "--key", key_path, "--keys-dir", keys_dir, NULL};
+        assert(pkg_cmd_dispatch(10, vf_args) == 0);
+
+        /* Revoke key -> verify must fail */
+        char *rv_args[] = {"aksum", "pkg", "revoke", "rel", "--keys-dir", keys_dir, NULL};
+        assert(pkg_cmd_dispatch(6, rv_args) == 0);
+        {
+            pid_t pv = fork(); assert(pv >= 0);
+            if (pv == 0) {
+                FILE *dn = freopen("/dev/null", "w", stderr); (void)dn;
+                _exit(pkg_cmd_dispatch(10, vf_args));
+            }
+            while (waitpid(pv, &st, 0) < 0 && errno == EINTR) {}
+            assert(WIFEXITED(st) && WEXITSTATUS(st) != 0);
+        }
+
+        /* Re-trust key -> verify passes again */
+        char *tr_args[] = {"aksum", "pkg", "trust", key_path, "--keys-dir", keys_dir, NULL};
+        assert(pkg_cmd_dispatch(6, tr_args) == 0);
+        assert(pkg_cmd_dispatch(10, vf_args) == 0);
+
+        /* Symlink parent component in .aksum/pkgs rejected */
+        char sym_pkgs[768];
+        snprintf(sym_pkgs, sizeof(sym_pkgs), "%s/.aksum/pkgs", sym_dir);
+        assert(project_mkdir_p(sym_pkgs));
+        project_rm_rf(sym_pkgs);
+        assert(symlink(outside_dir, sym_pkgs) == 0);
+        pid_t ps = fork(); assert(ps >= 0);
+        if (ps == 0) {
+            assert(chdir(sym_dir) == 0);
+            FILE *dn = freopen("/dev/null", "w", stderr); (void)dn;
+            char *add_args[] = {"aksum", "pkg", "add", pkg_out, NULL};
+            _exit(pkg_cmd_dispatch(4, add_args));
+        }
+        while (waitpid(ps, &st, 0) < 0 && errno == EINTR) {}
+        assert(WIFEXITED(st) && WEXITSTATUS(st) != 0);
+        unlink(sym_pkgs);
+    }
+
+    assert(project_rm_rf(tmp_dir));
+    diag_list_free(&diags);
+}
+
+static void lsp_write_msg(FILE *f, const char *json) {
+    fprintf(f, "Content-Length: %zu\r\n\r\n%s", strlen(json), json);
+}
+
+static bool compile_str_to_exe(const char *src, const char *exe_path, bool optimize, DiagList *diags) {
+    TokenList tokens = {0};
+    char *norm_buf = NULL;
+    if (!lexer_tokenize(src, strlen(src), &tokens, diags, &norm_buf) || diag_has_errors(diags)) {
+        token_list_free(&tokens);
+        free(norm_buf);
+        return false;
+    }
+    ASTNode *program = parser_parse(&tokens, diags);
+    if (!program || diag_has_errors(diags)) {
+        ast_free(program);
+        token_list_free(&tokens);
+        free(norm_buf);
+        return false;
+    }
+    SemanticContext sctx = {0};
+    if (!semantic_analyze(program, &sctx, diags) || diag_has_errors(diags)) {
+        semantic_context_free(&sctx);
+        ast_free(program);
+        token_list_free(&tokens);
+        free(norm_buf);
+        return false;
+    }
+    IRModule *mod = ir_lower(program, &sctx, diags);
+    if (!mod || diag_has_errors(diags)) {
+        ir_module_free(mod);
+        semantic_context_free(&sctx);
+        ast_free(program);
+        token_list_free(&tokens);
+        free(norm_buf);
+        return false;
+    }
+    if (optimize) ir_optimize(mod, true, true);
+    bool ok = ir_verify(mod, diags) && codegen_elf64_build_executable(mod, exe_path, diags);
+    ir_module_free(mod);
+    semantic_context_free(&sctx);
+    ast_free(program);
+    token_list_free(&tokens);
+    free(norm_buf);
+    return ok;
+}
+
+static void test_v21_debugger_profiler_and_lsp(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+
+    /* 1. Debugger E2E: post-prologue func breakpoint, O2 register/stack vars, set var, bt */
+    {
+        const char *dbg_src =
+            "func compute(a: int, b: int): int {\n"
+            "    var sum = a + b;\n"
+            "    return sum * 2;\n"
+            "}\n"
+            "func main(): int {\n"
+            "    var r = compute(3, 4);\n"
+            "    return r;\n"
+            "}\n";
+        char dbg_exe[512];
+        snprintf(dbg_exe, sizeof(dbg_exe), "%s/dbg_target", tmp_dir);
+        assert(compile_str_to_exe(dbg_src, dbg_exe, true, &diags));
+
+        int in_pipe[2], out_pipe[2];
+        assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
+        pid_t p = fork();
+        assert(p >= 0);
+        if (p == 0) {
+            dup2(in_pipe[0], STDIN_FILENO);
+            dup2(out_pipe[1], STDOUT_FILENO);
+            close(in_pipe[0]); close(in_pipe[1]);
+            close(out_pipe[0]); close(out_pipe[1]);
+            char *args[] = {"aksum", "debug", dbg_exe, NULL};
+            _exit(debug_cmd(3, args));
+        }
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+
+        const char *cmds = "info\nb compute\nc\nregs\nvars\nbt\nset a = 10\nc\n";
+        size_t clen = strlen(cmds);
+        assert(write(in_pipe[1], cmds, clen) == (ssize_t)clen);
+        close(in_pipe[1]);
+
+        char dbuf[16384];
+        size_t total = 0;
+        while (total + 1 < sizeof(dbuf)) {
+            ssize_t r = read(out_pipe[0], dbuf + total, sizeof(dbuf) - 1 - total);
+            if (r <= 0) break;
+            total += (size_t)r;
+        }
+        dbuf[total] = '\0';
+        close(out_pipe[0]);
+
+        int st = 0;
+        while (waitpid(p, &st, 0) < 0 && errno == EINTR) {}
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        assert(strstr(dbuf, "Hit breakpoint 1:") != NULL);
+        assert(strstr(dbuf, "aksum_fn_compute line 2:") != NULL);
+        assert(strstr(dbuf, "a = 3") != NULL);
+        assert(strstr(dbuf, "b = 4") != NULL);
+        assert(strstr(dbuf, "in aksum_entry") != NULL);
+        assert(strstr(dbuf, "Updated a = 10") != NULL);
+        assert(strstr(dbuf, "Process exited with code 28") != NULL);
+    }
+
+    /* 2. Profiler E2E: options placed BEFORE executable + report output */
+    {
+        const char *prof_src =
+            "func busy(n: int): int {\n"
+            "    var acc = 0;\n"
+            "    var i = 0;\n"
+            "    while i < n {\n"
+            "        acc = (acc + i) % 1000003;\n"
+            "        i = i + 1;\n"
+            "    }\n"
+            "    return acc;\n"
+            "}\n"
+            "func main(): int {\n"
+            "    var r = busy(2500000);\n"
+            "    if r >= 0 { return 0; }\n"
+            "    return 1;\n"
+            "}\n";
+        char prof_exe[512], prof_rep[512];
+        snprintf(prof_exe, sizeof(prof_exe), "%s/prof_target", tmp_dir);
+        snprintf(prof_rep, sizeof(prof_rep), "%s/out.prof", tmp_dir);
+        assert(compile_str_to_exe(prof_src, prof_exe, true, &diags));
+
+        pid_t p = fork();
+        assert(p >= 0);
+        if (p == 0) {
+            FILE *dn = freopen("/dev/null", "w", stdout); (void)dn;
+            char *args[] = {"aksum", "prof", "--freq", "200", "--out", prof_rep, prof_exe, NULL};
+            _exit(prof_cmd(7, args));
+        }
+        int st = 0;
+        while (waitpid(p, &st, 0) < 0 && errno == EINTR) {}
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+        FILE *rf = fopen(prof_rep, "rb");
+        assert(rf != NULL);
+        char rbuf[4096];
+        size_t rn = fread(rbuf, 1, sizeof(rbuf) - 1, rf);
+        rbuf[rn] = '\0';
+        fclose(rf);
+        assert(strstr(rbuf, "AKSUM Profile Report") != NULL);
+        assert(strstr(rbuf, "Wall time") != NULL);
+        assert(strstr(rbuf, "@ 200 Hz") != NULL);
+        assert(strstr(rbuf, "PC Samples") != NULL);
+    }
+
+    /* 3. LSP E2E: >32 docs, didClose, string id, nested "id" in text, hover/def/completion/fmt */
+    {
+        int in_pipe[2], out_pipe[2];
+        assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
+        pid_t p = fork();
+        assert(p >= 0);
+        if (p == 0) {
+            dup2(in_pipe[0], STDIN_FILENO);
+            dup2(out_pipe[1], STDOUT_FILENO);
+            close(in_pipe[0]); close(in_pipe[1]);
+            close(out_pipe[0]); close(out_pipe[1]);
+            _exit(lsp_cmd());
+        }
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+
+        FILE *wf = fdopen(in_pipe[1], "wb");
+        assert(wf != NULL);
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"id\":\"init-1\",\"method\":\"initialize\",\"params\":{}}");
+        for (int i = 0; i < 40; i++) {
+            char msg[1024];
+            if (i == 35) {
+                snprintf(msg, sizeof(msg),
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{"
+                    "\"uri\":\"file:///doc35.ak\",\"languageId\":\"aksum\",\"version\":1,"
+                    "\"text\":\"func helper_fn(val: int): int {\\n  var s = \\\"\\\\\\\"id\\\\\\\":999\\\";\\n  return val + 1;\\n}\\n\"}}}");
+            } else {
+                snprintf(msg, sizeof(msg),
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{"
+                    "\"uri\":\"file:///doc%d.ak\",\"languageId\":\"aksum\",\"version\":1,"
+                    "\"text\":\"func f%d(): int { return %d; }\\n\"}}}", i, i, i);
+            }
+            lsp_write_msg(wf, msg);
+        }
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///doc0.ak\"}}}");
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///doc35.ak\"},\"position\":{\"line\":2,\"character\":2}}}");
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///doc35.ak\"},\"position\":{\"line\":0,\"character\":6}}}");
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///doc35.ak\"},\"position\":{\"line\":0,\"character\":6}}}");
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"file:///doc35.ak\"}}}");
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///bad.ak\",\"languageId\":\"aksum\",\"version\":1,\"text\":\"func broken( {\\n\"}}}");
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}");
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+        fclose(wf);
+
+        char *lbuf = (char *)ak_malloc(262144);
+        size_t total = 0;
+        while (total + 1 < 262144) {
+            ssize_t r = read(out_pipe[0], lbuf + total, 262143 - total);
+            if (r <= 0) break;
+            total += (size_t)r;
+        }
+        lbuf[total] = '\0';
+        close(out_pipe[0]);
+
+        int st = 0;
+        while (waitpid(p, &st, 0) < 0 && errno == EINTR) {}
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        assert(strstr(lbuf, "\"id\":\"init-1\"") != NULL);
+        assert(strstr(lbuf, "\"label\":\"helper_fn\"") != NULL);
+        assert(strstr(lbuf, "\"id\":3,\"result\":{\"contents\"") != NULL);
+        assert(strstr(lbuf, "\"id\":4,\"result\":{\"uri\":\"file:///doc35.ak\"") != NULL);
+        assert(strstr(lbuf, "\"id\":5,\"result\":[{\"range\":") != NULL);
+        assert(strstr(lbuf, "\"uri\":\"file:///bad.ak\"") != NULL);
+        assert(strstr(lbuf, "\"severity\":1") != NULL);
+        assert(strstr(lbuf, "\"id\":99,\"result\":null") != NULL);
+        free(lbuf);
+    }
+
+    assert(project_rm_rf(tmp_dir));
+    diag_list_free(&diags);
+}
+
 int main(void) {
     printf("Running AKSUM C Compiler Test Suite:\n");
     RUN_TEST(test_utf8_and_normalization);
@@ -2127,6 +2587,8 @@ int main(void) {
     RUN_TEST(test_v2_async_await_and_stdlib2);
     RUN_TEST(test_v21_ir_verify_negative_and_diff_opt);
     RUN_TEST(test_v21_elf_linker_security_hardening);
+    RUN_TEST(test_v21_cache_and_pkg_hardening);
+    RUN_TEST(test_v21_debugger_profiler_and_lsp);
     printf("All %d/%d C compiler tests passed.\n", g_tests_passed, g_tests_run);
     return 0;
 }

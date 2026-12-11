@@ -58,7 +58,7 @@ static bool try_with_exts(const char *dir, const char *spec, char *out, size_t o
     return false;
 }
 
-static bool find_std_dir(const ModuleSearchConfig *cfg, char *out, size_t out_sz) {
+bool module_find_std_dir(const ModuleSearchConfig *cfg, char *out, size_t out_sz) {
     if (cfg && cfg->std_dir && cfg->std_dir[0] != '\0') {
         struct stat st;
         if (stat(cfg->std_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
@@ -129,7 +129,7 @@ static bool resolve_import(const char *from_file,
 
     /* 3. Standard library */
     char std_dir[4096];
-    if (find_std_dir(cfg, std_dir, sizeof(std_dir))) {
+    if (module_find_std_dir(cfg, std_dir, sizeof(std_dir))) {
         const char *sub = spec;
         if (strncmp(spec, "std/", 4) == 0) sub = spec + 4;
         if (try_with_exts(std_dir, sub, out, out_sz)) return true;

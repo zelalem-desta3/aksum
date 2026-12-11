@@ -43,6 +43,11 @@ typedef struct {
     uint32_t lbl_atomic_store;
     uint32_t lbl_atomic_add;
     uint32_t lbl_atomic_cas;
+    uint32_t lbl_mem_live_bytes;
+    uint32_t lbl_mem_peak_bytes;
+    uint32_t lbl_mem_alloc_count;
+    uint32_t lbl_mem_free_count;
+    uint32_t lbl_panic_bt;
 
     uint32_t lbl_div_check;
     uint32_t lbl_print_i64;

@@ -6,6 +6,7 @@
 #include <string.h>
 
 #define AK_ALLOC_MAGIC 0x414B5355u
+#define AK_FREED_MAGIC 0x44454144u
 
 typedef struct AksumAllocHeader {
     struct AksumAllocHeader *prev;
@@ -16,6 +17,25 @@ typedef struct AksumAllocHeader {
 } AksumAllocHeader;
 
 static AksumAllocHeader *g_alloc_head = NULL;
+static int64_t g_live_bytes = 0;
+static int64_t g_peak_bytes = 0;
+static int64_t g_alloc_count = 0;
+static int64_t g_free_count = 0;
+
+static void aksum_rt_print_backtrace(void) {
+    void *rbp = __builtin_frame_address(0);
+    for (int depth = 0; depth < 16 && rbp != NULL; depth++) {
+        uintptr_t addr = (uintptr_t)rbp;
+        if ((addr & 7u) != 0 || addr < 0x1000u) break;
+        void **frame = (void **)rbp;
+        void *next_rbp = frame[0];
+        void *ret_addr = frame[1];
+        if (!ret_addr) break;
+        fprintf(stderr, "  bt #%d: %p\n", depth, ret_addr);
+        if (next_rbp <= rbp) break;
+        rbp = next_rbp;
+    }
+}
 
 void aksum_rt_init(void) {
     /* Ensure deterministic UTF-8 stdout flushing across pipes and terminals */
@@ -25,6 +45,13 @@ void aksum_rt_init(void) {
 void aksum_rt_shutdown(void) {
     fflush(stdout);
     fflush(stderr);
+    const char *dbg = getenv("AKSUM_MEM_DEBUG");
+    if (dbg && strcmp(dbg, "1") == 0 && g_live_bytes > 0) {
+        fprintf(stderr,
+                "aksum mem debug: live_bytes=%" PRId64 " peak_bytes=%" PRId64
+                " allocs=%" PRId64 " frees=%" PRId64 "\n",
+                g_live_bytes, g_peak_bytes, g_alloc_count, g_free_count);
+    }
     AksumAllocHeader *cur = g_alloc_head;
     while (cur) {
         AksumAllocHeader *next = cur->next;
@@ -33,18 +60,21 @@ void aksum_rt_shutdown(void) {
         cur = next;
     }
     g_alloc_head = NULL;
+    g_live_bytes = 0;
 }
 
 void *aksum_alloc(size_t size) {
     size_t actual = size == 0 ? 1 : size;
     if (actual > SIZE_MAX - sizeof(AksumAllocHeader)) {
         fprintf(stderr, "aksum runtime error: allocation size overflow\n");
+        aksum_rt_print_backtrace();
         aksum_rt_shutdown();
         exit(1);
     }
     AksumAllocHeader *hdr = (AksumAllocHeader *)calloc(1, sizeof(AksumAllocHeader) + actual);
     if (!hdr) {
         fprintf(stderr, "aksum runtime error: out of memory allocating %zu bytes\n", actual);
+        aksum_rt_print_backtrace();
         aksum_rt_shutdown();
         exit(1);
     }
@@ -56,21 +86,40 @@ void *aksum_alloc(size_t size) {
         g_alloc_head->prev = hdr;
     }
     g_alloc_head = hdr;
+    g_alloc_count++;
+    g_live_bytes += (int64_t)actual;
+    if (g_live_bytes > g_peak_bytes) {
+        g_peak_bytes = g_live_bytes;
+    }
     return (void *)(hdr + 1);
 }
 
 void aksum_free(void *ptr) {
     if (!ptr) return;
     AksumAllocHeader *hdr = ((AksumAllocHeader *)ptr) - 1;
+    if (hdr->magic == AK_FREED_MAGIC) {
+        fprintf(stderr, "aksum runtime error: double free detected at %p\n", ptr);
+        aksum_rt_print_backtrace();
+        aksum_rt_shutdown();
+        exit(1);
+    }
     if (hdr->magic != AK_ALLOC_MAGIC) {
         return;
     }
     if (hdr->prev) hdr->prev->next = hdr->next;
     if (hdr->next) hdr->next->prev = hdr->prev;
     if (g_alloc_head == hdr) g_alloc_head = hdr->next;
-    hdr->magic = 0;
+    g_free_count++;
+    g_live_bytes -= (int64_t)hdr->size;
+    if (g_live_bytes < 0) g_live_bytes = 0;
+    hdr->magic = AK_FREED_MAGIC;
     free(hdr);
 }
+
+int64_t aksum_rt_mem_live_bytes(void) { return g_live_bytes; }
+int64_t aksum_rt_mem_peak_bytes(void) { return g_peak_bytes; }
+int64_t aksum_rt_mem_alloc_count(void) { return g_alloc_count; }
+int64_t aksum_rt_mem_free_count(void) { return g_free_count; }
 
 void *aksum_rt_alloc(int64_t size) {
     if (size <= 0) return aksum_alloc(1);
@@ -90,6 +139,7 @@ void *aksum_rt_memcpy(void *dst, const void *src, int64_t n) {
 
 static void rt_panic(const char *msg) {
     fprintf(stderr, "%s\n", msg);
+    aksum_rt_print_backtrace();
     aksum_rt_shutdown();
     exit(1);
 }
@@ -98,6 +148,7 @@ void aksum_rt_div_check(int64_t divisor, int64_t line, int64_t col) {
     if (divisor == 0) {
         fprintf(stderr, "[%" PRId64 ":%" PRId64 "] ስህተት: በዜሮ መካፈል አይቻልም (Division by zero)\n",
                 line, col);
+        aksum_rt_print_backtrace();
         aksum_rt_shutdown();
         exit(1);
     }

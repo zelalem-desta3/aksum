@@ -33,6 +33,10 @@ void aksum_free(void *ptr);
 void *aksum_rt_alloc(int64_t size);
 void aksum_rt_free(void *ptr);
 void *aksum_rt_memcpy(void *dst, const void *src, int64_t n);
+int64_t aksum_rt_mem_live_bytes(void);
+int64_t aksum_rt_mem_peak_bytes(void);
+int64_t aksum_rt_mem_alloc_count(void);
+int64_t aksum_rt_mem_free_count(void);
 
 void aksum_rt_div_check(int64_t divisor, int64_t line, int64_t col);
 

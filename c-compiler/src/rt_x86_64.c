@@ -4,13 +4,18 @@
 #include <string.h>
 
 /* .bss layout offsets */
-#define BSS_ARENA_HEAD 0u
-#define BSS_LARGE_HEAD 8u
-#define BSS_ARGC       16u
-#define BSS_ARGV       24u
-#define BSS_ALLOC_LOCK 32u
-#define BSS_SCRATCH    40u
-#define BSS_TOTAL_SIZE 160u
+#define BSS_ARENA_HEAD  0u
+#define BSS_LARGE_HEAD  8u
+#define BSS_ARGC        16u
+#define BSS_ARGV        24u
+#define BSS_ALLOC_LOCK  32u
+#define BSS_SCRATCH     40u
+#define BSS_ENVP        160u
+#define BSS_LIVE_BYTES  168u
+#define BSS_PEAK_BYTES  176u
+#define BSS_ALLOC_COUNT 184u
+#define BSS_FREE_COUNT  192u
+#define BSS_TOTAL_SIZE  208u
 
 uint32_t rodata_add_bytes(RodataBuf *r, const void *data, size_t n) {
     uint32_t off = (uint32_t)r->len;
@@ -125,6 +130,11 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
     rt->lbl_atomic_store = x64_new_label(b);
     rt->lbl_atomic_add = x64_new_label(b);
     rt->lbl_atomic_cas = x64_new_label(b);
+    rt->lbl_mem_live_bytes = x64_new_label(b);
+    rt->lbl_mem_peak_bytes = x64_new_label(b);
+    rt->lbl_mem_alloc_count = x64_new_label(b);
+    rt->lbl_mem_free_count = x64_new_label(b);
+    rt->lbl_panic_bt = x64_new_label(b);
 
     rt->lbl_div_check = x64_new_label(b);
     rt->lbl_print_i64 = x64_new_label(b);
@@ -188,6 +198,12 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
     uint32_t ro_arr_oob = rodata_add_cstr(ro, "የድርድር ወሰን ስህተት: array index out of bounds\n");
     uint32_t ro_str_oob = rodata_add_cstr(ro, "የጽሑፍ ወሰን ስህተት: string index out of bounds\n");
     uint32_t ro_st_oob = rodata_add_cstr(ro, "የመዋቅር መስክ ወሰን ስህተት (Struct field out of bounds)\n");
+    uint32_t ro_dbl_free = rodata_add_cstr(ro, "aksum runtime error: double free detected\n");
+    uint32_t ro_mem_dbg_env = rodata_add_cstr(ro, "AKSUM_MEM_DEBUG=1");
+    uint32_t ro_dbg_hdr = rodata_add_cstr(ro, "aksum mem debug: live_bytes=");
+    uint32_t ro_dbg_peak = rodata_add_cstr(ro, " peak_bytes=");
+    uint32_t ro_dbg_allocs = rodata_add_cstr(ro, " allocs=");
+    uint32_t ro_dbg_frees = rodata_add_cstr(ro, " frees=");
 
     static const char *geez_units_str[10] = {"", "፩", "፪", "፫", "፬", "፭", "፮", "፯", "፰", "፱"};
     static const char *geez_tens_str[10]  = {"", "፲", "፳", "፴", "፵", "፶", "፷", "፸", "፹", "፺"};
@@ -201,10 +217,17 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
     /* ---------------- _start ---------------- */
     if (emit_start) {
         x64_bind_label(b, rt->lbl_start);
-        /* Linux ABI on entry: rsp[0] = argc, rsp[8] = argv[0] */
+        /* Linux ABI on entry: rsp[0] = argc, rsp[8] = argv[0], envp = rsp + (argc + 2)*8 */
         x64_mov_mem_load(b, X64_RAX, X64_RSP, 0);
         x64_lea_data(b, X64_RCX, BSS_ARGC);
         x64_mov_mem_store(b, X64_RCX, 0, X64_RAX);
+        x64_mov_rr(b, X64_RDX, X64_RAX);
+        x64_add_ri32(b, X64_RDX, 2);
+        x64_mov_imm32(b, X64_RCX, 3);
+        x64_shl_cl(b, X64_RDX);
+        x64_add_rr(b, X64_RDX, X64_RSP);
+        x64_lea_data(b, X64_RCX, BSS_ENVP);
+        x64_mov_mem_store(b, X64_RCX, 0, X64_RDX);
         x64_mov_rr(b, X64_RAX, X64_RSP);
         x64_add_ri32(b, X64_RAX, 8);
         x64_lea_data(b, X64_RCX, BSS_ARGV);
@@ -225,10 +248,99 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         emit_sys_exit(b);
     }
 
+    /* ---------------- panic_bt(): print up to 16 RBP frames to fd=2 ---------------- */
+    {
+        x64_bind_label(b, rt->lbl_panic_bt);
+        x64_push(b, X64_RBP);
+        x64_mov_rr(b, X64_RBP, X64_RSP);
+        x64_sub_ri32(b, X64_RSP, 48);
+        x64_push(b, X64_RBX);
+        x64_push(b, X64_R12);
+        x64_push(b, X64_R13);
+        x64_push(b, X64_R14);
+
+        x64_mov_rbp_load(b, X64_RBX, 0); /* caller's RBP */
+        x64_xor_rr32(b, X64_R12, X64_R12); /* depth = 0 */
+
+        uint32_t l_bt_loop = x64_new_label(b);
+        uint32_t l_bt_done = x64_new_label(b);
+        x64_bind_label(b, l_bt_loop);
+        x64_cmp_ri32(b, X64_R12, 16);
+        x64_jcc_lbl(b, X64_CC_GE, l_bt_done);
+        x64_cmp_ri32(b, X64_RBX, 0);
+        x64_jcc_lbl(b, X64_CC_E, l_bt_done);
+        x64_mov_rr(b, X64_RAX, X64_RBX);
+        x64_and_ri32(b, X64_RAX, 7);
+        x64_cmp_ri32(b, X64_RAX, 0);
+        x64_jcc_lbl(b, X64_CC_NE, l_bt_done);
+        x64_mov_imm64(b, X64_RAX, 0x10000);
+        x64_cmp_rr(b, X64_RBX, X64_RAX);
+        x64_jcc_lbl(b, X64_CC_B, l_bt_done);
+
+        x64_mov_mem_load(b, X64_R13, X64_RBX, 8); /* ret_addr */
+        x64_cmp_ri32(b, X64_R13, 0);
+        x64_jcc_lbl(b, X64_CC_E, l_bt_done);
+
+        /* Write "  bt: 0x" at [rbp - 32] */
+        x64_mov_imm64(b, X64_RAX, 0x7830203a74622020LL);
+        x64_mov_rbp_store(b, -32, X64_RAX);
+
+        x64_xor_rr32(b, X64_R14, X64_R14);
+        uint32_t l_hx = x64_new_label(b);
+        uint32_t l_hx_done = x64_new_label(b);
+        x64_bind_label(b, l_hx);
+        x64_cmp_ri32(b, X64_R14, 16);
+        x64_jcc_lbl(b, X64_CC_GE, l_hx_done);
+        x64_mov_imm32(b, X64_RCX, 15);
+        x64_sub_rr(b, X64_RCX, X64_R14);
+        x64_add_rr(b, X64_RCX, X64_RCX);
+        x64_add_rr(b, X64_RCX, X64_RCX); /* (15 - i) * 4 */
+        x64_mov_rr(b, X64_RAX, X64_R13);
+        x64_shr_cl(b, X64_RAX);
+        x64_and_ri32(b, X64_RAX, 15);
+        uint32_t l_dig = x64_new_label(b);
+        x64_cmp_ri32(b, X64_RAX, 10);
+        x64_jcc_lbl(b, X64_CC_B, l_dig);
+        x64_add_ri32(b, X64_RAX, 39);
+        x64_bind_label(b, l_dig);
+        x64_add_ri32(b, X64_RAX, 48);
+        x64_lea_rbp(b, X64_RDI, -24);
+        x64_add_rr(b, X64_RDI, X64_R14);
+        x64_mov_mem8_store(b, X64_RDI, X64_RAX);
+        x64_add_ri32(b, X64_R14, 1);
+        x64_jmp_lbl(b, l_hx);
+        x64_bind_label(b, l_hx_done);
+
+        x64_lea_rbp(b, X64_RDI, -8);
+        x64_mov_imm32(b, X64_RAX, '\n');
+        x64_mov_mem8_store(b, X64_RDI, X64_RAX);
+
+        x64_mov_imm32(b, X64_RDI, 2);
+        x64_lea_rbp(b, X64_RSI, -32);
+        x64_mov_imm32(b, X64_RDX, 25);
+        emit_sys_write(b);
+
+        x64_mov_mem_load(b, X64_RAX, X64_RBX, 0);
+        x64_cmp_rr(b, X64_RAX, X64_RBX);
+        x64_jcc_lbl(b, X64_CC_BE, l_bt_done);
+        x64_mov_rr(b, X64_RBX, X64_RAX);
+        x64_add_ri32(b, X64_R12, 1);
+        x64_jmp_lbl(b, l_bt_loop);
+
+        x64_bind_label(b, l_bt_done);
+        x64_pop(b, X64_R14);
+        x64_pop(b, X64_R13);
+        x64_pop(b, X64_R12);
+        x64_pop(b, X64_RBX);
+        x64_leave(b);
+        x64_ret(b);
+    }
+
     /* ---------------- panic_oom ---------------- */
     x64_bind_label(b, lbl_panic_oom);
     x64_lea_rodata(b, X64_RAX, ro_oom);
     emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+    x64_call_lbl(b, rt->lbl_panic_bt);
     x64_call_lbl(b, rt->lbl_shutdown);
     x64_mov_imm32(b, X64_RDI, 1);
     emit_sys_exit(b);
@@ -281,7 +393,7 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_push(b, X64_RBP);
         x64_mov_rr(b, X64_RBP, X64_RSP);
         x64_sub_ri32(b, X64_RSP, 32);
-        /* size = (size + 15) & ~15; if (size == 0) size = 16; */
+        /* size = (size + 15) & ~15; if (size <= 0) size = 16; */
         x64_cmp_ri32(b, X64_RDI, 0);
         uint32_t l_nz = x64_new_label(b);
         x64_jcc_lbl(b, X64_CC_G, l_nz);
@@ -314,23 +426,44 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_cmp_ri32(b, X64_RAX, 0);
         x64_jcc_lbl(b, X64_CC_L, l_oom_unlock);
 
-        /* Link into g_large_head */
+        /* Link into g_large_head: [0]=next, [8]=map_size, [16]=req_size, [24]=AKLG */
         x64_lea_data(b, X64_RCX, BSS_LARGE_HEAD);
         x64_mov_mem_load(b, X64_RDX, X64_RCX, 0);
         x64_mov_mem_store(b, X64_RAX, 0, X64_RDX);
         x64_mov_rbp_load(b, X64_RDX, -16);
         x64_mov_mem_store(b, X64_RAX, 8, X64_RDX);
-        x64_mov_imm32(b, X64_RDX, 0x414B4C47); /* "AKLG" */
+        x64_mov_rbp_load(b, X64_RDX, -8);
+        x64_mov_mem_store(b, X64_RAX, 16, X64_RDX);
+        x64_mov_imm64(b, X64_RDX, 0x414B4C47); /* "AKLG" */
         x64_mov_mem_store(b, X64_RAX, 24, X64_RDX);
         x64_mov_mem_store(b, X64_RCX, 0, X64_RAX);
         x64_add_ri32(b, X64_RAX, 32);
         x64_mov_rbp_store(b, -24, X64_RAX);
+
+        /* Update memory stats for large alloc */
+        x64_lea_data(b, X64_RCX, BSS_ALLOC_COUNT);
+        x64_mov_mem_load(b, X64_RDX, X64_RCX, 0);
+        x64_add_ri32(b, X64_RDX, 1);
+        x64_mov_mem_store(b, X64_RCX, 0, X64_RDX);
+        x64_lea_data(b, X64_RCX, BSS_LIVE_BYTES);
+        x64_mov_mem_load(b, X64_RDX, X64_RCX, 0);
+        x64_mov_rbp_load(b, X64_RSI, -8);
+        x64_add_rr(b, X64_RDX, X64_RSI);
+        x64_mov_mem_store(b, X64_RCX, 0, X64_RDX);
+        x64_lea_data(b, X64_RCX, BSS_PEAK_BYTES);
+        x64_mov_mem_load(b, X64_RSI, X64_RCX, 0);
+        uint32_t l_lg_npk = x64_new_label(b);
+        x64_cmp_rr(b, X64_RDX, X64_RSI);
+        x64_jcc_lbl(b, X64_CC_LE, l_lg_npk);
+        x64_mov_mem_store(b, X64_RCX, 0, X64_RDX);
+        x64_bind_label(b, l_lg_npk);
+
         emit_spin_unlock(b, BSS_ALLOC_LOCK);
         x64_mov_rbp_load(b, X64_RAX, -24);
         x64_leave(b);
         x64_ret(b);
 
-        /* Small allocation from 64KB arena */
+        /* Small allocation from 64KB arena with 16-byte header [0]=size, [8]=AKSM */
         x64_bind_label(b, l_small);
         uint32_t l_new_arena = x64_new_label(b);
         x64_lea_data(b, X64_RCX, BSS_ARENA_HEAD);
@@ -338,9 +471,10 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_cmp_ri32(b, X64_RAX, 0);
         x64_jcc_lbl(b, X64_CC_E, l_new_arena);
         x64_mov_mem_load(b, X64_RDX, X64_RAX, 16); /* used */
-        x64_mov_rbp_load(b, X64_RSI, -8);          /* size */
+        x64_mov_rbp_load(b, X64_RSI, -8);          /* aligned size */
         x64_mov_rr(b, X64_R8, X64_RDX);
         x64_add_rr(b, X64_R8, X64_RSI);
+        x64_add_ri32(b, X64_R8, 16);               /* + 16B header */
         x64_mov_mem_load(b, X64_R9, X64_RAX, 8);   /* arena_size */
         x64_cmp_rr(b, X64_R8, X64_R9);
         x64_jcc_lbl(b, X64_CC_A, l_new_arena);
@@ -348,6 +482,10 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         /* Fits in current arena */
         x64_mov_mem_store(b, X64_RAX, 16, X64_R8);
         x64_add_rr(b, X64_RAX, X64_RDX);
+        x64_mov_mem_store(b, X64_RAX, 0, X64_RSI);
+        x64_mov_imm64(b, X64_RDX, 0x414B534D); /* "AKSM" */
+        x64_mov_mem_store(b, X64_RAX, 8, X64_RDX);
+        x64_add_ri32(b, X64_RAX, 16);
         x64_jmp_lbl(b, l_zero_ret);
 
         /* Allocate new 64KB arena */
@@ -369,12 +507,16 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_mov_mem_store(b, X64_RAX, 8, X64_RDX);
         x64_mov_rbp_load(b, X64_RSI, -8);
         x64_mov_rr(b, X64_RDX, X64_RSI);
-        x64_add_ri32(b, X64_RDX, 32);
+        x64_add_ri32(b, X64_RDX, 48); /* 32B arena hdr + 16B block hdr + size */
         x64_mov_mem_store(b, X64_RAX, 16, X64_RDX);
         x64_mov_mem_store(b, X64_RCX, 0, X64_RAX);
         x64_add_ri32(b, X64_RAX, 32);
+        x64_mov_mem_store(b, X64_RAX, 0, X64_RSI);
+        x64_mov_imm64(b, X64_RDX, 0x414B534D);
+        x64_mov_mem_store(b, X64_RAX, 8, X64_RDX);
+        x64_add_ri32(b, X64_RAX, 16);
 
-        /* Zero-initialize allocated bytes */
+        /* Zero-initialize allocated bytes and update memory stats */
         x64_bind_label(b, l_zero_ret);
         x64_mov_rbp_store(b, -24, X64_RAX);
         x64_mov_rbp_load(b, X64_RCX, -8);
@@ -391,6 +533,24 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_add_ri32(b, X64_RDX, 8);
         x64_jmp_lbl(b, l_zloop);
         x64_bind_label(b, l_zdone);
+
+        x64_lea_data(b, X64_RCX, BSS_ALLOC_COUNT);
+        x64_mov_mem_load(b, X64_RDX, X64_RCX, 0);
+        x64_add_ri32(b, X64_RDX, 1);
+        x64_mov_mem_store(b, X64_RCX, 0, X64_RDX);
+        x64_lea_data(b, X64_RCX, BSS_LIVE_BYTES);
+        x64_mov_mem_load(b, X64_RDX, X64_RCX, 0);
+        x64_mov_rbp_load(b, X64_RSI, -8);
+        x64_add_rr(b, X64_RDX, X64_RSI);
+        x64_mov_mem_store(b, X64_RCX, 0, X64_RDX);
+        x64_lea_data(b, X64_RCX, BSS_PEAK_BYTES);
+        x64_mov_mem_load(b, X64_RSI, X64_RCX, 0);
+        uint32_t l_sm_npk = x64_new_label(b);
+        x64_cmp_rr(b, X64_RDX, X64_RSI);
+        x64_jcc_lbl(b, X64_CC_LE, l_sm_npk);
+        x64_mov_mem_store(b, X64_RCX, 0, X64_RDX);
+        x64_bind_label(b, l_sm_npk);
+
         emit_spin_unlock(b, BSS_ALLOC_LOCK);
         x64_mov_rbp_load(b, X64_RAX, -24);
         x64_leave(b);
@@ -406,6 +566,8 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_bind_label(b, rt->lbl_free);
         uint32_t l_ret_fast = x64_new_label(b);
         uint32_t l_ret_unlock = x64_new_label(b);
+        uint32_t l_dbl_free = x64_new_label(b);
+        uint32_t l_chk_large = x64_new_label(b);
         x64_cmp_ri32(b, X64_RDI, 0);
         x64_jcc_lbl(b, X64_CC_E, l_ret_fast);
         x64_push(b, X64_RBP);
@@ -414,10 +576,57 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_mov_rbp_store(b, -8, X64_RDI);
         emit_spin_lock(b, BSS_ALLOC_LOCK);
         x64_mov_rbp_load(b, X64_RDI, -8);
-        /* Check large block magic at [rdi - 8] */
+
+        /* Check block magic at [rdi - 8] */
         x64_mov_mem_load(b, X64_RAX, X64_RDI, -8);
+        x64_cmp_ri32(b, X64_RAX, 0x44454144); /* "DEAD" */
+        x64_jcc_lbl(b, X64_CC_E, l_dbl_free);
+
+        x64_cmp_ri32(b, X64_RAX, 0x414B534D); /* "AKSM" small block */
+        x64_jcc_lbl(b, X64_CC_NE, l_chk_large);
+
+        /* Small block: poison magic, update free_count & live_bytes */
+        x64_mov_imm64(b, X64_RCX, 0x44454144);
+        x64_mov_mem_store(b, X64_RDI, -8, X64_RCX);
+        x64_mov_mem_load(b, X64_RSI, X64_RDI, -16);
+        x64_lea_data(b, X64_RCX, BSS_FREE_COUNT);
+        x64_mov_mem_load(b, X64_RDX, X64_RCX, 0);
+        x64_add_ri32(b, X64_RDX, 1);
+        x64_mov_mem_store(b, X64_RCX, 0, X64_RDX);
+        x64_lea_data(b, X64_RCX, BSS_LIVE_BYTES);
+        x64_mov_mem_load(b, X64_RDX, X64_RCX, 0);
+        x64_sub_rr(b, X64_RDX, X64_RSI);
+        uint32_t l_sm_pos = x64_new_label(b);
+        x64_cmp_ri32(b, X64_RDX, 0);
+        x64_jcc_lbl(b, X64_CC_GE, l_sm_pos);
+        x64_xor_rr32(b, X64_RDX, X64_RDX);
+        x64_bind_label(b, l_sm_pos);
+        x64_mov_mem_store(b, X64_RCX, 0, X64_RDX);
+        x64_jmp_lbl(b, l_ret_unlock);
+
+        /* Large block: check magic == "AKLG" */
+        x64_bind_label(b, l_chk_large);
         x64_cmp_ri32(b, X64_RAX, 0x414B4C47);
         x64_jcc_lbl(b, X64_CC_NE, l_ret_unlock);
+
+        /* Update stats and poison before unlink+munmap */
+        x64_mov_imm64(b, X64_RCX, 0x44454144);
+        x64_mov_mem_store(b, X64_RDI, -8, X64_RCX);
+        x64_mov_mem_load(b, X64_RSI, X64_RDI, -16);
+        x64_lea_data(b, X64_RCX, BSS_FREE_COUNT);
+        x64_mov_mem_load(b, X64_RDX, X64_RCX, 0);
+        x64_add_ri32(b, X64_RDX, 1);
+        x64_mov_mem_store(b, X64_RCX, 0, X64_RDX);
+        x64_lea_data(b, X64_RCX, BSS_LIVE_BYTES);
+        x64_mov_mem_load(b, X64_RDX, X64_RCX, 0);
+        x64_sub_rr(b, X64_RDX, X64_RSI);
+        uint32_t l_lg_pos = x64_new_label(b);
+        x64_cmp_ri32(b, X64_RDX, 0);
+        x64_jcc_lbl(b, X64_CC_GE, l_lg_pos);
+        x64_xor_rr32(b, X64_RDX, X64_RDX);
+        x64_bind_label(b, l_lg_pos);
+        x64_mov_mem_store(b, X64_RCX, 0, X64_RDX);
+
         /* Unlink from g_large_head */
         x64_sub_ri32(b, X64_RDI, 32); /* hdr */
         x64_lea_data(b, X64_RCX, BSS_LARGE_HEAD); /* prev_ptr_addr */
@@ -438,6 +647,16 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_bind_label(b, l_next);
         x64_mov_rr(b, X64_RCX, X64_RDX);
         x64_jmp_lbl(b, l_walk);
+
+        x64_bind_label(b, l_dbl_free);
+        emit_spin_unlock(b, BSS_ALLOC_LOCK);
+        x64_lea_rodata(b, X64_RAX, ro_dbl_free);
+        emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_call_lbl(b, rt->lbl_panic_bt);
+        x64_call_lbl(b, rt->lbl_shutdown);
+        x64_mov_imm32(b, X64_RDI, 1);
+        emit_sys_exit(b);
+
         x64_bind_label(b, l_ret_unlock);
         emit_spin_unlock(b, BSS_ALLOC_LOCK);
         x64_leave(b);
@@ -448,8 +667,88 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
     /* ---------------- aksum_rt_shutdown() ---------------- */
     {
         x64_bind_label(b, rt->lbl_shutdown);
+        x64_push(b, X64_RBP);
+        x64_mov_rr(b, X64_RBP, X64_RSP);
+        x64_sub_ri32(b, X64_RSP, 48);
         x64_push(b, X64_RBX);
         x64_push(b, X64_R12);
+
+        /* Snapshot memory counters before optional leak debug report */
+        x64_lea_data(b, X64_RAX, BSS_LIVE_BYTES);
+        x64_mov_mem_load(b, X64_RCX, X64_RAX, 0);
+        x64_mov_rbp_store(b, -8, X64_RCX);
+        uint32_t l_no_dbg = x64_new_label(b);
+        x64_cmp_ri32(b, X64_RCX, 0);
+        x64_jcc_lbl(b, X64_CC_LE, l_no_dbg);
+
+        x64_lea_data(b, X64_RAX, BSS_PEAK_BYTES);
+        x64_mov_mem_load(b, X64_RCX, X64_RAX, 0);
+        x64_mov_rbp_store(b, -16, X64_RCX);
+        x64_lea_data(b, X64_RAX, BSS_ALLOC_COUNT);
+        x64_mov_mem_load(b, X64_RCX, X64_RAX, 0);
+        x64_mov_rbp_store(b, -24, X64_RCX);
+        x64_lea_data(b, X64_RAX, BSS_FREE_COUNT);
+        x64_mov_mem_load(b, X64_RCX, X64_RAX, 0);
+        x64_mov_rbp_store(b, -32, X64_RCX);
+
+        /* Scan envp for "AKSUM_MEM_DEBUG=1\0" (18 bytes) */
+        x64_lea_data(b, X64_RAX, BSS_ENVP);
+        x64_mov_mem_load(b, X64_RBX, X64_RAX, 0);
+        x64_cmp_ri32(b, X64_RBX, 0);
+        x64_jcc_lbl(b, X64_CC_E, l_no_dbg);
+
+        uint32_t l_env_loop = x64_new_label(b);
+        uint32_t l_env_next = x64_new_label(b);
+        uint32_t l_env_cmp = x64_new_label(b);
+        uint32_t l_env_hit = x64_new_label(b);
+        x64_bind_label(b, l_env_loop);
+        x64_mov_mem_load(b, X64_RSI, X64_RBX, 0);
+        x64_cmp_ri32(b, X64_RSI, 0);
+        x64_jcc_lbl(b, X64_CC_E, l_no_dbg);
+        x64_lea_rodata(b, X64_RDI, ro_mem_dbg_env);
+        x64_xor_rr32(b, X64_RCX, X64_RCX);
+        x64_bind_label(b, l_env_cmp);
+        x64_cmp_ri32(b, X64_RCX, 18);
+        x64_jcc_lbl(b, X64_CC_GE, l_env_hit);
+        x64_mov_rr(b, X64_R8, X64_RSI);
+        x64_add_rr(b, X64_R8, X64_RCX);
+        x64_mov_mem8_load_z(b, X64_RAX, X64_R8);
+        x64_mov_rr(b, X64_R9, X64_RDI);
+        x64_add_rr(b, X64_R9, X64_RCX);
+        x64_mov_mem8_load_z(b, X64_RDX, X64_R9);
+        x64_cmp_rr(b, X64_RAX, X64_RDX);
+        x64_jcc_lbl(b, X64_CC_NE, l_env_next);
+        x64_add_ri32(b, X64_RCX, 1);
+        x64_jmp_lbl(b, l_env_cmp);
+        x64_bind_label(b, l_env_next);
+        x64_add_ri32(b, X64_RBX, 8);
+        x64_jmp_lbl(b, l_env_loop);
+
+        x64_bind_label(b, l_env_hit);
+        x64_lea_rodata(b, X64_RAX, ro_dbg_hdr);
+        emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_mov_rbp_load(b, X64_RDI, -8);
+        x64_call_lbl(b, rt->lbl_i64_to_str);
+        emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_lea_rodata(b, X64_RAX, ro_dbg_peak);
+        emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_mov_rbp_load(b, X64_RDI, -16);
+        x64_call_lbl(b, rt->lbl_i64_to_str);
+        emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_lea_rodata(b, X64_RAX, ro_dbg_allocs);
+        emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_mov_rbp_load(b, X64_RDI, -24);
+        x64_call_lbl(b, rt->lbl_i64_to_str);
+        emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_lea_rodata(b, X64_RAX, ro_dbg_frees);
+        emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_mov_rbp_load(b, X64_RDI, -32);
+        x64_call_lbl(b, rt->lbl_i64_to_str);
+        emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_lea_rodata(b, X64_RAX, ro_nl);
+        emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+
+        x64_bind_label(b, l_no_dbg);
         /* Unmap large blocks */
         x64_lea_data(b, X64_RAX, BSS_LARGE_HEAD);
         x64_mov_mem_load(b, X64_RBX, X64_RAX, 0);
@@ -488,8 +787,30 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
 
         x64_pop(b, X64_R12);
         x64_pop(b, X64_RBX);
+        x64_leave(b);
         x64_ret(b);
     }
+
+    /* ---------------- Memory Diagnostic Counter Getters ---------------- */
+    x64_bind_label(b, rt->lbl_mem_live_bytes);
+    x64_lea_data(b, X64_RCX, BSS_LIVE_BYTES);
+    x64_mov_mem_load(b, X64_RAX, X64_RCX, 0);
+    x64_ret(b);
+
+    x64_bind_label(b, rt->lbl_mem_peak_bytes);
+    x64_lea_data(b, X64_RCX, BSS_PEAK_BYTES);
+    x64_mov_mem_load(b, X64_RAX, X64_RCX, 0);
+    x64_ret(b);
+
+    x64_bind_label(b, rt->lbl_mem_alloc_count);
+    x64_lea_data(b, X64_RCX, BSS_ALLOC_COUNT);
+    x64_mov_mem_load(b, X64_RAX, X64_RCX, 0);
+    x64_ret(b);
+
+    x64_bind_label(b, rt->lbl_mem_free_count);
+    x64_lea_data(b, X64_RCX, BSS_FREE_COUNT);
+    x64_mov_mem_load(b, X64_RAX, X64_RCX, 0);
+    x64_ret(b);
 
     /* ---------------- Low-level OS/Memory/Float Intrinsics ---------------- */
     /* aksum_syscall6(nr, a1, a2, a3, a4, a5, a6) */
@@ -1137,6 +1458,7 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
         x64_lea_rodata(b, X64_RAX, ro_divz_3);
         emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_call_lbl(b, rt->lbl_panic_bt);
         x64_call_lbl(b, rt->lbl_shutdown);
         x64_mov_imm32(b, X64_RDI, 1);
         emit_sys_exit(b);
@@ -1311,6 +1633,7 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_bind_label(b, l_oob);
         x64_lea_rodata(b, X64_RAX, ro_str_oob);
         emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_call_lbl(b, rt->lbl_panic_bt);
         x64_call_lbl(b, rt->lbl_shutdown);
         x64_mov_imm32(b, X64_RDI, 1);
         emit_sys_exit(b);
@@ -1428,6 +1751,7 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_bind_label(b, l_oob);
         x64_lea_rodata(b, X64_RAX, ro_arr_oob);
         emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_call_lbl(b, rt->lbl_panic_bt);
         x64_call_lbl(b, rt->lbl_shutdown);
         x64_mov_imm32(b, X64_RDI, 1);
         emit_sys_exit(b);
@@ -1454,6 +1778,7 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_bind_label(b, l_oob);
         x64_lea_rodata(b, X64_RAX, ro_arr_oob);
         emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_call_lbl(b, rt->lbl_panic_bt);
         x64_call_lbl(b, rt->lbl_shutdown);
         x64_mov_imm32(b, X64_RDI, 1);
         emit_sys_exit(b);
@@ -1584,6 +1909,7 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_bind_label(b, l_oob);
         x64_lea_rodata(b, X64_RAX, ro_st_oob);
         emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_call_lbl(b, rt->lbl_panic_bt);
         x64_call_lbl(b, rt->lbl_shutdown);
         x64_mov_imm32(b, X64_RDI, 1);
         emit_sys_exit(b);
@@ -1604,6 +1930,7 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_bind_label(b, l_oob);
         x64_lea_rodata(b, X64_RAX, ro_st_oob);
         emit_write_fd_cstr(b, 2, X64_RAX, rt->lbl_str_byte_len);
+        x64_call_lbl(b, rt->lbl_panic_bt);
         x64_call_lbl(b, rt->lbl_shutdown);
         x64_mov_imm32(b, X64_RDI, 1);
         emit_sys_exit(b);
@@ -1959,6 +2286,10 @@ static const RTExportEntry g_rt_exports[] = {
     {"aksum_rt_atomic_store", offsetof(RTLabels, lbl_atomic_store)},
     {"aksum_rt_atomic_add", offsetof(RTLabels, lbl_atomic_add)},
     {"aksum_rt_atomic_cas", offsetof(RTLabels, lbl_atomic_cas)},
+    {"aksum_rt_mem_live_bytes", offsetof(RTLabels, lbl_mem_live_bytes)},
+    {"aksum_rt_mem_peak_bytes", offsetof(RTLabels, lbl_mem_peak_bytes)},
+    {"aksum_rt_mem_alloc_count", offsetof(RTLabels, lbl_mem_alloc_count)},
+    {"aksum_rt_mem_free_count", offsetof(RTLabels, lbl_mem_free_count)},
     {"aksum_rt_div_check", offsetof(RTLabels, lbl_div_check)},
     {"aksum_rt_print_i64", offsetof(RTLabels, lbl_print_i64)},
     {"aksum_rt_print_u64", offsetof(RTLabels, lbl_print_u64)},

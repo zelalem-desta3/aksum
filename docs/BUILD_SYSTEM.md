@@ -13,8 +13,9 @@ myapp/
   tests/
     basic_test.ak       # Discovered by `aksum test`
   .aksum/
-    cache/build.cache   # Incremental timestamp/profile cache
+    cache/build.cache   # Versioned (cache_v=2) SHA-256 + mtime incremental cache
     pkgs/<name>/        # Installed offline dependencies
+    keys/               # Package signing keys & trust store (trusted.db)
   target/
     debug/<name>        # Built with --debug / -O0
     release/<name>      # Built with --release / -O2 (default)
@@ -34,6 +35,7 @@ license = "MIT"
 [build]
 opt_level = 2
 target = "x86_64-linux"
+freestanding = false    # Set true for no-libc / _start freestanding binaries
 
 [test]
 dir = "tests"
@@ -42,6 +44,9 @@ dir = "tests"
 mathlib = { version = "1.0.0", path = "../mathlib/target/mathlib-1.0.0.akpkg", sha256 = "..." }
 ```
 
-## Incremental Build Cache
+## Incremental Build Cache (`cache_v=2`)
 
-`aksum build` records the entry path, output path, optimization level/size flags, and maximum mtime across `src/`, `aksum.toml`, and `.aksum/pkgs/` in `.aksum/cache/build.cache`. Re-running `aksum build` without edits prints `Up-to-date: ...` and skips recompilation. Pass `-f` / `--force` to force a full rebuild, or run `aksum clean` to purge `target/` and `.aksum/cache/`.
+`aksum build` stores a structured `cache_v=2` record in `.aksum/cache/build.cache` tracking:
+- Entry point, output path, optimization level/size flags, `freestanding` mode, and `AKSUM_VERSION_STR`.
+- Deterministic sorted SHA-256 digests (`hash` + `cfg_hash`) and max mtime across `entry`, `src/`, `aksum.toml`, `.aksum/pkgs/`, the active standard library (`--std-dir` / resolved `lib/std/`), and any `-I` import directories.
+- Corrupt, truncated, or mismatched cache files safely fall back to a clean rebuild. Pass `-f` / `--force` to bypass cache checks, or run `aksum clean` to purge `target/` and `.aksum/cache/`.

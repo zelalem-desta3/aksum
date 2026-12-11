@@ -13,6 +13,8 @@ typedef struct {
     size_t extra_dir_count;
 } ModuleSearchConfig;
 
+bool module_find_std_dir(const ModuleSearchConfig *cfg, char *out, size_t out_sz);
+
 ASTNode *module_load_program(const char *entry_path,
                              const ModuleSearchConfig *cfg,
                              DiagList *diags);

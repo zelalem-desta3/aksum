@@ -14,7 +14,7 @@ The AKSUM 2.1 self-hosting compiler lives in `tools/aksum_selfhost/` and compile
 | Parser & Module Loader | `tools/aksum_selfhost/src/parser.ak` | Recursive-descent parser (`struct`, `enum`, `trait`, `impl`, `match`, closures, `defer`, `sizeof`/`alignof`) + recursive DFS import resolver with cycle detection |
 | Semantic & Layout | `tools/aksum_selfhost/src/sema.ak` | `@repr(C)` / `@packed` size & alignment computation, field offset maps, enum tags, consts |
 | x86-64 Encoder & Runtime | `tools/aksum_selfhost/src/x64_rt.ak` | Native x86-64 machine-code encoder, label/fixup patcher, and embedded Linux syscall runtime (`_start`, 64 KiB mmap arena/large allocator, futex threads, atomics, SSE2 float helpers) |
-| Code Generator | `tools/aksum_selfhost/src/codegen.ak` | Direct stack-slot AST-to-x86-64 lowering (closures with `0x414B434C` dispatch, `defer`/RAII `Drop` cleanups, loops, casts, intrinsics) |
+| Code Generator | `tools/aksum_selfhost/src/codegen.ak` | Direct stack-slot AST-to-x86-64 lowering (closures `{fn_ptr, env_ptr}` + named-fn wrappers, globals in `.bss`, `defer`/RAII `Drop` cleanups, loops, casts, intrinsics) |
 | ELF64 Emitter | `tools/aksum_selfhost/src/elf64.ak` | `ET_EXEC` `EM_X86_64` ELF64 builder with strict `W^X` `PT_LOAD` segments (`.text`+`.rodata` `R E`, `.bss` `RW`) + `.symtab`/`.strtab`/`.shstrtab` |
 | CLI Driver | `tools/aksum_selfhost/src/main.ak` | `build`, `check`, `run`, `version` commands (`-o`, `--std-dir`, `-I`, `--`) |
 
@@ -38,11 +38,12 @@ sha256sum /tmp/aksum_stage1 /tmp/aksum_stage2 /tmp/aksum_stage3
 
 ### Verified Fixpoint Results (`x86_64-linux`)
 
-- `stage2` and `stage3` produce **bit-for-bit identical** ELF64 binaries (`sha256(stage2) == sha256(stage3) = d263bd5a6e4c7a86d008a3163b7aac9e2cd8a5689f92f98be6a5227c228c88ed`).
+- `stage2` and `stage3` produce **bit-for-bit identical** ELF64 binaries (`sha256(stage2) == sha256(stage3) = 729c66a85e5ec9221cdc9c92bb482e97390b4e45b8919d7167ca5568659d51f2`).
 - Verified `stage3` outputs via `file` and `readelf -h -S -l`:
   - `ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked`
   - Strict `W^X` `LOAD` segments: `R E` (`.text`, `.rodata`) and `RW` (`.bss`).
 - Verified `stage3` compiles and passes `tests/conformance_v21.ak` (`21/21` assertions) as well as representative showcase applications (`apps/01_task_cli`, `apps/02_file_util`, `apps/05_csv_proc`, `apps/06_concurrent`).
+- Verified `tools/aksum_selfhost/tests/selfhost_test.ak` (`6/6` assertions via `aksum test`).
 
 ## 4. Supported Scope & Known Limitations
 

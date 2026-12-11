@@ -101,6 +101,7 @@ static void manifest_init_defaults(AksumManifest *m) {
     m->license = ak_strdup("MIT");
     m->opt_level = 2;
     m->opt_size = false;
+    m->freestanding = false;
     m->target = ak_strdup("x86_64-linux");
     m->test_dir = ak_strdup("tests");
 }
@@ -185,6 +186,8 @@ bool manifest_load(const char *toml_path, AksumManifest *out, DiagList *diags) {
             } else if (strcmp(k, "target") == 0) {
                 free(out->target);
                 out->target = ak_strdup(v);
+            } else if (strcmp(k, "freestanding") == 0) {
+                out->freestanding = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0);
             }
         } else if (strcmp(section, "test") == 0) {
             if (strcmp(k, "dir") == 0) { free(out->test_dir); out->test_dir = ak_strdup(v); }
@@ -237,6 +240,7 @@ bool manifest_save(const char *toml_path, const AksumManifest *m, DiagList *diag
     if (m->opt_size) fprintf(f, "opt_level = \"s\"\n");
     else fprintf(f, "opt_level = %d\n", m->opt_level);
     fprintf(f, "target = \"%s\"\n", m->target ? m->target : "x86_64-linux");
+    if (m->freestanding) fprintf(f, "freestanding = true\n");
     fprintf(f, "\n[test]\n");
     fprintf(f, "dir = \"%s\"\n", m->test_dir ? m->test_dir : "tests");
     fprintf(f, "\n[dependencies]\n");
@@ -467,8 +471,14 @@ static long long max_mtime_recursive(const char *dir_path) {
 }
 
 static void hash_file_into(AksumSha256 *ctx, const char *path) {
+    if (!path || !path[0]) return;
     FILE *f = fopen(path, "rb");
-    if (!f) return;
+    if (!f) {
+        aksum_sha256_update(ctx, (const uint8_t *)"MISSING:", 8);
+        aksum_sha256_update(ctx, (const uint8_t *)path, strlen(path) + 1);
+        return;
+    }
+    aksum_sha256_update(ctx, (const uint8_t *)"FILE:", 5);
     aksum_sha256_update(ctx, (const uint8_t *)path, strlen(path) + 1);
     uint8_t buf[4096];
     size_t n;
@@ -478,11 +488,38 @@ static void hash_file_into(AksumSha256 *ctx, const char *path) {
     fclose(f);
 }
 
-static void hash_dir_recursive(AksumSha256 *ctx, const char *dir_path) {
+typedef struct {
+    char **paths;
+    size_t count;
+    size_t cap;
+} PathVec;
+
+static void path_vec_push(PathVec *pv, const char *p) {
+    if (pv->count == pv->cap) {
+        pv->cap = pv->cap == 0 ? 16 : pv->cap * 2;
+        pv->paths = (char **)ak_realloc(pv->paths, pv->cap * sizeof(char *));
+    }
+    pv->paths[pv->count++] = ak_strdup(p);
+}
+
+static void path_vec_free(PathVec *pv) {
+    for (size_t i = 0; i < pv->count; i++) free(pv->paths[i]);
+    free(pv->paths);
+    memset(pv, 0, sizeof(*pv));
+}
+
+static int cmp_path_ptr(const void *a, const void *b) {
+    const char *pa = *(const char *const *)a;
+    const char *pb = *(const char *const *)b;
+    return strcmp(pa, pb);
+}
+
+static void collect_paths_recursive(const char *dir_path, PathVec *pv) {
+    if (!dir_path || !dir_path[0]) return;
     struct stat st;
     if (stat(dir_path, &st) != 0) return;
     if (!S_ISDIR(st.st_mode)) {
-        hash_file_into(ctx, dir_path);
+        path_vec_push(pv, dir_path);
         return;
     }
     DIR *d = opendir(dir_path);
@@ -492,24 +529,26 @@ static void hash_dir_recursive(AksumSha256 *ctx, const char *dir_path) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         char sub[4096];
         snprintf(sub, sizeof(sub), "%s/%s", dir_path, de->d_name);
-        hash_dir_recursive(ctx, sub);
+        collect_paths_recursive(sub, pv);
     }
     closedir(d);
 }
 
-static void compute_project_input_sha256(const char *project_root, const char *entry_path, char out_hex[65]) {
-    AksumSha256 ctx;
-    aksum_sha256_init(&ctx);
-    hash_file_into(&ctx, entry_path);
-    char src_dir[4096], toml_p[4096], pkgs_dir[4096];
-    snprintf(src_dir, sizeof(src_dir), "%s/src", project_root);
-    snprintf(toml_p, sizeof(toml_p), "%s/aksum.toml", project_root);
-    snprintf(pkgs_dir, sizeof(pkgs_dir), "%s/.aksum/pkgs", project_root);
-    hash_dir_recursive(&ctx, src_dir);
-    hash_file_into(&ctx, toml_p);
-    hash_dir_recursive(&ctx, pkgs_dir);
+static void hash_dir_deterministic(AksumSha256 *ctx, const char *dir_path) {
+    PathVec pv = {0};
+    collect_paths_recursive(dir_path, &pv);
+    if (pv.count > 1) qsort(pv.paths, pv.count, sizeof(char *), cmp_path_ptr);
+    aksum_sha256_update(ctx, (const uint8_t *)"DIR:", 4);
+    aksum_sha256_update(ctx, (const uint8_t *)(dir_path ? dir_path : ""), dir_path ? strlen(dir_path) + 1 : 1);
+    for (size_t i = 0; i < pv.count; i++) {
+        hash_file_into(ctx, pv.paths[i]);
+    }
+    path_vec_free(&pv);
+}
+
+static void sha256_final_hex(AksumSha256 *ctx, char out_hex[65]) {
     uint8_t digest[32];
-    aksum_sha256_final(&ctx, digest);
+    aksum_sha256_final(ctx, digest);
     static const char hex[] = "0123456789abcdef";
     for (int i = 0; i < 32; i++) {
         out_hex[i * 2] = hex[(digest[i] >> 4) & 0xf];
@@ -518,11 +557,106 @@ static void compute_project_input_sha256(const char *project_root, const char *e
     out_hex[64] = '\0';
 }
 
-bool project_cache_is_fresh(const char *project_root,
-                            const char *entry_path,
-                            const char *output_path,
-                            int opt_level,
-                            bool opt_size) {
+static bool is_valid_hex64(const char *s) {
+    if (!s || strlen(s) != 64) return false;
+    for (int i = 0; i < 64; i++) {
+        if (!isxdigit((unsigned char)s[i])) return false;
+    }
+    return true;
+}
+
+static void resolve_cache_std_dir(const char *project_root, const ProjectCacheOpts *opts, char *out, size_t out_sz) {
+    out[0] = '\0';
+    ModuleSearchConfig mcfg = {0};
+    mcfg.project_root = project_root;
+    if (opts) {
+        mcfg.std_dir = opts->std_dir;
+        mcfg.extra_dirs = opts->extra_dirs;
+        mcfg.extra_dir_count = opts->extra_dir_count;
+    }
+    if (!module_find_std_dir(&mcfg, out, out_sz)) {
+        if (opts && opts->std_dir) snprintf(out, out_sz, "%s", opts->std_dir);
+    }
+}
+
+static void compute_project_cache_state(const char *project_root,
+                                        const char *entry_path,
+                                        const char *output_path,
+                                        const ProjectCacheOpts *opts,
+                                        char out_input_hex[65],
+                                        char out_cfg_hex[65],
+                                        long long *out_max_mtime) {
+    char std_dir[4096] = "";
+    resolve_cache_std_dir(project_root, opts, std_dir, sizeof(std_dir));
+
+    char src_dir[4096], toml_p[4096], pkgs_dir[4096];
+    snprintf(src_dir, sizeof(src_dir), "%s/src", project_root);
+    snprintf(toml_p, sizeof(toml_p), "%s/aksum.toml", project_root);
+    snprintf(pkgs_dir, sizeof(pkgs_dir), "%s/.aksum/pkgs", project_root);
+
+    AksumSha256 ictx;
+    aksum_sha256_init(&ictx);
+    hash_file_into(&ictx, entry_path);
+    hash_dir_deterministic(&ictx, src_dir);
+    hash_file_into(&ictx, toml_p);
+    hash_dir_deterministic(&ictx, pkgs_dir);
+    if (std_dir[0]) hash_dir_deterministic(&ictx, std_dir);
+    if (opts) {
+        for (size_t i = 0; i < opts->extra_dir_count; i++) {
+            if (opts->extra_dirs[i] && opts->extra_dirs[i][0]) {
+                hash_dir_deterministic(&ictx, opts->extra_dirs[i]);
+            }
+        }
+    }
+    sha256_final_hex(&ictx, out_input_hex);
+
+    const char *ver = (opts && opts->compiler_version && opts->compiler_version[0]) ? opts->compiler_version : "2.1.0";
+    AksumSha256 cctx;
+    aksum_sha256_init(&cctx);
+    char cfg_hdr[256];
+    snprintf(cfg_hdr, sizeof(cfg_hdr), "v2|opt=%d|sz=%d|fs=%d|",
+             opts ? opts->opt_level : 2,
+             (opts && opts->opt_size) ? 1 : 0,
+             (opts && opts->freestanding) ? 1 : 0);
+    aksum_sha256_update(&cctx, (const uint8_t *)cfg_hdr, strlen(cfg_hdr));
+    aksum_sha256_update(&cctx, (const uint8_t *)entry_path, strlen(entry_path) + 1);
+    aksum_sha256_update(&cctx, (const uint8_t *)output_path, strlen(output_path) + 1);
+    aksum_sha256_update(&cctx, (const uint8_t *)ver, strlen(ver) + 1);
+    aksum_sha256_update(&cctx, (const uint8_t *)std_dir, strlen(std_dir) + 1);
+    if (opts) {
+        for (size_t i = 0; i < opts->extra_dir_count; i++) {
+            const char *d = opts->extra_dirs[i] ? opts->extra_dirs[i] : "";
+            aksum_sha256_update(&cctx, (const uint8_t *)d, strlen(d) + 1);
+        }
+    }
+    sha256_final_hex(&cctx, out_cfg_hex);
+
+    long long best = max_mtime_recursive(entry_path);
+    long long m1 = max_mtime_recursive(src_dir);
+    long long m2 = max_mtime_recursive(toml_p);
+    long long m3 = max_mtime_recursive(pkgs_dir);
+    if (m1 > best) best = m1;
+    if (m2 > best) best = m2;
+    if (m3 > best) best = m3;
+    if (std_dir[0]) {
+        long long ms = max_mtime_recursive(std_dir);
+        if (ms > best) best = ms;
+    }
+    if (opts) {
+        for (size_t i = 0; i < opts->extra_dir_count; i++) {
+            if (opts->extra_dirs[i] && opts->extra_dirs[i][0]) {
+                long long me = max_mtime_recursive(opts->extra_dirs[i]);
+                if (me > best) best = me;
+            }
+        }
+    }
+    *out_max_mtime = best;
+}
+
+bool project_cache_is_fresh_ex(const char *project_root,
+                               const char *entry_path,
+                               const char *output_path,
+                               const ProjectCacheOpts *opts) {
     struct stat out_st;
     if (stat(output_path, &out_st) != 0 || !S_ISREG(out_st.st_mode)) return false;
 
@@ -530,38 +664,94 @@ bool project_cache_is_fresh(const char *project_root,
     snprintf(cache_path, sizeof(cache_path), "%s/.aksum/cache/build.cache", project_root);
     FILE *f = fopen(cache_path, "rb");
     if (!f) return false;
-    char cached_entry[4096] = "", cached_out[4096] = "", cached_hash[128] = "";
-    int cached_opt = -1, cached_sz = -1;
-    long long cached_mtime = 0;
-    int matched = fscanf(f, "entry=%4095[^\n]\nout=%4095[^\n]\nopt=%d\nsize=%d\nmtime=%lld\nhash=%127[^\n]\n",
-                         cached_entry, cached_out, &cached_opt, &cached_sz, &cached_mtime, cached_hash);
+
+    int cache_v = 0, cached_opt = -1, cached_sz = -1, cached_fs = -1;
+    long long cached_mtime = -1;
+    char cached_entry[4096] = "", cached_out[4096] = "", cached_ver[256] = "";
+    char cached_cfg[128] = "", cached_hash[128] = "";
+    unsigned mask = 0;
+
+    char line[4608];
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        if (len == 0) continue;
+        char *eq = strchr(line, '=');
+        if (!eq) { fclose(f); return false; }
+        *eq = '\0';
+        const char *k = line, *v = eq + 1;
+        if (strcmp(k, "cache_v") == 0) { cache_v = atoi(v); mask |= 1u; }
+        else if (strcmp(k, "entry") == 0) { snprintf(cached_entry, sizeof(cached_entry), "%s", v); mask |= 2u; }
+        else if (strcmp(k, "out") == 0) { snprintf(cached_out, sizeof(cached_out), "%s", v); mask |= 4u; }
+        else if (strcmp(k, "opt") == 0) { cached_opt = atoi(v); mask |= 8u; }
+        else if (strcmp(k, "size") == 0) { cached_sz = atoi(v); mask |= 16u; }
+        else if (strcmp(k, "freestanding") == 0) { cached_fs = atoi(v); mask |= 32u; }
+        else if (strcmp(k, "ver") == 0) { snprintf(cached_ver, sizeof(cached_ver), "%s", v); mask |= 64u; }
+        else if (strcmp(k, "mtime") == 0) { cached_mtime = strtoll(v, NULL, 10); mask |= 128u; }
+        else if (strcmp(k, "cfg_hash") == 0) { snprintf(cached_cfg, sizeof(cached_cfg), "%s", v); mask |= 256u; }
+        else if (strcmp(k, "hash") == 0) { snprintf(cached_hash, sizeof(cached_hash), "%s", v); mask |= 512u; }
+        else { fclose(f); return false; }
+    }
     fclose(f);
-    if (matched < 5) return false;
+
+    if (mask != 1023u || cache_v != 2) return false;
+    if (!is_valid_hex64(cached_cfg) || !is_valid_hex64(cached_hash)) return false;
+
+    const char *exp_ver = (opts && opts->compiler_version && opts->compiler_version[0]) ? opts->compiler_version : "2.1.0";
+    int exp_opt = opts ? opts->opt_level : 2;
+    int exp_sz = (opts && opts->opt_size) ? 1 : 0;
+    int exp_fs = (opts && opts->freestanding) ? 1 : 0;
+
     if (strcmp(cached_entry, entry_path) != 0 || strcmp(cached_out, output_path) != 0 ||
-        cached_opt != opt_level || cached_sz != (opt_size ? 1 : 0)) {
+        cached_opt != exp_opt || cached_sz != exp_sz || cached_fs != exp_fs ||
+        strcmp(cached_ver, exp_ver) != 0) {
         return false;
     }
 
-    if (matched >= 6 && cached_hash[0]) {
-        char cur_hash[65];
-        compute_project_input_sha256(project_root, entry_path, cur_hash);
-        if (strcmp(cur_hash, cached_hash) != 0) return false;
-    }
-
-    long long src_mtime = max_mtime_recursive(entry_path);
-    char src_dir[4096], toml_p[4096], pkgs_dir[4096];
-    snprintf(src_dir, sizeof(src_dir), "%s/src", project_root);
-    snprintf(toml_p, sizeof(toml_p), "%s/aksum.toml", project_root);
-    snprintf(pkgs_dir, sizeof(pkgs_dir), "%s/.aksum/pkgs", project_root);
-
-    long long m1 = max_mtime_recursive(src_dir);
-    long long m2 = max_mtime_recursive(toml_p);
-    long long m3 = max_mtime_recursive(pkgs_dir);
-    if (m1 > src_mtime) src_mtime = m1;
-    if (m2 > src_mtime) src_mtime = m2;
-    if (m3 > src_mtime) src_mtime = m3;
+    char cur_input[65], cur_cfg[65];
+    long long src_mtime = 0;
+    compute_project_cache_state(project_root, entry_path, output_path, opts, cur_input, cur_cfg, &src_mtime);
+    if (strcmp(cur_cfg, cached_cfg) != 0) return false;
+    if (strcmp(cur_input, cached_hash) != 0) return false;
 
     return src_mtime <= cached_mtime && (long long)out_st.st_mtime >= cached_mtime;
+}
+
+void project_cache_record_ex(const char *project_root,
+                             const char *entry_path,
+                             const char *output_path,
+                             const ProjectCacheOpts *opts) {
+    char cache_dir[4096], cache_path[4160];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/.aksum/cache", project_root);
+    project_mkdir_p(cache_dir);
+    snprintf(cache_path, sizeof(cache_path), "%s/build.cache", cache_dir);
+
+    char cur_input[65], cur_cfg[65];
+    long long src_mtime = 0;
+    compute_project_cache_state(project_root, entry_path, output_path, opts, cur_input, cur_cfg, &src_mtime);
+
+    const char *ver = (opts && opts->compiler_version && opts->compiler_version[0]) ? opts->compiler_version : "2.1.0";
+    FILE *f = fopen(cache_path, "wb");
+    if (!f) return;
+    fprintf(f,
+            "cache_v=2\nentry=%s\nout=%s\nopt=%d\nsize=%d\nfreestanding=%d\nver=%s\nmtime=%lld\ncfg_hash=%s\nhash=%s\n",
+            entry_path, output_path,
+            opts ? opts->opt_level : 2,
+            (opts && opts->opt_size) ? 1 : 0,
+            (opts && opts->freestanding) ? 1 : 0,
+            ver, src_mtime, cur_cfg, cur_input);
+    fclose(f);
+}
+
+bool project_cache_is_fresh(const char *project_root,
+                            const char *entry_path,
+                            const char *output_path,
+                            int opt_level,
+                            bool opt_size) {
+    ProjectCacheOpts opts = {0};
+    opts.opt_level = opt_level;
+    opts.opt_size = opt_size;
+    return project_cache_is_fresh_ex(project_root, entry_path, output_path, &opts);
 }
 
 void project_cache_record(const char *project_root,
@@ -569,32 +759,10 @@ void project_cache_record(const char *project_root,
                           const char *output_path,
                           int opt_level,
                           bool opt_size) {
-    char cache_dir[4096], cache_path[4160];
-    snprintf(cache_dir, sizeof(cache_dir), "%s/.aksum/cache", project_root);
-    project_mkdir_p(cache_dir);
-    snprintf(cache_path, sizeof(cache_path), "%s/build.cache", cache_dir);
-
-    long long src_mtime = max_mtime_recursive(entry_path);
-    char src_dir[4096], toml_p[4096], pkgs_dir[4096];
-    snprintf(src_dir, sizeof(src_dir), "%s/src", project_root);
-    snprintf(toml_p, sizeof(toml_p), "%s/aksum.toml", project_root);
-    snprintf(pkgs_dir, sizeof(pkgs_dir), "%s/.aksum/pkgs", project_root);
-
-    long long m1 = max_mtime_recursive(src_dir);
-    long long m2 = max_mtime_recursive(toml_p);
-    long long m3 = max_mtime_recursive(pkgs_dir);
-    if (m1 > src_mtime) src_mtime = m1;
-    if (m2 > src_mtime) src_mtime = m2;
-    if (m3 > src_mtime) src_mtime = m3;
-
-    char cur_hash[65];
-    compute_project_input_sha256(project_root, entry_path, cur_hash);
-
-    FILE *f = fopen(cache_path, "wb");
-    if (!f) return;
-    fprintf(f, "entry=%s\nout=%s\nopt=%d\nsize=%d\nmtime=%lld\nhash=%s\n",
-            entry_path, output_path, opt_level, opt_size ? 1 : 0, src_mtime, cur_hash);
-    fclose(f);
+    ProjectCacheOpts opts = {0};
+    opts.opt_level = opt_level;
+    opts.opt_size = opt_size;
+    project_cache_record_ex(project_root, entry_path, output_path, &opts);
 }
 
 static bool has_ak_ext(const char *name) {

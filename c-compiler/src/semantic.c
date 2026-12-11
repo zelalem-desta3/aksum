@@ -157,7 +157,11 @@ static bool is_builtin_func(const char *name, DataType *out_ret, int *out_min_ar
         if (out_max_args) *out_max_args = 1;
         return true;
     }
-    if (strcmp(name, "__ak_argc") == 0) {
+    if (strcmp(name, "__ak_argc") == 0 ||
+        strcmp(name, "__ak_mem_live_bytes") == 0 ||
+        strcmp(name, "__ak_mem_peak_bytes") == 0 ||
+        strcmp(name, "__ak_mem_alloc_count") == 0 ||
+        strcmp(name, "__ak_mem_free_count") == 0) {
         if (out_ret) *out_ret = TYPE_I64;
         if (out_min_args) *out_min_args = 0;
         if (out_max_args) *out_max_args = 0;

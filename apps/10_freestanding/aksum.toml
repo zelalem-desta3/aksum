@@ -8,6 +8,7 @@ license = "MIT"
 [build]
 opt_level = 2
 target = "x86_64-linux"
+freestanding = true
 
 [test]
 dir = "tests"

@@ -97,6 +97,54 @@ func condvar_free(cv: int): void {
     if (cv != 0) { __ak_free(cv); }
 }
 
+func sync_monotonic_ms(): int {
+    var ts = __ak_alloc(16);
+    __ak_syscall6(228, 1, ts, 0, 0, 0, 0);
+    var sec = __ak_mem_read64(ts, 0);
+    var nsec = __ak_mem_read64(ts, 8);
+    __ak_free(ts);
+    return sec * 1000 + nsec / 1000000;
+}
+
+/// Wait on condvar with a relative timeout in milliseconds.
+/// Returns true if woken before timeout, false on timeout (-ETIMEDOUT).
+func condvar_wait_timeout_ms(cv: int, mtx: int, timeout_ms: int): bool {
+    if (timeout_ms <= 0) {
+        return false;
+    }
+    var seq = __ak_atomic_load(cv);
+    var ts = __ak_alloc(16);
+    __ak_mem_write64(ts, 0, timeout_ms / 1000);
+    __ak_mem_write64(ts, 8, (timeout_ms % 1000) * 1000000);
+    mutex_unlock(mtx);
+    var rc = __ak_syscall6(202, cv, 0, seq, ts, 0, 0);
+    __ak_free(ts);
+    mutex_lock(mtx);
+    return rc != -110;
+}
+
+/// Cooperative atomic cancellation token.
+func cancel_token_new(): int {
+    var tok = __ak_alloc(8);
+    __ak_atomic_store(tok, 0);
+    return tok;
+}
+
+func cancel_token_cancel(tok: int): void {
+    if (tok != 0) {
+        __ak_atomic_store(tok, 1);
+    }
+}
+
+func cancel_token_is_cancelled(tok: int): bool {
+    if (tok == 0) { return false; }
+    return __ak_atomic_load(tok) != 0;
+}
+
+func cancel_token_free(tok: int): void {
+    if (tok != 0) { __ak_free(tok); }
+}
+
 /// Reader-writer lock:
 /// [0]=mutex, [8]=condvar, [16]=readers (>=0), [24]=writer_active (0/1)
 func rwlock_new(): int {
@@ -293,6 +341,79 @@ func chan_free(ch: int): void {
     condvar_free(__ak_mem_read64(ch, 56));
     condvar_free(__ak_mem_read64(ch, 64));
     __ak_free(ch);
+}
+
+/// Non-blocking bounded channel send. Returns true if enqueued, false if full or closed.
+func chan_try_send(ch: int, val: int): bool {
+    var mtx = __ak_mem_read64(ch, 48);
+    var cv_recv = __ak_mem_read64(ch, 64);
+    var cap = __ak_mem_read64(ch, 8);
+    var buf = __ak_mem_read64(ch, 0);
+    mutex_lock(mtx);
+    if (__ak_mem_read64(ch, 40) != 0 || __ak_mem_read64(ch, 32) >= cap) {
+        mutex_unlock(mtx);
+        return false;
+    }
+    var tail = __ak_mem_read64(ch, 24);
+    __ak_mem_write64(buf, tail * 8, val);
+    __ak_mem_write64(ch, 24, (tail + 1) % cap);
+    __ak_mem_write64(ch, 32, __ak_mem_read64(ch, 32) + 1);
+    condvar_signal(cv_recv);
+    mutex_unlock(mtx);
+    return true;
+}
+
+/// Non-blocking bounded channel receive. Writes received value to out_val_ptr and returns true,
+/// or returns false if empty.
+func chan_try_recv(ch: int, out_val_ptr: int): bool {
+    var mtx = __ak_mem_read64(ch, 48);
+    var cv_send = __ak_mem_read64(ch, 56);
+    var cap = __ak_mem_read64(ch, 8);
+    var buf = __ak_mem_read64(ch, 0);
+    mutex_lock(mtx);
+    if (__ak_mem_read64(ch, 32) == 0) {
+        mutex_unlock(mtx);
+        return false;
+    }
+    var head = __ak_mem_read64(ch, 16);
+    var val = __ak_mem_read64(buf, head * 8);
+    if (out_val_ptr != 0) { __ak_mem_write64(out_val_ptr, 0, val); }
+    __ak_mem_write64(ch, 16, (head + 1) % cap);
+    __ak_mem_write64(ch, 32, __ak_mem_read64(ch, 32) - 1);
+    condvar_signal(cv_send);
+    mutex_unlock(mtx);
+    return true;
+}
+
+/// Bounded channel receive with timeout in milliseconds.
+func chan_recv_timeout_ms(ch: int, timeout_ms: int, out_val_ptr: int): bool {
+    var mtx = __ak_mem_read64(ch, 48);
+    var cv_send = __ak_mem_read64(ch, 56);
+    var cv_recv = __ak_mem_read64(ch, 64);
+    var cap = __ak_mem_read64(ch, 8);
+    var buf = __ak_mem_read64(ch, 0);
+    var deadline = sync_monotonic_ms() + timeout_ms;
+    mutex_lock(mtx);
+    while (__ak_mem_read64(ch, 32) == 0 && __ak_mem_read64(ch, 40) == 0) {
+        var now = sync_monotonic_ms();
+        if (now >= deadline) {
+            mutex_unlock(mtx);
+            return false;
+        }
+        condvar_wait_timeout_ms(cv_recv, mtx, deadline - now);
+    }
+    if (__ak_mem_read64(ch, 32) == 0) {
+        mutex_unlock(mtx);
+        return false;
+    }
+    var head = __ak_mem_read64(ch, 16);
+    var val = __ak_mem_read64(buf, head * 8);
+    if (out_val_ptr != 0) { __ak_mem_write64(out_val_ptr, 0, val); }
+    __ak_mem_write64(ch, 16, (head + 1) % cap);
+    __ak_mem_write64(ch, 32, __ak_mem_read64(ch, 32) - 1);
+    condvar_signal(cv_send);
+    mutex_unlock(mtx);
+    return true;
 }
 
 /// ThreadPool job wrapper

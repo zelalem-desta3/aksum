@@ -165,3 +165,20 @@ func env_has(name: str): bool {
     __ak_free(buf);
     return exists;
 }
+
+func mem_live_bytes(): int {
+    return __ak_mem_live_bytes();
+}
+
+func mem_peak_bytes(): int {
+    return __ak_mem_peak_bytes();
+}
+
+func mem_alloc_count(): int {
+    return __ak_mem_alloc_count();
+}
+
+func mem_free_count(): int {
+    return __ak_mem_free_count();
+}
+

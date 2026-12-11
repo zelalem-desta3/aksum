@@ -65,6 +65,7 @@ typedef struct {
     char *name;
     int32_t rbp_off;
     uint32_t fn_index;
+    uint32_t type_id;
 } DbgVarRec;
 
 typedef struct {
@@ -162,12 +163,14 @@ static bool load_elf_debug_info(const char *exe_path, DbgInfo *out) {
 
     const char *strtab = "";
     size_t strtab_sz = 0;
-    if (sh_str && sh_str->sh_offset + sh_str->sh_size <= (uint64_t)fsz) {
+    if (sh_str && sh_str->sh_offset <= (uint64_t)fsz &&
+        sh_str->sh_size <= (uint64_t)fsz - sh_str->sh_offset) {
         strtab = (const char *)(buf + sh_str->sh_offset);
         strtab_sz = (size_t)sh_str->sh_size;
     }
 
-    if (sh_sym && sh_sym->sh_offset + sh_sym->sh_size <= (uint64_t)fsz) {
+    if (sh_sym && sh_sym->sh_offset <= (uint64_t)fsz &&
+        sh_sym->sh_size <= (uint64_t)fsz - sh_sym->sh_offset) {
         size_t n = (size_t)(sh_sym->sh_size / sizeof(DbgSymRaw));
         const DbgSymRaw *syms = (const DbgSymRaw *)(buf + sh_sym->sh_offset);
         out->funcs = (DbgFuncSym *)ak_calloc(n + 1, sizeof(DbgFuncSym));
@@ -181,14 +184,16 @@ static bool load_elf_debug_info(const char *exe_path, DbgInfo *out) {
         }
     }
 
-    if (sh_dbg && sh_dbg->sh_size >= 12 && sh_dbg->sh_offset + sh_dbg->sh_size <= (uint64_t)fsz) {
+    if (sh_dbg && sh_dbg->sh_size >= 12 &&
+        sh_dbg->sh_offset <= (uint64_t)fsz &&
+        sh_dbg->sh_size <= (uint64_t)fsz - sh_dbg->sh_offset) {
         const uint8_t *p = buf + sh_dbg->sh_offset;
         if (memcmp(p, "AKDB", 4) == 0) {
             uint32_t lcnt = 0, vcnt = 0;
             memcpy(&lcnt, p + 4, 4);
             memcpy(&vcnt, p + 8, 4);
-            size_t need = 12 + (size_t)lcnt * 20 + (size_t)vcnt * 16;
-            if (need <= (size_t)sh_dbg->sh_size) {
+            uint64_t need = 12ULL + (uint64_t)lcnt * 20ULL + (uint64_t)vcnt * 16ULL;
+            if (need <= sh_dbg->sh_size) {
                 const uint8_t *lp = p + 12;
                 out->lines = lcnt > 0 ? (DbgLineRec *)ak_malloc((size_t)lcnt * sizeof(DbgLineRec)) : NULL;
                 out->line_count = lcnt;
@@ -206,6 +211,7 @@ static bool load_elf_debug_info(const char *exe_path, DbgInfo *out) {
                     memcpy(&noff, vp + i * 16 + 0, 4);
                     memcpy(&out->vars[i].rbp_off, vp + i * 16 + 4, 4);
                     memcpy(&out->vars[i].fn_index, vp + i * 16 + 8, 4);
+                    memcpy(&out->vars[i].type_id, vp + i * 16 + 12, 4);
                     const char *vname = noff < strtab_sz ? (strtab + noff) : "?";
                     out->vars[i].name = ak_strdup(vname);
                 }
@@ -218,10 +224,22 @@ static bool load_elf_debug_info(const char *exe_path, DbgInfo *out) {
 }
 
 static const DbgLineRec *find_line_for_addr(const DbgInfo *d, uint64_t addr) {
+    uint64_t fn_lo = 0, fn_hi = UINT64_MAX;
+    bool have_fn = false;
+    for (size_t i = 0; i < d->func_count; i++) {
+        uint64_t lo = d->funcs[i].vaddr;
+        uint64_t hi = d->funcs[i].size > 0 ? lo + d->funcs[i].size : lo + 4096;
+        if (addr >= lo && addr < hi && (!have_fn || lo >= fn_lo)) {
+            fn_lo = lo;
+            fn_hi = hi;
+            have_fn = true;
+        }
+    }
     const DbgLineRec *best = NULL;
     for (size_t i = 0; i < d->line_count; i++) {
-        if (d->lines[i].vaddr <= addr) {
-            if (!best || d->lines[i].vaddr > best->vaddr) best = &d->lines[i];
+        uint64_t la = d->lines[i].vaddr;
+        if (la <= addr && (!have_fn || (la >= fn_lo && la < fn_hi))) {
+            if (!best || la > best->vaddr) best = &d->lines[i];
         }
     }
     return best;
@@ -248,6 +266,19 @@ static uint64_t find_addr_for_line(const DbgInfo *d, uint32_t line) {
     return 0;
 }
 
+static uint64_t post_prologue_addr(const DbgInfo *d, const DbgFuncSym *fn) {
+    uint64_t lo = fn->vaddr;
+    uint64_t hi = fn->size > 0 ? lo + fn->size : lo + 4096;
+    uint64_t best = 0;
+    for (size_t i = 0; i < d->line_count; i++) {
+        uint64_t a = d->lines[i].vaddr;
+        if (a >= lo && a < hi) {
+            if (best == 0 || a < best) best = a;
+        }
+    }
+    return best != 0 ? best : lo;
+}
+
 static uint64_t find_addr_for_func(const DbgInfo *d, const char *name) {
     char fn_mangled[512];
     snprintf(fn_mangled, sizeof(fn_mangled), "aksum_fn_%s", name);
@@ -258,15 +289,77 @@ static uint64_t find_addr_for_func(const DbgInfo *d, const char *name) {
         u_pos += 2;
     }
     for (size_t i = 0; i < d->func_count; i++) {
-        if (strcmp(d->funcs[i].name, name) == 0) return d->funcs[i].vaddr;
-        if (strcmp(d->funcs[i].name, fn_mangled) == 0) return d->funcs[i].vaddr;
-        if (strcmp(d->funcs[i].name, u_mangled) == 0) return d->funcs[i].vaddr;
-        if ((strcmp(name, "main") == 0 || strcmp(name, "ዋና") == 0) &&
-            strcmp(d->funcs[i].name, "aksum_entry") == 0) {
-            return d->funcs[i].vaddr;
+        if (strcmp(d->funcs[i].name, name) == 0 ||
+            strcmp(d->funcs[i].name, fn_mangled) == 0 ||
+            strcmp(d->funcs[i].name, u_mangled) == 0 ||
+            ((strcmp(name, "main") == 0 || strcmp(name, "ዋና") == 0) &&
+             strcmp(d->funcs[i].name, "aksum_entry") == 0)) {
+            return post_prologue_addr(d, &d->funcs[i]);
         }
     }
     return 0;
+}
+
+static bool read_x64_reg(const struct user_regs_struct *regs, uint8_t reg_id, long *out_val) {
+    switch (reg_id) {
+        case 0: *out_val = (long)regs->rax; return true;
+        case 1: *out_val = (long)regs->rcx; return true;
+        case 2: *out_val = (long)regs->rdx; return true;
+        case 3: *out_val = (long)regs->rbx; return true;
+        case 4: *out_val = (long)regs->rsp; return true;
+        case 5: *out_val = (long)regs->rbp; return true;
+        case 6: *out_val = (long)regs->rsi; return true;
+        case 7: *out_val = (long)regs->rdi; return true;
+        case 8: *out_val = (long)regs->r8; return true;
+        case 9: *out_val = (long)regs->r9; return true;
+        case 10: *out_val = (long)regs->r10; return true;
+        case 11: *out_val = (long)regs->r11; return true;
+        case 12: *out_val = (long)regs->r12; return true;
+        case 13: *out_val = (long)regs->r13; return true;
+        case 14: *out_val = (long)regs->r14; return true;
+        case 15: *out_val = (long)regs->r15; return true;
+        default: return false;
+    }
+}
+
+static bool write_x64_reg(struct user_regs_struct *regs, uint8_t reg_id, long val) {
+    switch (reg_id) {
+        case 0: regs->rax = (unsigned long long)val; return true;
+        case 1: regs->rcx = (unsigned long long)val; return true;
+        case 2: regs->rdx = (unsigned long long)val; return true;
+        case 3: regs->rbx = (unsigned long long)val; return true;
+        case 4: regs->rsp = (unsigned long long)val; return true;
+        case 5: regs->rbp = (unsigned long long)val; return true;
+        case 6: regs->rsi = (unsigned long long)val; return true;
+        case 7: regs->rdi = (unsigned long long)val; return true;
+        case 8: regs->r8  = (unsigned long long)val; return true;
+        case 9: regs->r9  = (unsigned long long)val; return true;
+        case 10: regs->r10 = (unsigned long long)val; return true;
+        case 11: regs->r11 = (unsigned long long)val; return true;
+        case 12: regs->r12 = (unsigned long long)val; return true;
+        case 13: regs->r13 = (unsigned long long)val; return true;
+        case 14: regs->r14 = (unsigned long long)val; return true;
+        case 15: regs->r15 = (unsigned long long)val; return true;
+        default: return false;
+    }
+}
+
+static bool read_var_record(pid_t pid, const struct user_regs_struct *regs,
+                            const DbgVarRec *vr, uint64_t *out_addr, long *out_val) {
+    if ((vr->type_id & 0x100u) != 0) {
+        long val = 0;
+        if (!read_x64_reg(regs, (uint8_t)(vr->type_id & 0xFFu), &val)) return false;
+        if (out_addr) *out_addr = 0;
+        if (out_val) *out_val = val;
+        return true;
+    }
+    uint64_t addr = regs->rbp + (uint64_t)(int64_t)vr->rbp_off;
+    errno = 0;
+    long val = ptrace(PTRACE_PEEKDATA, pid, (void *)(uintptr_t)addr, NULL);
+    if (errno != 0) return false;
+    if (out_addr) *out_addr = addr;
+    if (out_val) *out_val = val;
+    return true;
 }
 
 static bool find_var_addr_in_frame(const DbgInfo *d, pid_t pid, const char *var_name,
@@ -277,13 +370,7 @@ static bool find_var_addr_in_frame(const DbgInfo *d, pid_t pid, const char *var_
     if (!lr) return false;
     for (size_t i = 0; i < d->var_count; i++) {
         if (d->vars[i].fn_index == lr->fn_index && strcmp(d->vars[i].name, var_name) == 0) {
-            uint64_t addr = regs.rbp + (uint64_t)(int64_t)d->vars[i].rbp_off;
-            errno = 0;
-            long val = ptrace(PTRACE_PEEKDATA, pid, (void *)(uintptr_t)addr, NULL);
-            if (errno != 0) return false;
-            if (out_addr) *out_addr = addr;
-            if (out_val) *out_val = val;
-            return true;
+            return read_var_record(pid, &regs, &d->vars[i], out_addr, out_val);
         }
     }
     return false;
@@ -366,21 +453,26 @@ int debug_cmd(int argc, char **argv) {
         fprintf(stderr, "Usage: aksum debug <executable> [-- <args...>]\n");
         return 1;
     }
-    const char *exe = argv[2];
-    DbgInfo dbg;
-    if (!load_elf_debug_info(exe, &dbg)) {
-        fprintf(stderr, "aksum debug error: '%s' is not a valid ELF64 executable\n", exe);
-        return 1;
-    }
-
+    const char *exe = NULL;
     int prog_argc = 0;
     char *const *prog_argv = NULL;
-    for (int i = 3; i < argc; i++) {
+    for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--") == 0) {
             prog_argc = argc - (i + 1);
             prog_argv = &argv[i + 1];
             break;
+        } else if (!exe) {
+            exe = argv[i];
         }
+    }
+    if (!exe) {
+        fprintf(stderr, "Usage: aksum debug <executable> [-- <args...>]\n");
+        return 1;
+    }
+    DbgInfo dbg;
+    if (!load_elf_debug_info(exe, &dbg)) {
+        fprintf(stderr, "aksum debug error: '%s' is not a valid ELF64 executable\n", exe);
+        return 1;
     }
 
     pid_t pid = fork();
@@ -531,9 +623,30 @@ int debug_cmd(int argc, char **argv) {
             char vname[64] = "";
             long long new_val = 0;
             if (sscanf(s + 4, "%63s = %lld", vname, &new_val) == 2) {
-                uint64_t addr = 0;
-                if (find_var_addr_in_frame(&dbg, pid, vname, &addr, NULL)) {
-                    ptrace(PTRACE_POKEDATA, pid, (void *)(uintptr_t)addr, (void *)(uintptr_t)new_val);
+                struct user_regs_struct regs;
+                bool updated = false;
+                if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0) {
+                    const DbgLineRec *lr = find_line_for_addr(&dbg, regs.rip);
+                    if (lr) {
+                        for (size_t i = 0; i < dbg.var_count; i++) {
+                            if (dbg.vars[i].fn_index == lr->fn_index && strcmp(dbg.vars[i].name, vname) == 0) {
+                                if ((dbg.vars[i].type_id & 0x100u) != 0) {
+                                    if (write_x64_reg(&regs, (uint8_t)(dbg.vars[i].type_id & 0xFFu), (long)new_val) &&
+                                        ptrace(PTRACE_SETREGS, pid, NULL, &regs) == 0) {
+                                        updated = true;
+                                    }
+                                } else {
+                                    uint64_t addr = regs.rbp + (uint64_t)(int64_t)dbg.vars[i].rbp_off;
+                                    if (ptrace(PTRACE_POKEDATA, pid, (void *)(uintptr_t)addr, (void *)(uintptr_t)new_val) == 0) {
+                                        updated = true;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (updated) {
                     printf("Updated %s = %lld\n", vname, new_val);
                 } else {
                     printf("Variable '%s' not found in current frame.\n", vname);
@@ -608,10 +721,8 @@ int debug_cmd(int argc, char **argv) {
                 } else {
                     for (size_t i = 0; i < dbg.var_count; i++) {
                         if (dbg.vars[i].fn_index == lr->fn_index) {
-                            uint64_t addr = regs.rbp + (uint64_t)(int64_t)dbg.vars[i].rbp_off;
-                            errno = 0;
-                            long val = ptrace(PTRACE_PEEKDATA, pid, (void *)(uintptr_t)addr, NULL);
-                            if (errno == 0) {
+                            long val = 0;
+                            if (read_var_record(pid, &regs, &dbg.vars[i], NULL, &val)) {
                                 printf("  %s = %ld (0x%lx)\n", dbg.vars[i].name, val, (unsigned long)val);
                             }
                         }
@@ -745,28 +856,45 @@ static int cmp_prof_bucket(const void *a, const void *b) {
 }
 
 int prof_cmd(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "Usage: aksum prof <executable> [--freq <hz>] [--out <file.prof>] [-- <args...>]\n");
-        return 1;
-    }
-    const char *exe = argv[2];
+    const char *exe = NULL;
     int freq_hz = 1000;
     const char *out_prof = NULL;
     int prog_argc = 0;
     char *const *prog_argv = NULL;
 
-    for (int i = 3; i < argc; i++) {
+    for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--") == 0) {
             prog_argc = argc - (i + 1);
             prog_argv = &argv[i + 1];
             break;
-        } else if (strcmp(argv[i], "--freq") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--freq") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Usage: aksum prof <executable> [--freq <hz>] [--out <file.prof>] [-- <args...>]\n");
+                return 1;
+            }
             freq_hz = atoi(argv[++i]);
             if (freq_hz < 50) freq_hz = 50;
             if (freq_hz > 10000) freq_hz = 10000;
-        } else if ((strcmp(argv[i], "--out") == 0 || strcmp(argv[i], "-o") == 0) && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--out") == 0 || strcmp(argv[i], "-o") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Usage: aksum prof <executable> [--freq <hz>] [--out <file.prof>] [-- <args...>]\n");
+                return 1;
+            }
             out_prof = argv[++i];
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "aksum prof error: unknown option '%s'\n", argv[i]);
+            return 1;
+        } else if (!exe) {
+            exe = argv[i];
+        } else {
+            fprintf(stderr, "aksum prof error: unexpected argument '%s'\n", argv[i]);
+            return 1;
         }
+    }
+
+    if (!exe) {
+        fprintf(stderr, "Usage: aksum prof <executable> [--freq <hz>] [--out <file.prof>] [-- <args...>]\n");
+        return 1;
     }
 
     DbgInfo dbg;

@@ -1,5 +1,10 @@
+cache_v=2
 entry=src/main.ak
 out=target/release/fileutil
 opt=2
 size=0
-mtime=1796887968
+freestanding=0
+ver=aksum 2.1.0 (AKSUM Native 2.0 C11 standalone compiler, target x86_64-linux ELF64)
+mtime=1796987876
+cfg_hash=3500e541507b9a7f5af866bd38089319ff666682a2d512630c49b572f72e6f01
+hash=89841ee80504e0ccd6c2d0000e8216d6cef9635da8b3f43c840335623d46bf66

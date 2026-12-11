@@ -50,6 +50,7 @@ static void print_usage(void) {
     printf("  --shared                         Emit shared library (.so, ET_DYN)\n");
     printf("  --lib                            Emit static archive library (.a)\n");
     printf("  --freestanding                   No AKSUM runtime startup or libc linkage\n");
+    printf("  --target <triple>                Target triple (supported: x86_64-linux)\n");
     printf("  --soname <name>                  Set DT_SONAME for shared library\n");
     printf("  --emit-header <file.h>           Emit C header for @export / @repr(C) decls\n");
     printf("  -l<lib>                          Link shared library (e.g. -lc, -lm, -ldl)\n");
@@ -127,6 +128,7 @@ typedef struct {
     bool offline;
     int jobs;
     const char *std_dir;
+    const char *target;
     const char *soname;
     const char *emit_header_path;
     const char *extra_dirs[32];
@@ -138,6 +140,22 @@ typedef struct {
     const char *extra_inputs[64];
     size_t extra_input_count;
 } CompileFlags;
+
+static bool validate_supported_target(const char *t) {
+    if (!t || !t[0]) return true;
+    if (strcmp(t, "x86_64-linux") == 0 ||
+        strcmp(t, "x86_64-unknown-linux-gnu") == 0 ||
+        strcmp(t, "x86_64-linux-gnu") == 0 ||
+        strcmp(t, "x86_64") == 0) {
+        return true;
+    }
+    fprintf(stderr,
+            "error [target]: Unsupported target '%s'. "
+            "AKSUM 2.1 currently implements native code generation and ELF64 linking only for x86_64-linux "
+            "(other architectures such as aarch64/riscv64 are not yet implemented).\n",
+            t);
+    return false;
+}
 
 static void infer_project_root(const char *input_path, char *out_root, size_t out_sz) {
     snprintf(out_root, out_sz, ".");
@@ -533,6 +551,15 @@ static int cmd_project_build_or_run(const char *output_path,
         flags->opt_level = m.opt_level;
         flags->opt_size = m.opt_size;
     }
+    const char *eff_target = (flags->target && flags->target[0]) ? flags->target : m.target;
+    if (!validate_supported_target(eff_target)) {
+        manifest_free(&m);
+        diag_list_free(&diags);
+        return 1;
+    }
+    if (m.freestanding) {
+        flags->freestanding = true;
+    }
 
     const char *entry = (m.entry && m.entry[0]) ? m.entry : "src/main.ak";
     const char *profile = (flags->opt_level == 0) ? "debug" : "release";
@@ -550,12 +577,21 @@ static int cmd_project_build_or_run(const char *output_path,
         snprintf(exe_path, sizeof(exe_path), "%s/%s", out_dir, (m.name && m.name[0]) ? m.name : "app");
     }
 
+    ProjectCacheOpts copts = {0};
+    copts.opt_level = flags->opt_level;
+    copts.opt_size = flags->opt_size;
+    copts.freestanding = flags->freestanding;
+    copts.compiler_version = AKSUM_VERSION_STR;
+    copts.std_dir = flags->std_dir;
+    copts.extra_dirs = flags->extra_dirs;
+    copts.extra_dir_count = flags->extra_dir_count;
+
     bool custom_output_kind = flags->emit_obj || flags->emit_shared || flags->emit_static_lib ||
-                              flags->freestanding || flags->extra_input_count > 0 ||
+                              flags->extra_input_count > 0 ||
                               flags->shared_lib_count > 0 || flags->emit_header_path != NULL;
     bool need_diag_emit = flags->emit_ir || flags->emit_asm || flags->dump_tokens || flags->dump_ast;
     bool fresh = !flags->force_rebuild && !need_diag_emit && !custom_output_kind &&
-                 project_cache_is_fresh(".", entry, exe_path, flags->opt_level, flags->opt_size);
+                 project_cache_is_fresh_ex(".", entry, exe_path, &copts);
 
     if (fresh) {
         if (!run_after_build) {
@@ -584,7 +620,7 @@ static int cmd_project_build_or_run(const char *output_path,
             return 1;
         }
         if (!custom_output_kind) {
-            project_cache_record(".", entry, exe_path, flags->opt_level, flags->opt_size);
+            project_cache_record_ex(".", entry, exe_path, &copts);
         }
         if (!run_after_build) {
             printf("Built %s (%s, -O%s)\n", exe_path, profile,
@@ -858,6 +894,15 @@ static bool parse_common_flag(int argc, char **argv, int *i_ptr, CompileFlags *f
         *i_ptr = i;
         return true;
     }
+    if (strcmp(a, "--target") == 0 && i + 1 < argc) {
+        flags->target = argv[++i];
+        *i_ptr = i;
+        return true;
+    }
+    if (strncmp(a, "--target=", 9) == 0 && a[9]) {
+        flags->target = a + 9;
+        return true;
+    }
     return false;
 }
 
@@ -916,19 +961,31 @@ int main(int argc, char **argv) {
         return debug_cmd(argc, argv);
     }
     if (strcmp(cmd, "prof") == 0) {
-        if (argc >= 3 && is_ak_source(argv[2])) {
+        int src_idx = -1;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--") == 0) break;
+            if (strcmp(argv[i], "--freq") == 0 || strcmp(argv[i], "--out") == 0 || strcmp(argv[i], "-o") == 0) {
+                i++;
+                continue;
+            }
+            if (argv[i][0] != '-') {
+                src_idx = i;
+                break;
+            }
+        }
+        if (src_idx >= 2 && is_ak_source(argv[src_idx])) {
             CompileFlags pflags = {.opt_level = 2};
             DiagList pdiags;
             diag_list_init(&pdiags);
             char tmp_dir[256] = {0};
             if (!toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &pdiags)) {
-                diag_print_all(&pdiags, argv[2]);
+                diag_print_all(&pdiags, argv[src_idx]);
                 diag_list_free(&pdiags);
                 return 1;
             }
             char tmp_exe[512];
             snprintf(tmp_exe, sizeof(tmp_exe), "%s/prof_bin", tmp_dir);
-            int brc = cmd_build_or_run(argv[0], argv[2], tmp_exe, &pflags, false, 0, NULL);
+            int brc = cmd_build_or_run(argv[0], argv[src_idx], tmp_exe, &pflags, false, 0, NULL);
             if (brc != 0) {
                 const char *cl[] = {tmp_exe};
                 toolchain_cleanup_temp_dir(tmp_dir, cl, 1);
@@ -937,7 +994,7 @@ int main(int argc, char **argv) {
             }
             char **pargv = (char **)ak_malloc((size_t)(argc + 1) * sizeof(char *));
             for (int k = 0; k < argc; k++) pargv[k] = argv[k];
-            pargv[2] = tmp_exe;
+            pargv[src_idx] = tmp_exe;
             pargv[argc] = NULL;
             int prc = prof_cmd(argc, pargv);
             free(pargv);
@@ -969,6 +1026,7 @@ int main(int argc, char **argv) {
             }
             if (!target) target = argv[i];
         }
+        if (!validate_supported_target(flags.target)) return 1;
         if (!target && file_exists_here("aksum.toml")) {
             AksumManifest m;
             if (manifest_load("aksum.toml", &m, NULL) && m.workspace_count > 0) {
@@ -1003,6 +1061,7 @@ int main(int argc, char **argv) {
             }
             if (!file) file = argv[i];
         }
+        if (!validate_supported_target(flags.target)) return 1;
         if (!file && file_exists_here("aksum.toml")) {
             AksumManifest m;
             if (manifest_load("aksum.toml", &m, NULL)) {
@@ -1095,6 +1154,7 @@ int main(int argc, char **argv) {
                 break;
             }
         }
+        if (!validate_supported_target(flags.target)) return 1;
 
         if (!input_path) {
             if (file_exists_here("aksum.toml")) {

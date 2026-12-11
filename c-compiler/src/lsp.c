@@ -17,8 +17,9 @@ typedef struct {
     char *text;
 } LspDoc;
 
-static LspDoc g_docs[32];
+static LspDoc *g_docs = NULL;
 static size_t g_doc_count = 0;
+static size_t g_doc_cap = 0;
 
 static void lsp_set_doc(const char *uri, const char *text) {
     for (size_t i = 0; i < g_doc_count; i++) {
@@ -28,10 +29,28 @@ static void lsp_set_doc(const char *uri, const char *text) {
             return;
         }
     }
-    if (g_doc_count < 32) {
-        g_docs[g_doc_count].uri = ak_strdup(uri);
-        g_docs[g_doc_count].text = ak_strdup(text);
-        g_doc_count++;
+    if (g_doc_count == g_doc_cap) {
+        size_t nc = g_doc_cap == 0 ? 32 : g_doc_cap * 2;
+        g_docs = (LspDoc *)ak_realloc(g_docs, nc * sizeof(LspDoc));
+        g_doc_cap = nc;
+    }
+    g_docs[g_doc_count].uri = ak_strdup(uri);
+    g_docs[g_doc_count].text = ak_strdup(text);
+    g_doc_count++;
+}
+
+static void lsp_close_doc(const char *uri) {
+    if (!uri) return;
+    for (size_t i = 0; i < g_doc_count; i++) {
+        if (strcmp(g_docs[i].uri, uri) == 0) {
+            free(g_docs[i].uri);
+            free(g_docs[i].text);
+            for (size_t j = i + 1; j < g_doc_count; j++) {
+                g_docs[j - 1] = g_docs[j];
+            }
+            g_doc_count--;
+            return;
+        }
     }
 }
 
@@ -66,66 +85,65 @@ static char *json_escape_str(const char *s) {
     return out;
 }
 
-static const char *find_json_field_in(const char *scope, const char *key, char *out_buf, size_t out_sz) {
-    if (!scope) return NULL;
-    char pat[128];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(scope, pat);
-    if (!p) return NULL;
-    p += strlen(pat);
-    while (*p && (*p == ' ' || *p == ':' || *p == '\t')) p++;
-    if (*p == '"') {
-        p++;
-        size_t wi = 0;
-        while (*p && *p != '"' && wi + 1 < out_sz) {
-            if (*p == '\\' && p[1]) {
-                p++;
-                if (*p == 'n') out_buf[wi++] = '\n';
-                else if (*p == 'r') out_buf[wi++] = '\r';
-                else if (*p == 't') out_buf[wi++] = '\t';
-                else out_buf[wi++] = *p;
-                p++;
-            } else {
-                out_buf[wi++] = *p++;
-            }
-        }
-        out_buf[wi] = '\0';
-        return out_buf;
-    }
-    size_t wi = 0;
-    while (*p && *p != ',' && *p != '}' && !isspace((unsigned char)*p) && wi + 1 < out_sz) {
-        out_buf[wi++] = *p++;
-    }
-    out_buf[wi] = '\0';
-    return out_buf;
+static const char *skip_json_ws(const char *p) {
+    while (p && *p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
 }
 
-static const char *find_json_field(const char *json, const char *key, char *out_buf, size_t out_sz) {
-    return find_json_field_in(json, key, out_buf, out_sz);
-}
-
-static bool find_json_position(const char *json, size_t *out_line, size_t *out_char) {
-    const char *pos = strstr(json, "\"position\"");
-    if (!pos) pos = json;
-    char lbuf[32] = "", cbuf[32] = "";
-    if (!find_json_field_in(pos, "line", lbuf, sizeof(lbuf))) return false;
-    if (!find_json_field_in(pos, "character", cbuf, sizeof(cbuf))) return false;
-    *out_line = (size_t)strtoul(lbuf, NULL, 10);
-    *out_char = (size_t)strtoul(cbuf, NULL, 10);
-    return true;
-}
-
-static char *find_json_text_alloc(const char *json) {
-    const char *p = strstr(json, "\"text\"");
-    if (!p) return NULL;
-    p += 6;
-    while (*p && (*p == ' ' || *p == ':' || *p == '\t')) p++;
-    if (*p != '"') return NULL;
+static const char *skip_json_string(const char *p) {
+    if (!p || *p != '"') return p;
     p++;
-    size_t cap = strlen(p) + 16, wi = 0;
-    char *out = (char *)ak_malloc(cap);
-    while (*p && *p != '"') {
+    while (*p) {
         if (*p == '\\' && p[1]) {
+            p += 2;
+        } else if (*p == '"') {
+            return p + 1;
+        } else {
+            p++;
+        }
+    }
+    return p;
+}
+
+static const char *skip_json_value(const char *p) {
+    p = skip_json_ws(p);
+    if (!p || !*p) return p;
+    if (*p == '"') return skip_json_string(p);
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        while (*p) {
+            if (*p == '"') {
+                p = skip_json_string(p);
+                continue;
+            }
+            if (*p == '{' || *p == '[') depth++;
+            else if (*p == '}' || *p == ']') {
+                depth--;
+                if (depth == 0) return p + 1;
+            }
+            p++;
+        }
+        return p;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p)) p++;
+    return p;
+}
+
+static char *decode_json_string_alloc(const char *p, size_t max_out) {
+    if (!p || *p != '"') return NULL;
+    p++;
+    const char *end = p;
+    while (*end) {
+        if (*end == '\\' && end[1]) end += 2;
+        else if (*end == '"') break;
+        else end++;
+    }
+    size_t raw_len = (size_t)(end - p);
+    size_t cap = (max_out > 0 && raw_len + 1 > max_out) ? max_out : (raw_len + 1);
+    char *out = (char *)ak_malloc(cap);
+    size_t wi = 0;
+    while (p < end && wi + 1 < cap) {
+        if (*p == '\\' && p + 1 < end) {
             p++;
             if (*p == 'n') out[wi++] = '\n';
             else if (*p == 'r') out[wi++] = '\r';
@@ -138,6 +156,93 @@ static char *find_json_text_alloc(const char *json) {
     }
     out[wi] = '\0';
     return out;
+}
+
+static bool json_obj_find_val_ptr(const char *obj, const char *key, const char **out_val, bool recursive) {
+    const char *p = skip_json_ws(obj);
+    if (!p || *p != '{') return false;
+    p++;
+    while (*p) {
+        p = skip_json_ws(p);
+        if (!*p || *p == '}') return false;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') return false;
+        char *k = decode_json_string_alloc(p, 256);
+        p = skip_json_string(p);
+        p = skip_json_ws(p);
+        if (*p != ':') { free(k); return false; }
+        p = skip_json_ws(p + 1);
+        if (k && strcmp(k, key) == 0) {
+            free(k);
+            *out_val = p;
+            return true;
+        }
+        free(k);
+        if (recursive && (*p == '{' || *p == '[')) {
+            if (*p == '{' && json_obj_find_val_ptr(p, key, out_val, true)) return true;
+            if (*p == '[') {
+                const char *ap = skip_json_ws(p + 1);
+                while (*ap && *ap != ']') {
+                    if (*ap == '{' && json_obj_find_val_ptr(ap, key, out_val, true)) return true;
+                    ap = skip_json_value(ap);
+                    ap = skip_json_ws(ap);
+                    if (*ap == ',') ap++;
+                }
+            }
+        }
+        p = skip_json_value(p);
+    }
+    return false;
+}
+
+static const char *find_top_level_json_raw(const char *json, const char *key, char *out_buf, size_t out_sz) {
+    const char *val = NULL;
+    if (!json_obj_find_val_ptr(json, key, &val, false)) return NULL;
+    const char *end = skip_json_value(val);
+    size_t len = (size_t)(end - val);
+    if (len == 0 || len >= out_sz) return NULL;
+    memcpy(out_buf, val, len);
+    out_buf[len] = '\0';
+    return out_buf;
+}
+
+static const char *find_json_field_in(const char *scope, const char *key, char *out_buf, size_t out_sz, bool recursive) {
+    const char *val = NULL;
+    if (!json_obj_find_val_ptr(scope, key, &val, recursive)) return NULL;
+    if (*val == '"') {
+        char *dec = decode_json_string_alloc(val, out_sz);
+        if (!dec) return NULL;
+        snprintf(out_buf, out_sz, "%s", dec);
+        free(dec);
+        return out_buf;
+    }
+    const char *end = skip_json_value(val);
+    size_t len = (size_t)(end - val);
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out_buf, val, len);
+    out_buf[len] = '\0';
+    return out_buf;
+}
+
+static const char *find_json_field(const char *json, const char *key, char *out_buf, size_t out_sz) {
+    return find_json_field_in(json, key, out_buf, out_sz, true);
+}
+
+static bool find_json_position(const char *json, size_t *out_line, size_t *out_char) {
+    const char *pos = NULL;
+    if (!json_obj_find_val_ptr(json, "position", &pos, true)) pos = json;
+    char lbuf[32] = "", cbuf[32] = "";
+    if (!find_json_field_in(pos, "line", lbuf, sizeof(lbuf), true)) return false;
+    if (!find_json_field_in(pos, "character", cbuf, sizeof(cbuf), true)) return false;
+    *out_line = (size_t)strtoul(lbuf, NULL, 10);
+    *out_char = (size_t)strtoul(cbuf, NULL, 10);
+    return true;
+}
+
+static char *find_json_text_alloc(const char *json) {
+    const char *val = NULL;
+    if (!json_obj_find_val_ptr(json, "text", &val, true)) return NULL;
+    return decode_json_string_alloc(val, 0);
 }
 
 static size_t utf8_cp_len(const char *s) {
@@ -496,15 +601,24 @@ int lsp_cmd(void) {
                 content_len = atol(line + 15);
             }
         }
-        if (content_len <= 0) break;
+        if (content_len <= 0 || content_len > (16L * 1024L * 1024L)) break;
 
         char *body = (char *)ak_malloc((size_t)content_len + 1);
-        size_t got = fread(body, 1, (size_t)content_len, stdin);
+        size_t got = 0;
+        while (got < (size_t)content_len) {
+            size_t n = fread(body + got, 1, (size_t)content_len - got, stdin);
+            if (n == 0) break;
+            got += n;
+        }
+        if (got != (size_t)content_len) {
+            free(body);
+            break;
+        }
         body[got] = '\0';
 
-        char id_buf[64] = "", method[128] = "", uri[1024] = "";
-        bool has_id = (find_json_field(body, "id", id_buf, sizeof(id_buf)) != NULL);
-        find_json_field(body, "method", method, sizeof(method));
+        char id_buf[128] = "", method[128] = "", uri[1024] = "";
+        bool has_id = (find_top_level_json_raw(body, "id", id_buf, sizeof(id_buf)) != NULL);
+        find_json_field_in(body, "method", method, sizeof(method), false);
         find_json_field(body, "uri", uri, sizeof(uri));
 
         if (strcmp(method, "initialize") == 0) {
@@ -520,7 +634,7 @@ int lsp_cmd(void) {
                 "\"renameProvider\":true,"
                 "\"documentFormattingProvider\":true,"
                 "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]},\"full\":true}"
-                "},\"serverInfo\":{\"name\":\"aksum-lsp\",\"version\":\"2.0.0\"}}}",
+                "},\"serverInfo\":{\"name\":\"aksum-lsp\",\"version\":\"2.1.0\"}}}",
                 has_id ? id_buf : "null");
             lsp_send_raw(resp);
         } else if (strcmp(method, "shutdown") == 0) {
@@ -529,6 +643,8 @@ int lsp_cmd(void) {
             lsp_send_raw(resp);
         } else if (strcmp(method, "exit") == 0) {
             running = false;
+        } else if (strcmp(method, "textDocument/didClose") == 0) {
+            if (uri[0]) lsp_close_doc(uri);
         } else if (strcmp(method, "textDocument/didOpen") == 0 ||
                    strcmp(method, "textDocument/didChange") == 0) {
             char *txt = find_json_text_alloc(body);
@@ -852,6 +968,9 @@ int lsp_cmd(void) {
         free(g_docs[i].uri);
         free(g_docs[i].text);
     }
+    free(g_docs);
+    g_docs = NULL;
     g_doc_count = 0;
+    g_doc_cap = 0;
     return 0;
 }

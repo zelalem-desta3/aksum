@@ -581,10 +581,11 @@ static bool emit_ir_module_code(const IRModule *mod, X64Buf *code, const uint32_
                 dbg_var_cap = dbg_var_cap == 0 ? 32 : dbg_var_cap * 2;
                 dbg_vars = (Elf64DbgVar *)ak_realloc(dbg_vars, dbg_var_cap * sizeof(Elf64DbgVar));
             }
-            dbg_vars[dbg_var_count].name = fn->local_names[l];
+            int preg = (plan.vreg_reg && l < plan.total_vregs) ? plan.vreg_reg[l] : -1;
+            dbg_vars[dbg_var_count].name = (fn->local_names && fn->local_names[l]) ? fn->local_names[l] : "";
             dbg_vars[dbg_var_count].rbp_offset = -8 * (l + 1);
             dbg_vars[dbg_var_count].fn_index = (uint32_t)f;
-            dbg_vars[dbg_var_count].type_id = 0;
+            dbg_vars[dbg_var_count].type_id = (preg >= 0) ? (0x100u | (uint32_t)preg) : 0u;
             dbg_var_count++;
         }
 

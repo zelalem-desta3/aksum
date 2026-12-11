@@ -1936,6 +1936,18 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
             } else if (strcmp(c, "__ak_atomic_cas") == 0) {
                 rt_target = "aksum_rt_atomic_cas";
                 ret_ty = IR_TY_I64;
+            } else if (strcmp(c, "__ak_mem_live_bytes") == 0) {
+                rt_target = "aksum_rt_mem_live_bytes";
+                ret_ty = IR_TY_I64;
+            } else if (strcmp(c, "__ak_mem_peak_bytes") == 0) {
+                rt_target = "aksum_rt_mem_peak_bytes";
+                ret_ty = IR_TY_I64;
+            } else if (strcmp(c, "__ak_mem_alloc_count") == 0) {
+                rt_target = "aksum_rt_mem_alloc_count";
+                ret_ty = IR_TY_I64;
+            } else if (strcmp(c, "__ak_mem_free_count") == 0) {
+                rt_target = "aksum_rt_mem_free_count";
+                ret_ty = IR_TY_I64;
             }
 
             if (n->as.call.is_async_call) {
