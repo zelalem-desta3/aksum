@@ -1,0 +1,15 @@
+[package]
+name = "gui_app"
+version = "2.0.0"
+entry = "src/main.ak"
+description = "AKSUM 2.0 native TUI dashboard + X11 window binding app"
+license = "MIT"
+
+[build]
+opt_level = 2
+target = "x86_64-linux"
+
+[test]
+dir = "tests"
+
+[dependencies]

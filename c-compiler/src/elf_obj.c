@@ -6,6 +6,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool elf_range_ok(uint64_t off, uint64_t sz, size_t total_len) {
+    return off <= (uint64_t)total_len && sz <= (uint64_t)total_len - off;
+}
+
+static bool elf_mul_ok(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0 && b > UINT64_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
 typedef struct {
     uint8_t  e_ident[16];
     uint16_t e_type;
@@ -384,27 +394,40 @@ bool elf_obj_write_rel(const char *path, const ElfObj *obj, DiagList *diags) {
 
 bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
                           ElfObj *out, DiagList *diags) {
+    const char *orig_name = origin ? origin : "<mem>";
     if (!buf || len < sizeof(RawEhdr64)) {
         diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
-                 "Object '%s' is truncated or invalid ELF", origin ? origin : "<mem>");
+                 "Object '%s' is truncated or invalid ELF", orig_name);
+        return false;
+    }
+    if (len > AK_MAX_ELF_FILE_SIZE) {
+        diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                 "Object '%s' exceeds maximum ELF size (%u bytes)", orig_name, AK_MAX_ELF_FILE_SIZE);
         return false;
     }
     RawEhdr64 eh;
     memcpy(&eh, buf, sizeof(eh));
     if (memcmp(eh.e_ident, "\x7F""ELF", 4) != 0 || eh.e_ident[4] != 2 || eh.e_ident[5] != 1) {
         diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
-                 "Object '%s' is not 64-bit little-endian ELF", origin ? origin : "<mem>");
+                 "Object '%s' is not 64-bit little-endian ELF", orig_name);
         return false;
     }
     if (eh.e_type != AK_ET_REL || eh.e_machine != AK_EM_X86_64) {
         diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
-                 "Object '%s' is not an x86-64 ET_REL relocatable object", origin ? origin : "<mem>");
+                 "Object '%s' is not an x86-64 ET_REL relocatable object", orig_name);
         return false;
     }
-    if (eh.e_shoff == 0 || eh.e_shnum == 0 || eh.e_shentsize < sizeof(RawShdr64) ||
-        eh.e_shoff + (uint64_t)eh.e_shnum * eh.e_shentsize > len) {
+    if (eh.e_ehsize < sizeof(RawEhdr64) || eh.e_shoff == 0 || eh.e_shnum == 0 ||
+        eh.e_shnum > AK_MAX_ELF_SECTIONS || eh.e_shentsize < sizeof(RawShdr64)) {
         diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
-                 "Object '%s' has out-of-bounds section header table", origin ? origin : "<mem>");
+                 "Object '%s' has invalid ELF header / section counts", orig_name);
+        return false;
+    }
+    uint64_t shtab_sz = 0;
+    if (!elf_mul_ok((uint64_t)eh.e_shnum, (uint64_t)eh.e_shentsize, &shtab_sz) ||
+        !elf_range_ok(eh.e_shoff, shtab_sz, len)) {
+        diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                 "Object '%s' has out-of-bounds section header table", orig_name);
         return false;
     }
 
@@ -415,8 +438,14 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
 
     const char *shstr = "";
     size_t shstr_sz = 0;
-    if (eh.e_shstrndx < eh.e_shnum &&
-        shdrs[eh.e_shstrndx].sh_offset + shdrs[eh.e_shstrndx].sh_size <= len) {
+    if (eh.e_shstrndx != 0) {
+        if (eh.e_shstrndx >= eh.e_shnum ||
+            !elf_range_ok(shdrs[eh.e_shstrndx].sh_offset, shdrs[eh.e_shstrndx].sh_size, len)) {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Object '%s' has out-of-bounds .shstrtab", orig_name);
+            free(shdrs);
+            return false;
+        }
         shstr = (const char *)(buf + shdrs[eh.e_shstrndx].sh_offset);
         shstr_sz = (size_t)shdrs[eh.e_shstrndx].sh_size;
     }
@@ -427,7 +456,11 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
     int symtab_sh = -1;
     for (uint16_t i = 1; i < eh.e_shnum; i++) {
         const RawShdr64 *sh = &shdrs[i];
-        const char *sname = (sh->sh_name < shstr_sz) ? (shstr + sh->sh_name) : "";
+        const char *sname = "";
+        if (sh->sh_name < shstr_sz &&
+            memchr(shstr + sh->sh_name, '\0', shstr_sz - sh->sh_name) != NULL) {
+            sname = shstr + sh->sh_name;
+        }
         if (sh->sh_type == AK_SHT_SYMTAB) {
             symtab_sh = (int)i;
             continue;
@@ -435,8 +468,9 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
         if (sh->sh_type == AK_SHT_STRTAB || sh->sh_type == AK_SHT_RELA || sh->sh_type == AK_SHT_NULL) {
             continue;
         }
-        if (sh->sh_type != AK_SHT_NOBITS && sh->sh_size > 0 &&
-            sh->sh_offset + sh->sh_size > len) {
+        if (sh->sh_size > AK_MAX_ELF_FILE_SIZE ||
+            (sh->sh_type != AK_SHT_NOBITS && sh->sh_size > 0 &&
+             !elf_range_ok(sh->sh_offset, sh->sh_size, len))) {
             diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
                      "Object '%s' section '%s' out of bounds", out->origin, sname);
             free(sec_map);
@@ -454,7 +488,8 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
     size_t raw_sym_cnt = 0;
     if (symtab_sh >= 0) {
         const RawShdr64 *sh_sym = &shdrs[symtab_sh];
-        if (sh_sym->sh_offset + sh_sym->sh_size > len || sh_sym->sh_entsize < sizeof(RawSym64)) {
+        if (sh_sym->sh_entsize < sizeof(RawSym64) ||
+            !elf_range_ok(sh_sym->sh_offset, sh_sym->sh_size, len)) {
             diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
                      "Object '%s' invalid .symtab", out->origin);
             free(sec_map);
@@ -462,23 +497,61 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
             elf_obj_free(out);
             return false;
         }
+        raw_sym_cnt = (size_t)(sh_sym->sh_size / sh_sym->sh_entsize);
+        if (raw_sym_cnt > AK_MAX_ELF_SYMS) {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Object '%s' symbol count (%zu) exceeds limit", out->origin, raw_sym_cnt);
+            free(sec_map);
+            free(shdrs);
+            elf_obj_free(out);
+            return false;
+        }
         const char *strtab = "";
         size_t strtab_sz = 0;
-        if (sh_sym->sh_link < eh.e_shnum &&
-            shdrs[sh_sym->sh_link].sh_offset + shdrs[sh_sym->sh_link].sh_size <= len) {
-            strtab = (const char *)(buf + shdrs[sh_sym->sh_link].sh_offset);
-            strtab_sz = (size_t)shdrs[sh_sym->sh_link].sh_size;
+        if (sh_sym->sh_link >= eh.e_shnum ||
+            !elf_range_ok(shdrs[sh_sym->sh_link].sh_offset, shdrs[sh_sym->sh_link].sh_size, len)) {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Object '%s' invalid .symtab string table link", out->origin);
+            free(sec_map);
+            free(shdrs);
+            elf_obj_free(out);
+            return false;
         }
-        raw_sym_cnt = (size_t)(sh_sym->sh_size / sh_sym->sh_entsize);
+        strtab = (const char *)(buf + shdrs[sh_sym->sh_link].sh_offset);
+        strtab_sz = (size_t)shdrs[sh_sym->sh_link].sh_size;
+
         sym_map = (uint32_t *)ak_calloc(raw_sym_cnt + 1, sizeof(uint32_t));
         for (size_t i = 1; i < raw_sym_cnt; i++) {
             RawSym64 rs;
             memcpy(&rs, buf + sh_sym->sh_offset + i * sh_sym->sh_entsize, sizeof(rs));
-            const char *nm = (rs.st_name < strtab_sz) ? (strtab + rs.st_name) : "";
+            const char *nm = "";
+            if (rs.st_name != 0) {
+                if (rs.st_name >= strtab_sz ||
+                    memchr(strtab + rs.st_name, '\0', strtab_sz - rs.st_name) == NULL) {
+                    diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                             "Object '%s' has out-of-bounds symbol name", out->origin);
+                    free(sym_map);
+                    free(sec_map);
+                    free(shdrs);
+                    elf_obj_free(out);
+                    return false;
+                }
+                nm = strtab + rs.st_name;
+            }
             uint8_t bind = (uint8_t)(rs.st_info >> 4);
             uint8_t stype = (uint8_t)(rs.st_info & 0xFu);
             uint16_t mapped_sec = rs.st_shndx;
-            if (rs.st_shndx != AK_SHN_UNDEF && rs.st_shndx < eh.e_shnum) {
+            if (rs.st_shndx != AK_SHN_UNDEF && rs.st_shndx != AK_SHN_ABS && rs.st_shndx != AK_SHN_COMMON) {
+                if (rs.st_shndx >= eh.e_shnum || sec_map[rs.st_shndx] == 0) {
+                    diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                             "Object '%s' symbol '%s' references invalid section %u",
+                             out->origin, nm, rs.st_shndx);
+                    free(sym_map);
+                    free(sec_map);
+                    free(shdrs);
+                    elf_obj_free(out);
+                    return false;
+                }
                 mapped_sec = sec_map[rs.st_shndx];
             }
             if (stype == AK_STT_SECTION && (!nm || !nm[0]) && mapped_sec > 0 && mapped_sec < out->sec_count) {
@@ -488,20 +561,42 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
         }
     }
 
+    size_t total_relas = 0;
     for (uint16_t i = 1; i < eh.e_shnum; i++) {
         const RawShdr64 *sh = &shdrs[i];
         if (sh->sh_type != AK_SHT_RELA) continue;
-        if (sh->sh_info >= eh.e_shnum || sec_map[sh->sh_info] == 0) continue;
-        if (sh->sh_offset + sh->sh_size > len || sh->sh_entsize < sizeof(RawRela64)) continue;
+        if (sh->sh_entsize < sizeof(RawRela64) ||
+            !elf_range_ok(sh->sh_offset, sh->sh_size, len)) {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Object '%s' has out-of-bounds RELA table", out->origin);
+            free(sym_map); free(sec_map); free(shdrs); elf_obj_free(out);
+            return false;
+        }
+        if (sh->sh_info >= eh.e_shnum || sec_map[sh->sh_info] == 0) {
+            continue;
+        }
         uint16_t target_sec = sec_map[sh->sh_info];
         size_t nrel = (size_t)(sh->sh_size / sh->sh_entsize);
+        if (nrel > AK_MAX_ELF_RELAS || total_relas > AK_MAX_ELF_RELAS - nrel) {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Object '%s' relocation count exceeds limit", out->origin);
+            free(sym_map); free(sec_map); free(shdrs); elf_obj_free(out);
+            return false;
+        }
+        total_relas += nrel;
         for (size_t k = 0; k < nrel; k++) {
             RawRela64 rr;
             memcpy(&rr, buf + sh->sh_offset + k * sh->sh_entsize, sizeof(rr));
             uint32_t raw_si = (uint32_t)(rr.r_info >> 32);
             uint32_t rtype = (uint32_t)(rr.r_info & 0xFFFFFFFFu);
-            uint32_t mapped_si = (sym_map && raw_si < raw_sym_cnt) ? sym_map[raw_si] : 0;
-            elf_obj_add_rela(out, target_sec, rr.r_offset, mapped_si, rtype, rr.r_addend);
+            if (raw_si >= raw_sym_cnt || !sym_map) {
+                diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                         "Object '%s' relocation references out-of-bounds symbol %u",
+                         out->origin, raw_si);
+                free(sym_map); free(sec_map); free(shdrs); elf_obj_free(out);
+                return false;
+            }
+            elf_obj_add_rela(out, target_sec, rr.r_offset, sym_map[raw_si], rtype, rr.r_addend);
         }
     }
 
@@ -520,9 +615,10 @@ bool elf_obj_read_rel_file(const char *path, ElfObj *out, DiagList *diags) {
     }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
-    if (sz <= 0) {
+    if (sz <= 0 || (uint64_t)sz > AK_MAX_ELF_FILE_SIZE) {
         fclose(f);
-        diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0, "Empty or invalid object '%s'", path);
+        diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                 "Empty or oversized object '%s'", path);
         return false;
     }
     rewind(f);
@@ -546,7 +642,7 @@ static bool read_file_bytes(const char *path, uint8_t **out_buf, size_t *out_sz)
     if (!f) return false;
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
-    if (sz < 0) { fclose(f); return false; }
+    if (sz < 0 || (uint64_t)sz > AK_MAX_ELF_FILE_SIZE) { fclose(f); return false; }
     rewind(f);
     uint8_t *buf = sz > 0 ? (uint8_t *)ak_malloc((size_t)sz) : NULL;
     size_t got = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
@@ -712,13 +808,34 @@ bool elf_ar_read_members(const char *ar_path, ElfObj **out_objs, size_t *out_cou
     size_t pos = 8;
     while (pos + 60 <= len) {
         const uint8_t *hdr = buf + pos;
-        if (hdr[58] != 0x60 || hdr[59] != '\n') break;
+        if (hdr[58] != 0x60 || hdr[59] != '\n') {
+            for (size_t j = 0; j < cnt; j++) elf_obj_free(&list[j]);
+            free(list); free(buf);
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Archive '%s' has corrupt member header", ar_path);
+            return false;
+        }
         char size_str[16];
         memcpy(size_str, hdr + 48, 10);
         size_str[10] = '\0';
-        size_t msize = (size_t)strtoull(size_str, NULL, 10);
+        char *endp = NULL;
+        unsigned long long parsed_sz = strtoull(size_str, &endp, 10);
+        if (endp == size_str || (*endp != '\0' && *endp != ' ')) {
+            for (size_t j = 0; j < cnt; j++) elf_obj_free(&list[j]);
+            free(list); free(buf);
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Archive '%s' has invalid member size", ar_path);
+            return false;
+        }
         pos += 60;
-        if (pos + msize > len) break;
+        if (parsed_sz > len - pos) {
+            for (size_t j = 0; j < cnt; j++) elf_obj_free(&list[j]);
+            free(list); free(buf);
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Archive '%s' member truncated / out-of-bounds", ar_path);
+            return false;
+        }
+        size_t msize = (size_t)parsed_sz;
 
         char mname[32];
         memcpy(mname, hdr, 16);
@@ -731,11 +848,21 @@ bool elf_ar_read_members(const char *ar_path, ElfObj **out_objs, size_t *out_cou
             longnames = (const char *)(buf + pos);
             longnames_sz = msize;
         } else if (msize >= 4 && memcmp(buf + pos, "\x7F""ELF", 4) == 0) {
+            if (cnt >= AK_MAX_AR_MEMBERS) {
+                for (size_t j = 0; j < cnt; j++) elf_obj_free(&list[j]);
+                free(list); free(buf);
+                diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                         "Archive '%s' exceeds maximum member count (%u)", ar_path, AK_MAX_AR_MEMBERS);
+                return false;
+            }
             char origin[512];
             const char *disp_name = mname;
             if (mname[0] == '/' && longnames && mname[1] >= '0' && mname[1] <= '9') {
                 size_t loff = (size_t)strtoull(mname + 1, NULL, 10);
-                if (loff < longnames_sz) disp_name = longnames + loff;
+                if (loff < longnames_sz &&
+                    memchr(longnames + loff, '\0', longnames_sz - loff) != NULL) {
+                    disp_name = longnames + loff;
+                }
             }
             snprintf(origin, sizeof(origin), "%s(%s)", ar_path, disp_name);
             if (cnt == cap) {
@@ -752,7 +879,7 @@ bool elf_ar_read_members(const char *ar_path, ElfObj **out_objs, size_t *out_cou
         }
 
         pos += msize;
-        if (pos & 1u) pos++;
+        if (pos < len && (pos & 1u)) pos++;
     }
 
     free(buf);

@@ -1,0 +1,15 @@
+[package]
+name = "db_rest_api"
+version = "2.0.0"
+entry = "src/main.ak"
+description = "Persistent DB-backed REST API microservice using std/http and std/db"
+license = "MIT"
+
+[build]
+opt_level = 2
+target = "x86_64-linux"
+
+[test]
+dir = "tests"
+
+[dependencies]

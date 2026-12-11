@@ -175,30 +175,16 @@ typedef struct {
 } LspSymbolInfo;
 
 static void format_type_desc_str(const TypeDesc *td, char *buf, size_t cap) {
-    if (!td || td->base == TYPE_UNKNOWN) {
+    if (!td) {
         snprintf(buf, cap, "unknown");
         return;
     }
-    if (td->base == TYPE_REF) {
-        char inner[128];
-        format_type_desc_str(td->elem, inner, sizeof(inner));
-        snprintf(buf, cap, "%s%s", td->is_mut ? "&mut " : "&", inner);
-    } else if (td->base == TYPE_PTR) {
-        char inner[128];
-        format_type_desc_str(td->elem, inner, sizeof(inner));
-        snprintf(buf, cap, "%s%s", td->is_mut ? "*mut " : "*", inner);
-    } else if (td->base == TYPE_ARRAY && td->elem) {
-        char inner[128];
-        format_type_desc_str(td->elem, inner, sizeof(inner));
-        snprintf(buf, cap, "[%s]", inner);
-    } else if (td->base == TYPE_FUTURE && td->elem) {
-        char inner[128];
-        format_type_desc_str(td->elem, inner, sizeof(inner));
-        snprintf(buf, cap, "Future<%s>", inner);
-    } else if (td->name && td->name[0]) {
-        snprintf(buf, cap, "%s", td->name);
+    char *s = typedesc_to_string(td);
+    if (s) {
+        snprintf(buf, cap, "%s", s);
+        free(s);
     } else {
-        snprintf(buf, cap, "%s", datatype_name(td->base));
+        snprintf(buf, cap, "%s", datatype_name(td->kind));
     }
 }
 
@@ -207,8 +193,13 @@ static void collect_stmt_symbols(const ASTNode *n, const char *target, size_t cu
     if (!n || *count >= cap) return;
     switch (n->kind) {
         case AST_BLOCK:
-            for (size_t i = 0; i < n->as.block.count; i++) {
-                collect_stmt_symbols(n->as.block.stmts[i], target, cursor_line1, out, count, cap);
+            for (size_t i = 0; i < n->as.block.stmt_count; i++) {
+                collect_stmt_symbols(n->as.block.statements[i], target, cursor_line1, out, count, cap);
+            }
+            break;
+        case AST_UNSAFE_BLOCK:
+            for (size_t i = 0; i < n->as.block.stmt_count; i++) {
+                collect_stmt_symbols(n->as.block.statements[i], target, cursor_line1, out, count, cap);
             }
             break;
         case AST_VAR_DECL: {
@@ -216,12 +207,20 @@ static void collect_stmt_symbols(const ASTNode *n, const char *target, size_t cu
             if (nm && (!target || strcmp(nm, target) == 0)) {
                 LspSymbolInfo *s = &out[(*count)++];
                 s->name = ak_strdup(nm);
-                s->kind = ak_strdup(n->as.var_decl.is_const ? "const" : "var");
+                bool is_const = !n->as.var_decl.is_mutable;
+                s->kind = ak_strdup(is_const ? "const" : "var");
                 char tbuf[160];
-                if (n->as.var_decl.type_desc) format_type_desc_str(n->as.var_decl.type_desc, tbuf, sizeof(tbuf));
-                else snprintf(tbuf, sizeof(tbuf), "%s", datatype_name(n->as.var_decl.var_type));
+                if (n->as.var_decl.declared_type_desc) {
+                    format_type_desc_str(n->as.var_decl.declared_type_desc, tbuf, sizeof(tbuf));
+                } else if (n->inferred_type_desc) {
+                    format_type_desc_str(n->inferred_type_desc, tbuf, sizeof(tbuf));
+                } else if (n->as.var_decl.has_declared_type) {
+                    snprintf(tbuf, sizeof(tbuf), "%s", datatype_name(n->as.var_decl.declared_type));
+                } else {
+                    snprintf(tbuf, sizeof(tbuf), "%s", datatype_name(n->inferred_type));
+                }
                 char dbuf[320];
-                snprintf(dbuf, sizeof(dbuf), "%s %s: %s", n->as.var_decl.is_const ? "const" : "var", nm, tbuf);
+                snprintf(dbuf, sizeof(dbuf), "%s %s: %s", is_const ? "const" : "var", nm, tbuf);
                 s->detail = ak_strdup(dbuf);
                 s->line = n->line;
                 s->col = n->column;
@@ -264,118 +263,134 @@ static size_t collect_doc_symbols(const ASTNode *prog, const char *target, size_
                                   LspSymbolInfo *out, size_t cap) {
     if (!prog || prog->kind != AST_PROGRAM) return 0;
     size_t count = 0;
-    for (size_t i = 0; i < prog->as.program.count && count < cap; i++) {
-        const ASTNode *d = prog->as.program.decls[i];
-        if (!d) continue;
-        if (d->kind == AST_FUNC_DECL && d->as.func.name) {
-            if (!target || strcmp(d->as.func.name, target) == 0) {
-                LspSymbolInfo *s = &out[count++];
-                s->name = ak_strdup(d->as.func.name);
-                s->kind = ak_strdup("func");
-                char sig[512];
-                size_t p = (size_t)snprintf(sig, sizeof(sig), "%sfunc %s(",
-                                            d->as.func.is_async ? "async " : "", d->as.func.name);
-                for (size_t pi = 0; pi < d->as.func.param_count && p + 32 < sizeof(sig); pi++) {
-                    char pt[128];
+
+    for (size_t i = 0; i < prog->as.program.function_count && count < cap; i++) {
+        const ASTNode *d = prog->as.program.functions[i];
+        if (!d || d->kind != AST_FUNCTION || !d->as.func.name) continue;
+        if (!target || strcmp(d->as.func.name, target) == 0) {
+            LspSymbolInfo *s = &out[count++];
+            s->name = ak_strdup(d->as.func.name);
+            s->kind = ak_strdup("func");
+            char sig[512];
+            size_t p = (size_t)snprintf(sig, sizeof(sig), "%sfunc %s(",
+                                        d->as.func.is_async ? "async " : "", d->as.func.name);
+            for (size_t pi = 0; pi < d->as.func.param_count && p + 32 < sizeof(sig); pi++) {
+                char pt[128];
+                if (d->as.func.params[pi].type_desc) {
+                    format_type_desc_str(d->as.func.params[pi].type_desc, pt, sizeof(pt));
+                } else {
+                    snprintf(pt, sizeof(pt), "%s", datatype_name(d->as.func.params[pi].type));
+                }
+                p += (size_t)snprintf(sig + p, sizeof(sig) - p, "%s%s: %s",
+                                      pi > 0 ? ", " : "",
+                                      d->as.func.params[pi].name ? d->as.func.params[pi].name : "_", pt);
+            }
+            char rt[128];
+            if (d->as.func.return_type_desc) format_type_desc_str(d->as.func.return_type_desc, rt, sizeof(rt));
+            else snprintf(rt, sizeof(rt), "%s", datatype_name(d->as.func.return_type));
+            snprintf(sig + p, sizeof(sig) - p, ") -> %s", rt);
+            s->detail = ak_strdup(sig);
+            s->line = d->line;
+            s->col = d->column;
+            s->len = utf8_cp_len(d->as.func.name);
+        }
+        if (cursor_line1 == 0 || d->line <= cursor_line1) {
+            for (size_t pi = 0; pi < d->as.func.param_count && count < cap; pi++) {
+                const char *pnm = d->as.func.params[pi].name;
+                if (pnm && (!target || strcmp(pnm, target) == 0)) {
+                    LspSymbolInfo *s = &out[count++];
+                    s->name = ak_strdup(pnm);
+                    s->kind = ak_strdup("param");
+                    char pt[128], dbuf[256];
                     if (d->as.func.params[pi].type_desc) {
                         format_type_desc_str(d->as.func.params[pi].type_desc, pt, sizeof(pt));
                     } else {
                         snprintf(pt, sizeof(pt), "%s", datatype_name(d->as.func.params[pi].type));
                     }
-                    p += (size_t)snprintf(sig + p, sizeof(sig) - p, "%s%s: %s",
-                                          pi > 0 ? ", " : "",
-                                          d->as.func.params[pi].name ? d->as.func.params[pi].name : "_", pt);
-                }
-                char rt[128];
-                if (d->as.func.return_type_desc) format_type_desc_str(d->as.func.return_type_desc, rt, sizeof(rt));
-                else snprintf(rt, sizeof(rt), "%s", datatype_name(d->as.func.return_type));
-                snprintf(sig + p, sizeof(sig) - p, ") -> %s", rt);
-                s->detail = ak_strdup(sig);
-                s->line = d->line;
-                s->col = d->column;
-                s->len = utf8_cp_len(d->as.func.name);
-            }
-            /* Parameters and local variables if cursor is inside this function */
-            if (cursor_line1 == 0 || d->line <= cursor_line1) {
-                for (size_t pi = 0; pi < d->as.func.param_count && count < cap; pi++) {
-                    const char *pnm = d->as.func.params[pi].name;
-                    if (pnm && (!target || strcmp(pnm, target) == 0)) {
-                        LspSymbolInfo *s = &out[count++];
-                        s->name = ak_strdup(pnm);
-                        s->kind = ak_strdup("param");
-                        char pt[128], dbuf[256];
-                        if (d->as.func.params[pi].type_desc) {
-                            format_type_desc_str(d->as.func.params[pi].type_desc, pt, sizeof(pt));
-                        } else {
-                            snprintf(pt, sizeof(pt), "%s", datatype_name(d->as.func.params[pi].type));
-                        }
-                        snprintf(dbuf, sizeof(dbuf), "param %s: %s", pnm, pt);
-                        s->detail = ak_strdup(dbuf);
-                        s->line = d->line;
-                        s->col = d->column;
-                        s->len = utf8_cp_len(pnm);
-                    }
-                }
-                collect_stmt_symbols(d->as.func.body, target, cursor_line1, out, &count, cap);
-            }
-        } else if (d->kind == AST_STRUCT_DECL && d->as.struct_decl.name) {
-            if (!target || strcmp(d->as.struct_decl.name, target) == 0) {
-                LspSymbolInfo *s = &out[count++];
-                s->name = ak_strdup(d->as.struct_decl.name);
-                s->kind = ak_strdup("struct");
-                char dbuf[256];
-                snprintf(dbuf, sizeof(dbuf), "struct %s (%zu fields)",
-                         d->as.struct_decl.name, d->as.struct_decl.field_count);
-                s->detail = ak_strdup(dbuf);
-                s->line = d->line;
-                s->col = d->column;
-                s->len = utf8_cp_len(d->as.struct_decl.name);
-            }
-        } else if (d->kind == AST_ENUM_DECL && d->as.enum_decl.name) {
-            if (!target || strcmp(d->as.enum_decl.name, target) == 0) {
-                LspSymbolInfo *s = &out[count++];
-                s->name = ak_strdup(d->as.enum_decl.name);
-                s->kind = ak_strdup("enum");
-                char dbuf[256];
-                snprintf(dbuf, sizeof(dbuf), "enum %s (%zu variants)",
-                         d->as.enum_decl.name, d->as.enum_decl.variant_count);
-                s->detail = ak_strdup(dbuf);
-                s->line = d->line;
-                s->col = d->column;
-                s->len = utf8_cp_len(d->as.enum_decl.name);
-            }
-        } else if (d->kind == AST_TRAIT_DECL && d->as.trait_decl.name) {
-            if (!target || strcmp(d->as.trait_decl.name, target) == 0) {
-                LspSymbolInfo *s = &out[count++];
-                s->name = ak_strdup(d->as.trait_decl.name);
-                s->kind = ak_strdup("trait");
-                char dbuf[256];
-                snprintf(dbuf, sizeof(dbuf), "trait %s (%zu methods)",
-                         d->as.trait_decl.name, d->as.trait_decl.method_count);
-                s->detail = ak_strdup(dbuf);
-                s->line = d->line;
-                s->col = d->column;
-                s->len = utf8_cp_len(d->as.trait_decl.name);
-            }
-        } else if (d->kind == AST_VAR_DECL && d->as.var_decl.name) {
-            collect_stmt_symbols(d, target, cursor_line1, out, &count, cap);
-        } else if (d->kind == AST_IMPL_BLOCK) {
-            for (size_t mi = 0; mi < d->as.impl_block.method_count && count < cap; mi++) {
-                const ASTNode *m = d->as.impl_block.methods[mi];
-                if (m && m->kind == AST_FUNC_DECL && m->as.func.name &&
-                    (!target || strcmp(m->as.func.name, target) == 0)) {
-                    LspSymbolInfo *s = &out[count++];
-                    s->name = ak_strdup(m->as.func.name);
-                    s->kind = ak_strdup("method");
-                    char dbuf[256];
-                    snprintf(dbuf, sizeof(dbuf), "method %s.%s",
-                             d->as.impl_block.target_name ? d->as.impl_block.target_name : "?",
-                             m->as.func.name);
+                    snprintf(dbuf, sizeof(dbuf), "param %s: %s", pnm, pt);
                     s->detail = ak_strdup(dbuf);
-                    s->line = m->line;
-                    s->col = m->column;
-                    s->len = utf8_cp_len(m->as.func.name);
+                    s->line = d->line;
+                    s->col = d->column;
+                    s->len = utf8_cp_len(pnm);
                 }
+            }
+            collect_stmt_symbols(d->as.func.body, target, cursor_line1, out, &count, cap);
+        }
+    }
+
+    for (size_t i = 0; i < prog->as.program.struct_count && count < cap; i++) {
+        const ASTNode *d = prog->as.program.structs[i];
+        if (d && d->kind == AST_STRUCT_DECL && d->as.struct_decl.name &&
+            (!target || strcmp(d->as.struct_decl.name, target) == 0)) {
+            LspSymbolInfo *s = &out[count++];
+            s->name = ak_strdup(d->as.struct_decl.name);
+            s->kind = ak_strdup("struct");
+            char dbuf[256];
+            snprintf(dbuf, sizeof(dbuf), "struct %s (%zu fields)",
+                     d->as.struct_decl.name, d->as.struct_decl.field_count);
+            s->detail = ak_strdup(dbuf);
+            s->line = d->line;
+            s->col = d->column;
+            s->len = utf8_cp_len(d->as.struct_decl.name);
+        }
+    }
+
+    for (size_t i = 0; i < prog->as.program.enum_count && count < cap; i++) {
+        const ASTNode *d = prog->as.program.enums[i];
+        if (d && d->kind == AST_ENUM_DECL && d->as.enum_decl.name &&
+            (!target || strcmp(d->as.enum_decl.name, target) == 0)) {
+            LspSymbolInfo *s = &out[count++];
+            s->name = ak_strdup(d->as.enum_decl.name);
+            s->kind = ak_strdup("enum");
+            char dbuf[256];
+            snprintf(dbuf, sizeof(dbuf), "enum %s (%zu variants)",
+                     d->as.enum_decl.name, d->as.enum_decl.variant_count);
+            s->detail = ak_strdup(dbuf);
+            s->line = d->line;
+            s->col = d->column;
+            s->len = utf8_cp_len(d->as.enum_decl.name);
+        }
+    }
+
+    for (size_t i = 0; i < prog->as.program.trait_count && count < cap; i++) {
+        const ASTNode *d = prog->as.program.traits[i];
+        if (d && d->kind == AST_TRAIT_DECL && d->as.trait_decl.name &&
+            (!target || strcmp(d->as.trait_decl.name, target) == 0)) {
+            LspSymbolInfo *s = &out[count++];
+            s->name = ak_strdup(d->as.trait_decl.name);
+            s->kind = ak_strdup("trait");
+            char dbuf[256];
+            snprintf(dbuf, sizeof(dbuf), "trait %s (%zu methods)",
+                     d->as.trait_decl.name, d->as.trait_decl.method_count);
+            s->detail = ak_strdup(dbuf);
+            s->line = d->line;
+            s->col = d->column;
+            s->len = utf8_cp_len(d->as.trait_decl.name);
+        }
+    }
+
+    for (size_t i = 0; i < prog->as.program.stmt_count && count < cap; i++) {
+        collect_stmt_symbols(prog->as.program.statements[i], target, cursor_line1, out, &count, cap);
+    }
+
+    for (size_t i = 0; i < prog->as.program.impl_count && count < cap; i++) {
+        const ASTNode *d = prog->as.program.impls[i];
+        if (!d || d->kind != AST_IMPL_BLOCK) continue;
+        for (size_t mi = 0; mi < d->as.impl_block.method_count && count < cap; mi++) {
+            const ASTNode *m = d->as.impl_block.methods[mi];
+            if (m && m->kind == AST_FUNCTION && m->as.func.name &&
+                (!target || strcmp(m->as.func.name, target) == 0)) {
+                LspSymbolInfo *s = &out[count++];
+                s->name = ak_strdup(m->as.func.name);
+                s->kind = ak_strdup("method");
+                char dbuf[256];
+                snprintf(dbuf, sizeof(dbuf), "method %s.%s",
+                         d->as.impl_block.target_name ? d->as.impl_block.target_name : "?",
+                         m->as.func.name);
+                s->detail = ak_strdup(dbuf);
+                s->line = m->line;
+                s->col = m->column;
+                s->len = utf8_cp_len(m->as.func.name);
             }
         }
     }
@@ -501,6 +516,7 @@ int lsp_cmd(void) {
                 "\"hoverProvider\":true,"
                 "\"definitionProvider\":true,"
                 "\"referencesProvider\":true,"
+                "\"documentSymbolProvider\":true,"
                 "\"renameProvider\":true,"
                 "\"documentFormattingProvider\":true,"
                 "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]},\"full\":true}"
@@ -530,7 +546,12 @@ int lsp_cmd(void) {
                 TokenList toks = {0}; char *norm = NULL;
                 if (lexer_tokenize(src, strlen(src), &toks, &diags, &norm)) {
                     ASTNode *prog = parser_parse(&toks, &diags);
-                    if (prog) sym_cnt = collect_doc_symbols(prog, NULL, 0, syms, 128);
+                    if (prog) {
+                        SemanticContext sctx = {0};
+                        semantic_analyze(prog, &sctx, &diags);
+                        sym_cnt = collect_doc_symbols(prog, NULL, 0, syms, 128);
+                        semantic_context_free(&sctx);
+                    }
                     ast_free(prog);
                 }
                 token_list_free(&toks); free(norm); diag_list_free(&diags);
@@ -582,6 +603,11 @@ int lsp_cmd(void) {
                 const Token *tok = find_token_at_pos(&toks, line0, col0);
                 if (tok && tok->lexeme) snprintf(sym_name, sizeof(sym_name), "%s", tok->lexeme);
                 prog = parser_parse(&toks, &diags);
+                if (prog) {
+                    SemanticContext sctx = {0};
+                    semantic_analyze(prog, &sctx, &diags);
+                    semantic_context_free(&sctx);
+                }
             }
 
             if (strcmp(method, "textDocument/hover") == 0) {
@@ -692,6 +718,52 @@ int lsp_cmd(void) {
             token_list_free(&toks);
             free(norm);
             diag_list_free(&diags);
+        } else if (strcmp(method, "textDocument/documentSymbol") == 0) {
+            const char *src = uri[0] ? lsp_get_doc(uri) : NULL;
+            LspSymbolInfo syms[128];
+            size_t sym_cnt = 0;
+            if (src) {
+                DiagList diags; diag_list_init(&diags);
+                TokenList toks = {0}; char *norm = NULL;
+                if (lexer_tokenize(src, strlen(src), &toks, &diags, &norm)) {
+                    ASTNode *prog = parser_parse(&toks, &diags);
+                    if (prog) {
+                        SemanticContext sctx = {0};
+                        semantic_analyze(prog, &sctx, &diags);
+                        sym_cnt = collect_doc_symbols(prog, NULL, 0, syms, 128);
+                        semantic_context_free(&sctx);
+                    }
+                    ast_free(prog);
+                }
+                token_list_free(&toks); free(norm); diag_list_free(&diags);
+            }
+            size_t cap = 512 + sym_cnt * 256;
+            char *resp = (char *)ak_malloc(cap);
+            size_t pos = (size_t)snprintf(resp, cap, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[",
+                                          has_id ? id_buf : "null");
+            bool first = true;
+            for (size_t i = 0; i < sym_cnt && pos + 256 < cap; i++) {
+                int sk = strcmp(syms[i].kind, "func") == 0 ? 12 :
+                         strcmp(syms[i].kind, "struct") == 0 ? 23 :
+                         strcmp(syms[i].kind, "enum") == 0 ? 10 :
+                         strcmp(syms[i].kind, "trait") == 0 ? 11 :
+                         strcmp(syms[i].kind, "method") == 0 ? 6 : 13;
+                size_t l0 = syms[i].line > 0 ? syms[i].line - 1 : 0;
+                size_t c0 = syms[i].col > 0 ? syms[i].col - 1 : 0;
+                char *en = json_escape_str(syms[i].name);
+                char *ed = json_escape_str(syms[i].detail);
+                pos += (size_t)snprintf(resp + pos, cap - pos,
+                    "%s{\"name\":\"%s\",\"detail\":\"%s\",\"kind\":%d,"
+                    "\"range\":{\"start\":{\"line\":%zu,\"character\":%zu},\"end\":{\"line\":%zu,\"character\":%zu}},"
+                    "\"selectionRange\":{\"start\":{\"line\":%zu,\"character\":%zu},\"end\":{\"line\":%zu,\"character\":%zu}}}",
+                    first ? "" : ",", en, ed, sk, l0, c0, l0, c0 + syms[i].len, l0, c0, l0, c0 + syms[i].len);
+                free(en); free(ed);
+                first = false;
+            }
+            snprintf(resp + pos, cap - pos, "]}");
+            lsp_send_raw(resp);
+            free(resp);
+            free_lsp_symbols(syms, sym_cnt);
         } else if (strcmp(method, "textDocument/semanticTokens/full") == 0) {
             const char *src = uri[0] ? lsp_get_doc(uri) : NULL;
             TokenList toks = {0};

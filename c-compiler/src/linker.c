@@ -701,9 +701,23 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
             size_t sec_off = placements[oi][si].offset;
 
             const ElfObjSection *s = &o->secs[si];
-            for (size_t ri = 0; ri < s->rela_count; ri++) {
+            for (size_t ri = 0; ri < s->rela_count && ok; ri++) {
                 const ElfObjRela *r = &s->relas[ri];
-                if (r->sym_index >= o->sym_count) continue;
+                if (r->sym_index >= o->sym_count) {
+                    diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                             "Out-of-bounds relocation symbol index %u in '%s'", r->sym_index, o->origin);
+                    ok = false;
+                    break;
+                }
+                uint64_t patch_width = (r->type == AK_R_X86_64_NONE) ? 0u :
+                                       (r->type == AK_R_X86_64_64 || r->type == AK_R_X86_64_PC64) ? 8u : 4u;
+                if (r->offset > s->size || patch_width > s->size - r->offset) {
+                    diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                             "Out-of-bounds relocation offset %llu (size %zu) in '%s:%s'",
+                             (unsigned long long)r->offset, s->size, o->origin, s->name);
+                    ok = false;
+                    break;
+                }
                 const ElfObjSym *sym = &o->syms[r->sym_index];
                 uint64_t P = sec_base_va + sec_off + r->offset;
                 uint8_t *patch = sec_target + sec_off + r->offset;
@@ -752,7 +766,7 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
                             memcpy(patch, &v32, 4);
                         } else {
                             /* Relax movq sym@GOTPCREL(%rip), %reg -> leaq sym(%rip), %reg when defined locally */
-                            if (r->offset >= 2 && patch[-2] == 0x8Bu) {
+                            if (r->offset >= 2 && (sec_off + r->offset) >= 2 && patch[-2] == 0x8Bu) {
                                 patch[-2] = 0x8Du; /* mov -> lea */
                             }
                             int32_t v32 = (int32_t)((int64_t)S + r->addend - (int64_t)P);
@@ -900,7 +914,7 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
        (+ .aksum_dbg if present, + dynamic sections if is_dyn_elf) */
     uint16_t num_shdrs = 8;
     if (cfg->aksum_dbg_size > 0) num_shdrs++;
-    if (is_dyn_elf) num_shdrs += 4; /* .hash, .dynsym, .dynstr, .dynamic */
+    if (is_dyn_elf) num_shdrs += 7; /* .hash, .dynsym, .dynstr, .rela.dyn, .plt, .dynamic, .got */
     if (cfg->kind == LINK_EXEC_DYNAMIC) num_shdrs++; /* .interp */
 
     uint32_t shn_text = lv_add_str(&shstr, ".text");
@@ -914,7 +928,10 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
     uint32_t shn_hash = is_dyn_elf ? lv_add_str(&shstr, ".hash") : 0;
     uint32_t shn_dynsym = is_dyn_elf ? lv_add_str(&shstr, ".dynsym") : 0;
     uint32_t shn_dynstr = is_dyn_elf ? lv_add_str(&shstr, ".dynstr") : 0;
+    uint32_t shn_rela_dyn = is_dyn_elf ? lv_add_str(&shstr, ".rela.dyn") : 0;
+    uint32_t shn_plt = is_dyn_elf ? lv_add_str(&shstr, ".plt") : 0;
     uint32_t shn_dynamic = is_dyn_elf ? lv_add_str(&shstr, ".dynamic") : 0;
+    uint32_t shn_got = is_dyn_elf ? lv_add_str(&shstr, ".got") : 0;
     uint32_t shn_shstrtab = lv_add_str(&shstr, ".shstrtab");
 
     size_t shdr_off = align_up_sz(shstr_off + shstr.len, 8u);
@@ -1043,10 +1060,23 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
         sh[si].sh_addr = base_vaddr + off_dynstr; sh[si].sh_offset = off_dynstr;
         sh[si].sh_size = dynstr.len; sh[si].sh_addralign = 1; si++;
 
+        sh[si].sh_name = shn_rela_dyn; sh[si].sh_type = AK_SHT_RELA; sh[si].sh_flags = 2;
+        sh[si].sh_addr = base_vaddr + off_rela_dyn; sh[si].sh_offset = off_rela_dyn;
+        sh[si].sh_size = rela_dyn.len; sh[si].sh_link = ds_idx;
+        sh[si].sh_addralign = 8; sh[si].sh_entsize = sizeof(LinkRela64); si++;
+
+        sh[si].sh_name = shn_plt; sh[si].sh_type = AK_SHT_PROGBITS; sh[si].sh_flags = 6;
+        sh[si].sh_addr = plt_vaddr; sh[si].sh_offset = off_plt;
+        sh[si].sh_size = plt_buf.len; sh[si].sh_addralign = 16; sh[si].sh_entsize = 8; si++;
+
         sh[si].sh_name = shn_dynamic; sh[si].sh_type = AK_SHT_DYNAMIC; sh[si].sh_flags = 3;
         sh[si].sh_addr = base_vaddr + off_dynamic; sh[si].sh_offset = off_dynamic;
         sh[si].sh_size = dynamic_sec.len; sh[si].sh_link = dstr_idx;
         sh[si].sh_addralign = 8; sh[si].sh_entsize = sizeof(LinkDyn64); si++;
+
+        sh[si].sh_name = shn_got; sh[si].sh_type = AK_SHT_PROGBITS; sh[si].sh_flags = 3;
+        sh[si].sh_addr = got_vaddr; sh[si].sh_offset = off_got;
+        sh[si].sh_size = got_buf.len; sh[si].sh_addralign = 8; sh[si].sh_entsize = 8; si++;
     }
 
     sh[si].sh_name = shn_shstrtab; sh[si].sh_type = AK_SHT_STRTAB; sh[si].sh_offset = shstr_off;

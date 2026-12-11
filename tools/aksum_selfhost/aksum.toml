@@ -1,0 +1,15 @@
+[package]
+name = "aksum_selfhost"
+version = "2.1.0"
+entry = "src/main.ak"
+description = "Self-Hosting Native AKSUM 2.1 Compiler (x86_64-linux ELF64)"
+license = "MIT"
+
+[build]
+opt_level = 2
+target = "x86_64-linux"
+
+[test]
+dir = "tests"
+
+[dependencies]

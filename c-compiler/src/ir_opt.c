@@ -1372,10 +1372,22 @@ static void unroll_small_loops_in_fn(IRFunction *fn) {
     free(addr_taken);
 }
 
+static void opt_verify_guard(const IRModule *mod, const char *stage) {
+    DiagList d;
+    diag_list_init(&d);
+    if (!ir_verify(mod, &d)) {
+        diag_print_all(&d, stage);
+        diag_list_free(&d);
+        abort();
+    }
+    diag_list_free(&d);
+}
+
 void ir_optimize_level(IRModule *mod, int opt_level, bool opt_size) {
     if (!mod) return;
     mod->opt_level = opt_level;
     mod->opt_size = opt_size;
+    opt_verify_guard(mod, "ir_opt_pre");
     if (opt_level <= 0) return;
 
     if (opt_level == 1) {
@@ -1385,12 +1397,14 @@ void ir_optimize_level(IRModule *mod, int opt_level, bool opt_size) {
             eliminate_dead_temps_and_locals_in_fn(fn);
             prune_unreachable_blocks_in_fn(fn);
         }
+        opt_verify_guard(mod, "ir_opt_o1");
         return;
     }
 
     /* -O2 / -O3 / -Os / -Oz */
     size_t inline_thresh = opt_size ? 4 : (opt_level >= 3 ? 28 : 14);
     inline_small_functions(mod, inline_thresh);
+    opt_verify_guard(mod, "ir_opt_inline");
 
     int passes = (opt_level >= 3 && !opt_size) ? 3 : 2;
     for (int p = 0; p < passes; p++) {
@@ -1411,11 +1425,13 @@ void ir_optimize_level(IRModule *mod, int opt_level, bool opt_size) {
             eliminate_dead_temps_and_locals_in_fn(fn);
             simplify_cfg_in_fn(fn);
         }
+        opt_verify_guard(mod, "ir_opt_pass");
     }
 }
 
 void ir_optimize(IRModule *mod, bool constant_folding, bool dce) {
     if (!mod) return;
+    opt_verify_guard(mod, "ir_opt_legacy_pre");
     if (!constant_folding && !dce) return;
     mod->opt_level = 1;
     mod->opt_size = false;
@@ -1423,4 +1439,5 @@ void ir_optimize(IRModule *mod, bool constant_folding, bool dce) {
         if (constant_folding) fold_constants_and_copies_in_fn(&mod->functions[f], false);
         if (dce) eliminate_dead_temps_and_locals_in_fn(&mod->functions[f]);
     }
+    opt_verify_guard(mod, "ir_opt_legacy_post");
 }

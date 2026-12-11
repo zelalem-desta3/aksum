@@ -1869,6 +1869,234 @@ static void test_v2_async_await_and_stdlib2(void) {
     }
 }
 
+static void test_v21_ir_verify_negative_and_diff_opt(void) {
+    /* 1. IR verifier must reject corrupted IR operands, slot counts, and calls */
+    {
+        DiagList diags;
+        diag_list_init(&diags);
+        const char *base_src = "func main() -> i32 { var x = 10; return (x + 1) as i32; }\n";
+        TokenList toks = {0};
+        char *nbuf = NULL;
+        assert(lexer_tokenize(base_src, strlen(base_src), &toks, &diags, &nbuf));
+        ASTNode *prog = parser_parse(&toks, &diags);
+        SemanticContext sctx = {0};
+        assert(semantic_analyze(prog, &sctx, &diags));
+
+        /* Case A: out-of-range OP_VAR slot */
+        IRModule *m1 = ir_lower(prog, &sctx, &diags);
+        assert(m1 && ir_verify(m1, &diags));
+        if (m1->functions[0].blocks[0].insts[0].dest.kind == OP_VAR) {
+            free(m1->functions[0].blocks[0].insts[0].dest.as.var.name);
+        }
+        memset(&m1->functions[0].blocks[0].insts[0].dest, 0, sizeof(IROperand));
+        m1->functions[0].blocks[0].insts[0].dest.kind = OP_VAR;
+        m1->functions[0].blocks[0].insts[0].dest.as.var.name = NULL;
+        m1->functions[0].blocks[0].insts[0].dest.as.var.slot_id = 9999;
+        DiagList vd1; diag_list_init(&vd1);
+        assert(!ir_verify(m1, &vd1) && diag_has_errors(&vd1));
+        diag_list_free(&vd1);
+        ir_module_free(m1);
+
+        /* Case B: out-of-range OP_TEMP id */
+        IRModule *m2 = ir_lower(prog, &sctx, &diags);
+        if (m2->functions[0].blocks[0].insts[0].src1.kind == OP_VAR) {
+            free(m2->functions[0].blocks[0].insts[0].src1.as.var.name);
+        }
+        memset(&m2->functions[0].blocks[0].insts[0].src1, 0, sizeof(IROperand));
+        m2->functions[0].blocks[0].insts[0].src1.kind = OP_TEMP;
+        m2->functions[0].blocks[0].insts[0].src1.as.temp_id = m2->functions[0].temp_count + 5;
+        DiagList vd2; diag_list_init(&vd2);
+        assert(!ir_verify(m2, &vd2) && diag_has_errors(&vd2));
+        diag_list_free(&vd2);
+        ir_module_free(m2);
+
+        /* Case C: param_count > local_count */
+        IRModule *m3 = ir_lower(prog, &sctx, &diags);
+        int orig_pc = m3->functions[0].param_count;
+        m3->functions[0].param_count = m3->functions[0].local_count + 1;
+        DiagList vd3; diag_list_init(&vd3);
+        assert(!ir_verify(m3, &vd3) && diag_has_errors(&vd3));
+        diag_list_free(&vd3);
+        m3->functions[0].param_count = orig_pc;
+        ir_module_free(m3);
+
+        semantic_context_free(&sctx);
+        ast_free(prog);
+        token_list_free(&toks);
+        free(nbuf);
+        diag_list_free(&diags);
+    }
+
+    /* 2. PRNG property-based differential optimization across -O0, -O1, -O2, -O3, -Os, -Oz */
+    uint32_t rng = 0x20262100u;
+    const int levels[6]     = {0, 1, 2, 3, 2, 2};
+    const bool opt_sizes[6] = {false, false, false, false, true, true};
+    for (int trial = 0; trial < 8; trial++) {
+        rng = rng * 1664525u + 1013904223u;
+        int c1 = (int)(rng % 17u) + 1;
+        rng = rng * 1664525u + 1013904223u;
+        int c2 = (int)(rng % 11u) + 2;
+        rng = rng * 1664525u + 1013904223u;
+        int nloops = (int)(rng % 7u) + 3;
+
+        char psrc[2048];
+        snprintf(psrc, sizeof(psrc),
+                 "func step(a: i64, b: i64) -> i64 { return (a ^ b) + (a & 7) - (b >> 1); }\n"
+                 "func rec_sum(n: i64, acc: i64) -> i64 {\n"
+                 "  if n <= 0 { return acc; }\n"
+                 "  return rec_sum(n - 1, acc + n);\n"
+                 "}\n"
+                 "func main() -> i32 {\n"
+                 "  var x: i64 = %d;\n"
+                 "  var y: i64 = %d;\n"
+                 "  var acc: i64 = 0;\n"
+                 "  var i: i64 = 0;\n"
+                 "  while i < %d {\n"
+                 "    var k = x * 3 + y;\n"
+                 "    acc += step(acc + i, k);\n"
+                 "    i += 1;\n"
+                 "  }\n"
+                 "  acc += rec_sum(%d, 0);\n"
+                 "  println(acc);\n"
+                 "  return ((acc %% 97) + 10) as i32;\n"
+                 "}\n", c1, c2, nloops, nloops + 2);
+
+        int ref_rc = -1;
+        char ref_out[256] = {0};
+        for (int m = 0; m < 6; m++) {
+            DiagList d; diag_list_init(&d);
+            TokenList t = {0}; char *nb = NULL;
+            assert(lexer_tokenize(psrc, strlen(psrc), &t, &d, &nb));
+            ASTNode *pr = parser_parse(&t, &d);
+            SemanticContext sc = {0};
+            assert(semantic_analyze(pr, &sc, &d));
+            IRModule *ir = ir_lower(pr, &sc, &d);
+            ir_optimize_level(ir, levels[m], opt_sizes[m]);
+            assert(ir_verify(ir, &d));
+
+            char tmp_dir[256] = {0}, bin_p[512], out_p[512];
+            assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &d));
+            snprintf(bin_p, sizeof(bin_p), "%s/dp", tmp_dir);
+            snprintf(out_p, sizeof(out_p), "%s/dp.out", tmp_dir);
+            assert(codegen_elf64_build_executable(ir, bin_p, &d));
+
+            char cmd[1200];
+            snprintf(cmd, sizeof(cmd), "%s > %s", bin_p, out_p);
+            int rc = system(cmd);
+            assert(WIFEXITED(rc));
+            int code = WEXITSTATUS(rc);
+
+            FILE *of = fopen(out_p, "rb");
+            assert(of != NULL);
+            char ob[256] = {0};
+            size_t nr = fread(ob, 1, sizeof(ob) - 1, of);
+            ob[nr] = '\0';
+            fclose(of);
+
+            if (m == 0) {
+                ref_rc = code;
+                snprintf(ref_out, sizeof(ref_out), "%s", ob);
+            } else {
+                assert(code == ref_rc);
+                assert(strcmp(ob, ref_out) == 0);
+            }
+
+            const char *cl[] = {bin_p, out_p};
+            toolchain_cleanup_temp_dir(tmp_dir, cl, 2);
+            ir_module_free(ir);
+            semantic_context_free(&sc);
+            ast_free(pr);
+            token_list_free(&t);
+            free(nb);
+            diag_list_free(&d);
+        }
+    }
+}
+
+static void test_v21_elf_linker_security_hardening(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+
+    /* 1. Crafted ELF64 header with uint64_t integer overflow in e_shoff + e_shnum*e_shentsize */
+    uint8_t bad_elf[128] = {0};
+    bad_elf[0] = 0x7F; bad_elf[1] = 'E'; bad_elf[2] = 'L'; bad_elf[3] = 'F';
+    bad_elf[4] = 2; bad_elf[5] = 1; bad_elf[6] = 1;
+    uint16_t et_rel = AK_ET_REL, em_x64 = AK_EM_X86_64;
+    uint16_t ehsz = 64, shentsz = 64, shnum = 4, shstrndx = 3;
+    uint64_t ov_shoff = UINT64_MAX - 16ULL;
+    memcpy(bad_elf + 16, &et_rel, 2);
+    memcpy(bad_elf + 18, &em_x64, 2);
+    memcpy(bad_elf + 40, &ov_shoff, 8);
+    memcpy(bad_elf + 52, &ehsz, 2);
+    memcpy(bad_elf + 58, &shentsz, 2);
+    memcpy(bad_elf + 60, &shnum, 2);
+    memcpy(bad_elf + 62, &shstrndx, 2);
+
+    ElfObj out_obj;
+    DiagList d1; diag_list_init(&d1);
+    assert(!elf_obj_read_rel_buf(bad_elf, sizeof(bad_elf), "overflow.o", &out_obj, &d1));
+    assert(diag_has_errors(&d1));
+    diag_list_free(&d1);
+
+    /* 2. Excessive section count > AK_MAX_ELF_SECTIONS */
+    uint64_t ok_shoff = 64;
+    uint16_t huge_shnum = (uint16_t)(AK_MAX_ELF_SECTIONS + 100);
+    memcpy(bad_elf + 40, &ok_shoff, 8);
+    memcpy(bad_elf + 60, &huge_shnum, 2);
+    DiagList d2; diag_list_init(&d2);
+    assert(!elf_obj_read_rel_buf(bad_elf, sizeof(bad_elf), "huge_shnum.o", &out_obj, &d2));
+    assert(diag_has_errors(&d2));
+    diag_list_free(&d2);
+
+    /* 3. Linker must reject out-of-bounds relocation offset in object section */
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+    char bad_obj_p[512], out_exe_p[512], bad_ar_p[512];
+    snprintf(bad_obj_p, sizeof(bad_obj_p), "%s/bad_rel.o", tmp_dir);
+    snprintf(out_exe_p, sizeof(out_exe_p), "%s/bad_out", tmp_dir);
+    snprintf(bad_ar_p, sizeof(bad_ar_p), "%s/bad.a", tmp_dir);
+
+    ElfObj bad_rel_obj;
+    elf_obj_init(&bad_rel_obj, "bad_rel.o");
+    uint8_t tiny_code[4] = {0xB8, 0x00, 0x00, 0xC3};
+    uint16_t sec_text = elf_obj_add_section(&bad_rel_obj, ".text", AK_SHT_PROGBITS,
+                                            AK_SHF_ALLOC | AK_SHF_EXECINSTR, 16, tiny_code, sizeof(tiny_code));
+    uint32_t sym_start = elf_obj_add_sym(&bad_rel_obj, "_start", AK_STB_GLOBAL, AK_STT_FUNC, sec_text, 0, 4);
+    /* Relocation at offset 2 with 4-byte PC32 overflows 4-byte section */
+    elf_obj_add_rela(&bad_rel_obj, sec_text, 2, sym_start, AK_R_X86_64_PC32, 0);
+    assert(elf_obj_write_rel(bad_obj_p, &bad_rel_obj, &diags));
+    elf_obj_free(&bad_rel_obj);
+
+    const char *in_paths[1] = {bad_obj_p};
+    LinkConfig lcfg = {0};
+    lcfg.input_paths = in_paths;
+    lcfg.input_path_count = 1;
+    lcfg.output_path = out_exe_p;
+    lcfg.entry_symbol = "_start";
+    lcfg.kind = LINK_EXEC_STATIC;
+    DiagList d3; diag_list_init(&d3);
+    assert(!aksum_link(&lcfg, &d3) && diag_has_errors(&d3));
+    diag_list_free(&d3);
+
+    /* 4. Archive parser rejects truncated member length */
+    FILE *fa = fopen(bad_ar_p, "wb");
+    assert(fa != NULL);
+    fprintf(fa, "!<arch>\n");
+    fprintf(fa, "evil.o/         0           0     0     100644  99999999  `\n");
+    fprintf(fa, "short");
+    fclose(fa);
+    ElfObj *ar_members = NULL;
+    size_t ar_cnt = 0;
+    DiagList d4; diag_list_init(&d4);
+    assert(!elf_ar_read_members(bad_ar_p, &ar_members, &ar_cnt, &d4));
+    assert(diag_has_errors(&d4));
+    diag_list_free(&d4);
+
+    const char *cl[] = {bad_obj_p, bad_ar_p};
+    toolchain_cleanup_temp_dir(tmp_dir, cl, 2);
+    diag_list_free(&diags);
+}
+
 int main(void) {
     printf("Running AKSUM C Compiler Test Suite:\n");
     RUN_TEST(test_utf8_and_normalization);
@@ -1897,6 +2125,8 @@ int main(void) {
     RUN_TEST(test_v2_freestanding_elf);
     RUN_TEST(test_v2_opt2_regalloc_tco_inline_licm_unroll);
     RUN_TEST(test_v2_async_await_and_stdlib2);
+    RUN_TEST(test_v21_ir_verify_negative_and_diff_opt);
+    RUN_TEST(test_v21_elf_linker_security_hardening);
     printf("All %d/%d C compiler tests passed.\n", g_tests_passed, g_tests_run);
     return 0;
 }

@@ -12,6 +12,13 @@
 #define AK_ET_DYN  3
 #define AK_EM_X86_64 62
 
+/* Hardened resource limits for untrusted ELF objects and static archives */
+#define AK_MAX_ELF_FILE_SIZE (64u * 1024u * 1024u)
+#define AK_MAX_ELF_SECTIONS  4096u
+#define AK_MAX_ELF_SYMS      65536u
+#define AK_MAX_ELF_RELAS     262144u
+#define AK_MAX_AR_MEMBERS    1024u
+
 #define AK_SHT_NULL     0
 #define AK_SHT_PROGBITS 1
 #define AK_SHT_SYMTAB   2

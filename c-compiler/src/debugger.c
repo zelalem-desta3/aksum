@@ -249,12 +249,20 @@ static uint64_t find_addr_for_line(const DbgInfo *d, uint32_t line) {
 }
 
 static uint64_t find_addr_for_func(const DbgInfo *d, const char *name) {
+    char fn_mangled[512];
+    snprintf(fn_mangled, sizeof(fn_mangled), "aksum_fn_%s", name);
+    char u_mangled[512] = "aksum_u_";
+    size_t u_pos = 8;
+    for (const unsigned char *p = (const unsigned char *)name; *p && u_pos + 3 < sizeof(u_mangled); p++) {
+        snprintf(u_mangled + u_pos, 3, "%02x", *p);
+        u_pos += 2;
+    }
     for (size_t i = 0; i < d->func_count; i++) {
         if (strcmp(d->funcs[i].name, name) == 0) return d->funcs[i].vaddr;
-        char mangled[512];
-        snprintf(mangled, sizeof(mangled), "aksum_%s", name);
-        if (strcmp(d->funcs[i].name, mangled) == 0) return d->funcs[i].vaddr;
-        if (strcmp(name, "main") == 0 && strcmp(d->funcs[i].name, "aksum_entry") == 0) {
+        if (strcmp(d->funcs[i].name, fn_mangled) == 0) return d->funcs[i].vaddr;
+        if (strcmp(d->funcs[i].name, u_mangled) == 0) return d->funcs[i].vaddr;
+        if ((strcmp(name, "main") == 0 || strcmp(name, "ዋና") == 0) &&
+            strcmp(d->funcs[i].name, "aksum_entry") == 0) {
             return d->funcs[i].vaddr;
         }
     }
