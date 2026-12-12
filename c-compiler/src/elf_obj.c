@@ -448,6 +448,12 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
             free(shdrs);
             return false;
         }
+        if (shdrs[eh.e_shstrndx].sh_size > AK_MAX_ELF_FILE_SIZE) {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Object '%s' section-name table exceeds resource limit", orig_name);
+            free(shdrs);
+            return false;
+        }
         shstr = (const char *)(buf + shdrs[eh.e_shstrndx].sh_offset);
         shstr_sz = (size_t)shdrs[eh.e_shstrndx].sh_size;
         if (shstr[0] != '\0') {
@@ -509,6 +515,7 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
 
     uint32_t *sym_map = NULL;
     size_t raw_sym_cnt = 0;
+    size_t total_symbol_name_bytes = 0;
     if (symtab_sh >= 0) {
         const RawShdr64 *sh_sym = &shdrs[symtab_sh];
         if (sh_sym->sh_entsize != sizeof(RawSym64) ||
@@ -543,8 +550,24 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
             elf_obj_free(out);
             return false;
         }
+        if (shdrs[sh_sym->sh_link].sh_size > AK_MAX_ELF_FILE_SIZE) {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Object '%s' symbol string table exceeds resource limit", out->origin);
+            free(sec_map);
+            free(shdrs);
+            elf_obj_free(out);
+            return false;
+        }
         strtab = (const char *)(buf + shdrs[sh_sym->sh_link].sh_offset);
         strtab_sz = (size_t)shdrs[sh_sym->sh_link].sh_size;
+        if (strtab_sz == 0 || strtab[0] != '\0') {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Object '%s' has malformed symbol string table", out->origin);
+            free(sec_map);
+            free(shdrs);
+            elf_obj_free(out);
+            return false;
+        }
 
         sym_map = (uint32_t *)ak_calloc(raw_sym_cnt + 1, sizeof(uint32_t));
         for (size_t i = 1; i < raw_sym_cnt; i++) {
@@ -564,6 +587,17 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
                 }
                 nm = strtab + rs.st_name;
             }
+            size_t nm_len = strlen(nm) + 1;
+            if (nm_len > (size_t)AK_MAX_ELF_FILE_SIZE - total_symbol_name_bytes) {
+                diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                         "Object '%s' aggregate symbol names exceed resource limit", out->origin);
+                free(sym_map);
+                free(sec_map);
+                free(shdrs);
+                elf_obj_free(out);
+                return false;
+            }
+            total_symbol_name_bytes += nm_len;
             uint8_t bind = (uint8_t)(rs.st_info >> 4);
             uint8_t stype = (uint8_t)(rs.st_info & 0xFu);
             uint16_t mapped_sec = rs.st_shndx;
