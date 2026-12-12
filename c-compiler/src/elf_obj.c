@@ -440,6 +440,8 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
     size_t shstr_sz = 0;
     if (eh.e_shstrndx != 0) {
         if (eh.e_shstrndx >= eh.e_shnum ||
+            shdrs[eh.e_shstrndx].sh_type != AK_SHT_STRTAB ||
+            shdrs[eh.e_shstrndx].sh_size == 0 ||
             !elf_range_ok(shdrs[eh.e_shstrndx].sh_offset, shdrs[eh.e_shstrndx].sh_size, len)) {
             diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
                      "Object '%s' has out-of-bounds .shstrtab", orig_name);
@@ -448,12 +450,20 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
         }
         shstr = (const char *)(buf + shdrs[eh.e_shstrndx].sh_offset);
         shstr_sz = (size_t)shdrs[eh.e_shstrndx].sh_size;
+        if (shstr[0] != '\0') {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Object '%s' has malformed .shstrtab", orig_name);
+            free(shdrs);
+            return false;
+        }
     }
 
     elf_obj_init(out, origin);
     uint16_t *sec_map = (uint16_t *)ak_calloc(eh.e_shnum, sizeof(uint16_t));
 
     int symtab_sh = -1;
+    uint64_t total_section_bytes = 0;
+    uint64_t total_section_name_bytes = 0;
     for (uint16_t i = 1; i < eh.e_shnum; i++) {
         const RawShdr64 *sh = &shdrs[i];
         const char *sname = "";
@@ -462,13 +472,24 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
             sname = shstr + sh->sh_name;
         }
         if (sh->sh_type == AK_SHT_SYMTAB) {
+            if (symtab_sh >= 0) {
+                diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                         "Object '%s' contains multiple symbol tables", out->origin);
+                free(sec_map);
+                free(shdrs);
+                elf_obj_free(out);
+                return false;
+            }
             symtab_sh = (int)i;
             continue;
         }
         if (sh->sh_type == AK_SHT_STRTAB || sh->sh_type == AK_SHT_RELA || sh->sh_type == AK_SHT_NULL) {
             continue;
         }
+        size_t sname_len = strlen(sname) + 1;
         if (sh->sh_size > AK_MAX_ELF_FILE_SIZE ||
+            sh->sh_size > (uint64_t)AK_MAX_ELF_FILE_SIZE - total_section_bytes ||
+            sname_len > (size_t)AK_MAX_ELF_FILE_SIZE - total_section_name_bytes ||
             (sh->sh_type != AK_SHT_NOBITS && sh->sh_size > 0 &&
              !elf_range_ok(sh->sh_offset, sh->sh_size, len))) {
             diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
@@ -478,6 +499,8 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
             elf_obj_free(out);
             return false;
         }
+        total_section_bytes += sh->sh_size;
+        total_section_name_bytes += sname_len;
         const uint8_t *sdata = (sh->sh_type != AK_SHT_NOBITS && sh->sh_size > 0)
                                    ? (buf + sh->sh_offset) : NULL;
         sec_map[i] = elf_obj_add_section(out, sname, sh->sh_type, sh->sh_flags,
@@ -488,7 +511,8 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
     size_t raw_sym_cnt = 0;
     if (symtab_sh >= 0) {
         const RawShdr64 *sh_sym = &shdrs[symtab_sh];
-        if (sh_sym->sh_entsize < sizeof(RawSym64) ||
+        if (sh_sym->sh_entsize != sizeof(RawSym64) ||
+            sh_sym->sh_size % sizeof(RawSym64) != 0 ||
             !elf_range_ok(sh_sym->sh_offset, sh_sym->sh_size, len)) {
             diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
                      "Object '%s' invalid .symtab", out->origin);
@@ -498,7 +522,8 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
             return false;
         }
         raw_sym_cnt = (size_t)(sh_sym->sh_size / sh_sym->sh_entsize);
-        if (raw_sym_cnt > AK_MAX_ELF_SYMS) {
+        if (raw_sym_cnt == 0 || raw_sym_cnt > AK_MAX_ELF_SYMS ||
+            sh_sym->sh_info > raw_sym_cnt) {
             diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
                      "Object '%s' symbol count (%zu) exceeds limit", out->origin, raw_sym_cnt);
             free(sec_map);
@@ -509,6 +534,7 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
         const char *strtab = "";
         size_t strtab_sz = 0;
         if (sh_sym->sh_link >= eh.e_shnum ||
+            shdrs[sh_sym->sh_link].sh_type != AK_SHT_STRTAB ||
             !elf_range_ok(shdrs[sh_sym->sh_link].sh_offset, shdrs[sh_sym->sh_link].sh_size, len)) {
             diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
                      "Object '%s' invalid .symtab string table link", out->origin);
@@ -565,15 +591,20 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
     for (uint16_t i = 1; i < eh.e_shnum; i++) {
         const RawShdr64 *sh = &shdrs[i];
         if (sh->sh_type != AK_SHT_RELA) continue;
-        if (sh->sh_entsize < sizeof(RawRela64) ||
+        if (sh->sh_entsize != sizeof(RawRela64) ||
+            sh->sh_size % sizeof(RawRela64) != 0 ||
             !elf_range_ok(sh->sh_offset, sh->sh_size, len)) {
             diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
                      "Object '%s' has out-of-bounds RELA table", out->origin);
             free(sym_map); free(sec_map); free(shdrs); elf_obj_free(out);
             return false;
         }
-        if (sh->sh_info >= eh.e_shnum || sec_map[sh->sh_info] == 0) {
-            continue;
+        if (symtab_sh < 0 || sh->sh_link != (uint32_t)symtab_sh ||
+            sh->sh_info >= eh.e_shnum || sec_map[sh->sh_info] == 0) {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Object '%s' has invalid RELA section links", out->origin);
+            free(sym_map); free(sec_map); free(shdrs); elf_obj_free(out);
+            return false;
         }
         uint16_t target_sec = sec_map[sh->sh_info];
         size_t nrel = (size_t)(sh->sh_size / sh->sh_entsize);
