@@ -249,52 +249,10 @@ bool ir_verify(const IRModule *mod, DiagList *diags) {
 
         if (!verify_cfg(fn, fn->name, diags)) return false;
 
-        /* Verify reachability from the entry block. Unreachable blocks are rejected. */
-        bool *visited = (bool *)ak_calloc(fn->block_count, sizeof(bool));
-        size_t *queue = (size_t *)ak_malloc(fn->block_count * sizeof(size_t));
-        if (!visited || !queue) {
-            free(visited);
-            free(queue);
-            diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
-                     "IR verification failed: unable to allocate CFG traversal state in '%s'",
-                     fn->name);
-            return false;
-        }
-        size_t qh = 0, qt = 0;
-        visited[0] = true;
-        queue[qt++] = 0;
-        while (qh < qt) {
-            size_t bi = queue[qh++];
-            const IRBasicBlock *bb = &fn->blocks[bi];
-            const IRInst *last = &bb->insts[bb->inst_count - 1];
-            if (last->opcode == IR_JMP) {
-                if (!visited[last->target_bb]) {
-                    visited[last->target_bb] = true;
-                    queue[qt++] = last->target_bb;
-                }
-            } else if (last->opcode == IR_BR) {
-                if (!visited[last->target_bb]) {
-                    visited[last->target_bb] = true;
-                    queue[qt++] = last->target_bb;
-                }
-                if (!visited[last->false_bb]) {
-                    visited[last->false_bb] = true;
-                    queue[qt++] = last->false_bb;
-                }
-            }
-        }
-        for (size_t b = 0; b < fn->block_count; b++) {
-            if (!visited[b]) {
-                diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
-                         "IR verification failed: unreachable block '%s' in '%s'",
-                         fn->blocks[b].label, fn->name);
-                free(queue);
-                free(visited);
-                return false;
-            }
-        }
-        free(queue);
-        free(visited);
+        /* Reachability is deliberately not a validity condition: source programs
+         * may contain unreachable statements after a terminator. CFG edges above
+         * are still checked for structural consistency. */
+
     }
 
     for (size_t i = 0; i < mod->extern_fn_count; i++) {
