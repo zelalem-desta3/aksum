@@ -1,13 +1,15 @@
-name: AKSUM 2.1 verification
+name: AKSUM native compiler verification
 
 on:
   push:
     branches:
       - main
       - aksum-2.1-hardening
+      - aksum-2.2-development
   pull_request:
     branches:
       - main
+      - aksum-2.1-hardening
   workflow_dispatch:
 
 permissions:
