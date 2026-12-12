@@ -2068,7 +2068,7 @@ static void test_v21_elf_linker_security_hardening(void) {
     memcpy(shstr_elf + 152, &shstr_offset, 8);
     memcpy(shstr_elf + 160, &shstr_size, 8);
     memcpy(shstr_elf + 176, &shstr_align, 8);
-    memcpy(shstr_elf + 192, "\\0.shstrtab\\0", 11);
+    memcpy(shstr_elf + 192, "\0.shstrtab\0", 11);
     DiagList d_shstr_ok; diag_list_init(&d_shstr_ok);
     assert(elf_obj_read_rel_buf(shstr_elf, sizeof(shstr_elf), "valid_shstr.o", &out_obj, &d_shstr_ok));
     elf_obj_free(&out_obj);
