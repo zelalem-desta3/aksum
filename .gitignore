@@ -36,8 +36,13 @@ coverage/
 *.gcno
 *.gcov
 
-# Package manager
+# Package manager & distribution artifacts
 target/
 registry/
+dist/
+.aksum/
 *.tar.gz
+*.tar.gz.sha256
 *.zip
+benchmarks/*.out
+

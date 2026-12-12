@@ -1,16 +1,17 @@
 # AKSUM Technical Debt & Remaining Work
 
-## Resolved in AKSUM 1.0 & 2.0
+## Resolved in AKSUM 1.0, 2.0 & 2.1
 - [x] Unicode NFC normalization, combining-mark column tracking, and invalid UTF-8/surrogate diagnostics (Web + C11).
 - [x] Ethiopic numerals (`፩`–`፼`) and Ge'ez punctuation (`።`, `፣`, `፤`, `፥`, `፡`).
 - [x] Full parser/semantic/runtime support for `for`, `for..in`, `switch`, `match`, `struct` (`@repr(C)`/`@packed`), `enum`, tagged unions, `Option`/`Result`, tuples, generics + monomorphization, `trait`/`impl`, closures, `async`/`await`, `defer`, RAII `Drop`, lexical borrow/move checking, and `unsafe` raw pointers.
-- [x] Standalone C11 native compiler + linear-scan regalloc (`RBX`, `R12`–`R15`) + optimizer (`-O0..-O3/-Os/-Oz`) + independent ELF linker (`ET_EXEC`, `ET_REL`, `ET_DYN`, `.a`, `extern "C"`, `--emit-header`, `--freestanding`).
-- [x] 23-module pure AKSUM standard library (`tests/std_tests.ak` + `tests/std2_tests.ak`), Stage 2 self-hosting frontend (`tools/aksum_selfhost/`), GCC parity benchmarks (`benchmarks/`), and 11 showcase apps (`apps/01..11`).
-- [x] Full toolchain (`aksum fmt`, `doctor`, `doc`, `debug`, `prof`, `lsp`, `pkg`, workspaces, SHA-256 build cache) and distributable bundle (`scripts/build_dist.sh`).
-- [x] C unit/E2E suite (`make test` + `make test-san` with ASan/UBSan) and shared web-vs-native conformance (`npm test`).
+- [x] Overflow-safe ELF64 parsing/linking, pre/post pass IR verification, runtime double-free poison traps & `AKSUM_MEM_DEBUG=1`, `cache_v=2`, `.akpkg` bomb/symlink/HMAC protections, and E2E hardened debugger/profiler/LSP.
+- [x] Deterministic Stage 2 == Stage 3 native self-hosting bootstrap fixpoint (`tools/aksum_selfhost/`).
+- [x] C unit/E2E suite (`30/30` under `-O2` and `ASan+UBSan`), `scripts/ci_verify.sh`, and Web Workbench conformance (`11/11`).
 
-## Future Scope (Post-2.0)
-1. **Additional Native ELF Backends:** Add `aarch64-linux` and `riscv64-linux` native code generators behind `ir.h`.
-2. **SSA Phi-Node Optimization & Stage 3 Self-Hosting:** Upgrade 3-address CFG IR to full SSA with `Phi` nodes and extend `tools/aksum_selfhost/` toward full native codegen.
-3. **Top-Level Mutable Globals & Extra Operators:** Add `.bss`/`.data` global variable emission across functions and compile-time `sizeof`/`alignof` operators.
-4. **Valgrind Note:** `valgrind` is not installed in this container; leak and UB verification runs via GCC AddressSanitizer + UndefinedBehaviorSanitizer (`make -C c-compiler test-san`).
+## Open Architecture Debt -> Scheduled in AKSUM 2.2
+1. **SSA Phi-Nodes, XMM Register Allocation & LLVM Backend Option:** Replace flat-var CFG lowering with SSA + cross-inst XMM register allocation / `--emit-llvm` optional LLVM target pipeline (`bench_float` currently lags GCC `-O2`).
+2. **DWARF Debug Info & DAP Server:** Emit standard `.debug_info`/`.debug_abbrev`/`.debug_line`/`.debug_str` and implement Debug Adapter Protocol (`aksum dap`).
+3. **AArch64 Backend:** Implement native AArch64 encoder/ELF64 foundation and execute full target test suite once QEMU/ARM64 hardware CI is attached.
+4. **Networking, TLS & IPv6:** Add IPv6 sockets, `poll`/`epoll` non-blocking I/O, and OpenSSL TLS 1.2/1.3 verification.
+5. **Workspace LSP & Ed25519 Package Trust:** Upgrade LSP to workspace indexing/cross-file references and `.akpkg` signing to asymmetric Ed25519 trust-by-default verification.
+6. **Ethiopic Typography:** Integrate HarfBuzz/FreeType shaping tests for fidels, combining marks, and punctuation.

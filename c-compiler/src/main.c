@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ast.h"
+#include "backend.h"
 #include "codegen_elf64.h"
 #include "codegen_x86_64.h"
 #include "diag.h"
@@ -40,6 +41,7 @@ static void print_usage(void) {
     printf("  aksum pkg <subcmd> ...           Offline package manager (.akpkg)\n");
     printf("  aksum doc [path] [-o dir]        Generate Markdown + HTML API docs\n");
     printf("  aksum debug <exe> [-- args]      Interactive ptrace native debugger\n");
+    printf("  aksum dap                        Start Debug Adapter Protocol (DAP) server\n");
     printf("  aksum prof <exe|file.ak>         Statistical PC + rusage native profiler\n");
     printf("  aksum lsp                        Start JSON-RPC 2.0 Language Server\n");
     printf("  aksum doctor                     Verify standalone toolchain health\n");
@@ -56,12 +58,15 @@ static void print_usage(void) {
     printf("  -l<lib>                          Link shared library (e.g. -lc, -lm, -ldl)\n");
     printf("  -L<dir>                          Add shared library search directory\n");
     printf("  -O0|-O1|-O2|-O3|-Os|-Oz          Optimization level (default -O2)\n");
+    printf("  --profile <debug|release>        Select debug (-O0) or release (-O2) profile\n");
     printf("  --debug | --release              Debug (-O0) or Release (-O2) profile\n");
     printf("  -f, --force                      Bypass incremental build cache\n");
     printf("  --offline                        Enforce offline build/package resolution\n");
     printf("  -j <n>, --jobs <n>               Parallel worker hint\n");
     printf("  -I <dir> | --std-dir <dir>       Extra module / stdlib search paths\n");
     printf("  --emit-ir | --emit-asm           Dump IR or x86-64 assembly\n");
+    printf("  --emit-llvm                      Emit typed LLVM IR (.ll) via backend interface\n");
+    printf("  --emit-arm64-elf-experimental    Emit experimental AArch64 ELF64 binary\n");
     printf("  --dump-tokens | --dump-ast       Dump lexer tokens or parsed AST\n");
 }
 
@@ -116,6 +121,8 @@ typedef struct {
     bool dump_ast;
     bool emit_ir;
     bool emit_asm;
+    bool emit_llvm;
+    bool emit_arm64_experimental;
     bool emit_obj;
     bool emit_shared;
     bool emit_static_lib;
@@ -402,7 +409,9 @@ static int cmd_build_or_run(const char *argv0,
 
     char exe_path[4096];
     char tmp_dir[256] = {0};
-    const char *out_suffix = flags->emit_obj ? ".o" :
+    const char *out_suffix = flags->emit_llvm ? ".ll" :
+                             flags->emit_arm64_experimental ? ".arm64" :
+                             flags->emit_obj ? ".o" :
                              flags->emit_shared ? ".so" :
                              flags->emit_static_lib ? ".a" : NULL;
 
@@ -468,8 +477,15 @@ static int cmd_build_or_run(const char *argv0,
         codegen_x86_64_emit(mod, asm_copy_path, &diags);
     }
 
-    CodegenBuildOpts opts = build_opts_from_flags(flags, bin_extras, bin_extra_cnt);
-    bool built = codegen_elf64_build_with_opts(mod, exe_path, &opts, &diags);
+    bool built = false;
+    if (flags->emit_llvm && !run_after_build) {
+        built = codegen_llvm_emit_file(mod, exe_path, &diags);
+    } else if (flags->emit_arm64_experimental && !run_after_build) {
+        built = codegen_arm64_emit_elf64(mod, exe_path, &diags);
+    } else {
+        CodegenBuildOpts opts = build_opts_from_flags(flags, bin_extras, bin_extra_cnt);
+        built = codegen_elf64_build_with_opts(mod, exe_path, &opts, &diags);
+    }
     ir_module_free(mod);
 
     if (extra_obj_dir[0]) {
@@ -587,6 +603,7 @@ static int cmd_project_build_or_run(const char *output_path,
     copts.extra_dir_count = flags->extra_dir_count;
 
     bool custom_output_kind = flags->emit_obj || flags->emit_shared || flags->emit_static_lib ||
+                              flags->emit_llvm || flags->emit_arm64_experimental ||
                               flags->extra_input_count > 0 ||
                               flags->shared_lib_count > 0 || flags->emit_header_path != NULL;
     bool need_diag_emit = flags->emit_ir || flags->emit_asm || flags->dump_tokens || flags->dump_ast;
@@ -610,8 +627,15 @@ static int cmd_project_build_or_run(const char *output_path,
             snprintf(asm_copy, sizeof(asm_copy), "%s.s", exe_path);
             codegen_x86_64_emit(mod, asm_copy, &diags);
         }
-        CodegenBuildOpts opts = build_opts_from_flags(flags, flags->extra_inputs, flags->extra_input_count);
-        bool built = codegen_elf64_build_with_opts(mod, exe_path, &opts, &diags);
+        bool built = false;
+        if (flags->emit_llvm && !run_after_build) {
+            built = codegen_llvm_emit_file(mod, exe_path, &diags);
+        } else if (flags->emit_arm64_experimental && !run_after_build) {
+            built = codegen_arm64_emit_elf64(mod, exe_path, &diags);
+        } else {
+            CodegenBuildOpts opts = build_opts_from_flags(flags, flags->extra_inputs, flags->extra_input_count);
+            built = codegen_elf64_build_with_opts(mod, exe_path, &opts, &diags);
+        }
         ir_module_free(mod);
         if (!built) {
             diag_print_all(&diags, entry);
@@ -821,6 +845,8 @@ static bool parse_common_flag(int argc, char **argv, int *i_ptr, CompileFlags *f
     const char *a = argv[i];
     if (strcmp(a, "--emit-ir") == 0) { flags->emit_ir = true; return true; }
     if (strcmp(a, "--emit-asm") == 0) { flags->emit_asm = true; return true; }
+    if (strcmp(a, "--emit-llvm") == 0) { flags->emit_llvm = true; return true; }
+    if (strcmp(a, "--emit-arm64-elf-experimental") == 0) { flags->emit_arm64_experimental = true; return true; }
     if (strcmp(a, "--dump-tokens") == 0) { flags->dump_tokens = true; return true; }
     if (strcmp(a, "--dump-ast") == 0) { flags->dump_ast = true; return true; }
     if (strcmp(a, "-c") == 0 || strcmp(a, "--emit-obj") == 0) { flags->emit_obj = true; return true; }
@@ -860,6 +886,25 @@ static bool parse_common_flag(int argc, char **argv, int *i_ptr, CompileFlags *f
     }
     if (strcmp(a, "-f") == 0 || strcmp(a, "--force") == 0) { flags->force_rebuild = true; return true; }
     if (strcmp(a, "--offline") == 0) { flags->offline = true; return true; }
+    if (strcmp(a, "--profile") == 0 && i + 1 < argc) {
+        const char *prof = argv[++i];
+        *i_ptr = i;
+        if (strcmp(prof, "debug") == 0) {
+            flags->opt_level = 0; flags->opt_size = false; flags->opt_explicit = true; return true;
+        } else if (strcmp(prof, "release") == 0) {
+            flags->opt_level = 2; flags->opt_size = false; flags->opt_explicit = true; return true;
+        }
+        return false;
+    }
+    if (strncmp(a, "--profile=", 10) == 0) {
+        const char *prof = a + 10;
+        if (strcmp(prof, "debug") == 0) {
+            flags->opt_level = 0; flags->opt_size = false; flags->opt_explicit = true; return true;
+        } else if (strcmp(prof, "release") == 0) {
+            flags->opt_level = 2; flags->opt_size = false; flags->opt_explicit = true; return true;
+        }
+        return false;
+    }
     if (strcmp(a, "--no-opt") == 0 || strcmp(a, "-O0") == 0 || strcmp(a, "--debug") == 0) {
         flags->opt_level = 0; flags->opt_size = false; flags->opt_explicit = true; return true;
     }
@@ -959,6 +1004,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "debug") == 0) {
         return debug_cmd(argc, argv);
+    }
+    if (strcmp(cmd, "dap") == 0) {
+        return dap_cmd(argc, argv);
     }
     if (strcmp(cmd, "prof") == 0) {
         int src_idx = -1;

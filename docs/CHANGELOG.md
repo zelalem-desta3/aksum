@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.0] - 2026-12-12 (AKSUM 2.2 — Systems Language & Developer Platform)
+- **Backend Abstraction, Build Profiles & Multi-Target Foundations (`backend.h`):** Added `AksumBackendConfig`, `--profile debug|release`, typed LLVM IR emission (`--emit-llvm` / `codegen_llvm.c`), and experimental AArch64 encoder + static ELF64 writer (`arm64_enc.c`, `codegen_arm64.c`, `--emit-arm64-elf-experimental`), while keeping `--target aarch64-linux` / `--target riscv64-linux` rejection intact until QEMU/hardware runtime tests execute.
+- **DWARF-4 Debug Sections & DAP Server (`elf64.c`, `dap.c`):** Added standard `.debug_str`, `.debug_abbrev`, `.debug_info`, and `.debug_line` ELF64 sections alongside `.aksum.dbg`, plus `aksum dap` JSON-RPC Debug Adapter (`ptrace` breakpoints, stepping, stack trace, locals/register inspection).
+- **Workspace Multi-File LSP (`lsp.c`):** Added workspace source indexing, `workspace/symbol`, cross-file `textDocument/definition`, `textDocument/references`, `textDocument/rename`, and `textDocument/codeAction`.
+- **Asymmetric Ed25519 Package Security & Lockfile v2 (`pkg.c`):** Integrated OpenSSL 3 `libcrypto.so.3` Ed25519 `.key`/`.pub` keygen, signing, and public-key verification; enforced trust-by-default `.akpkg` installs (with `--allow-unsigned` override); added `aksum.lock` (`lock_version = 2`) SHA-256 verification.
+- **Runtime `__ak_ccall` Bridge, Networking/TLS (`std/net.ak`) & Ethiopic Typography (`std/gui.ak`):** Added `aksum_rt_ccall` (`rt_x86_64.c`), module `extern "C"` deduplication (`module.c`), IPv6 `sockaddr_in6`, `O_NONBLOCK`, `poll` + pipe cancel-pair, `getaddrinfo` DNS, OpenSSL 3 TLS 1.2/1.3 with SNI & X.509/SAN checks (`tests/net_tls_v22.ak`), UTF-8 codepoint GUI canvas cells, Ethiopic NFC normalization, and HarfBuzz+FreeType OpenType shaping (`tests/ethiopic_typography_v22.ak`).
+
 ## [2.1.0] - 2026-12-11 (AKSUM 2.1 — Production Hardening & Self-Hosting)
 - **Self-Hosting Deterministic Bootstrap:** Expanded `tools/aksum_selfhost/` compiler stages and verified identical `Stage 2 == Stage 3` native executable SHA-256 fixpoint (`docs/BOOTSTRAP.md`).
 - **Compiler, ELF & Linker Hardening:** Added strict IR CFG dominance/terminator verification, differential `-O0..-O3` equivalence testing, relocation bounds/overflow validation (`elf_obj.c`, `linker.c`), and honest `--target` validation rejecting unimplemented architectures (`x86_64-linux` only).

@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
+#include "arm64_enc.h"
 #include "ast.h"
+#include "backend.h"
 #include "codegen_elf64.h"
 #include "codegen_x86_64.h"
 #include "diag.h"
@@ -25,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1921,6 +1924,19 @@ static void test_v21_ir_verify_negative_and_diff_opt(void) {
         m3->functions[0].param_count = orig_pc;
         ir_module_free(m3);
 
+        /* Case D: malformed IR_CALL (NULL target) and out-of-range IR_BR */
+        IRModule *m4 = ir_lower(prog, &sctx, &diags);
+        IRBasicBlock *b0 = &m4->functions[0].blocks[0];
+        if (b0->inst_count >= 2) {
+            b0->insts[b0->inst_count - 1].opcode = IR_BR;
+            b0->insts[b0->inst_count - 1].target_bb = 0;
+            b0->insts[b0->inst_count - 1].false_bb = 9999;
+            DiagList vd4; diag_list_init(&vd4);
+            assert(!ir_verify(m4, &vd4) && diag_has_errors(&vd4));
+            diag_list_free(&vd4);
+        }
+        ir_module_free(m4);
+
         semantic_context_free(&sctx);
         ast_free(prog);
         token_list_free(&toks);
@@ -2092,6 +2108,97 @@ static void test_v21_elf_linker_security_hardening(void) {
     assert(!elf_ar_read_members(bad_ar_p, &ar_members, &ar_cnt, &d4));
     assert(diag_has_errors(&d4));
     diag_list_free(&d4);
+
+    /* 5. ELF section sh_offset + sh_size uint64_t overflow check */
+    {
+        uint8_t sec_ov[256] = {0};
+        sec_ov[0] = 0x7F; sec_ov[1] = 'E'; sec_ov[2] = 'L'; sec_ov[3] = 'F';
+        sec_ov[4] = 2; sec_ov[5] = 1; sec_ov[6] = 1;
+        uint16_t s_et = AK_ET_REL, s_em = AK_EM_X86_64, s_ehsz = 64, s_shent = 64, s_shnum = 2, s_shstr = 0;
+        uint64_t s_shoff = 64;
+        memcpy(sec_ov + 16, &s_et, 2);
+        memcpy(sec_ov + 18, &s_em, 2);
+        memcpy(sec_ov + 40, &s_shoff, 8);
+        memcpy(sec_ov + 52, &s_ehsz, 2);
+        memcpy(sec_ov + 58, &s_shent, 2);
+        memcpy(sec_ov + 60, &s_shnum, 2);
+        memcpy(sec_ov + 62, &s_shstr, 2);
+        /* Section 1 at offset 128: PROGBITS with wrapping sh_offset + sh_size */
+        uint32_t s_type = AK_SHT_PROGBITS;
+        uint64_t wrap_off = UINT64_MAX - 8ULL, wrap_sz = 32ULL;
+        memcpy(sec_ov + 128 + 4, &s_type, 4);
+        memcpy(sec_ov + 128 + 24, &wrap_off, 8);
+        memcpy(sec_ov + 128 + 32, &wrap_sz, 8);
+        DiagList d5; diag_list_init(&d5);
+        assert(!elf_obj_read_rel_buf(sec_ov, sizeof(sec_ov), "sec_ov.o", &out_obj, &d5) && diag_has_errors(&d5));
+        diag_list_free(&d5);
+    }
+
+    /* 6. Native runtime double-free trap & AKSUM_MEM_DEBUG=1 leak diagnostic */
+    {
+        const char *dbl_src =
+            "func main(): int {\n"
+            "  var p = __ak_alloc(32);\n"
+            "  __ak_free(p);\n"
+            "  __ak_free(p);\n"
+            "  return 0;\n"
+            "}\n";
+        char df_ak[512], df_exe[512], df_err[512];
+        snprintf(df_ak, sizeof(df_ak), "%s/df.ak", tmp_dir);
+        snprintf(df_exe, sizeof(df_exe), "%s/df", tmp_dir);
+        snprintf(df_err, sizeof(df_err), "%s/df.err", tmp_dir);
+        write_text_file(df_ak, dbl_src);
+        DiagList dl; diag_list_init(&dl);
+        TokenList tl = {0}; char *nb = NULL;
+        assert(lexer_tokenize(dbl_src, strlen(dbl_src), &tl, &dl, &nb));
+        ASTNode *pr = parser_parse(&tl, &dl);
+        SemanticContext sc = {0};
+        assert(semantic_analyze(pr, &sc, &dl));
+        IRModule *ir = ir_lower(pr, &sc, &dl);
+        assert(codegen_elf64_build_executable(ir, df_exe, &dl));
+        ir_module_free(ir); semantic_context_free(&sc); ast_free(pr); token_list_free(&tl); free(nb); diag_list_free(&dl);
+
+        char cmd[1200];
+        snprintf(cmd, sizeof(cmd), "%s 2> %s", df_exe, df_err);
+        int rc = system(cmd);
+        assert(WIFEXITED(rc) && WEXITSTATUS(rc) != 0);
+        FILE *ef = fopen(df_err, "rb");
+        assert(ef != NULL);
+        char eb[512] = {0};
+        size_t nr = fread(eb, 1, sizeof(eb) - 1, ef);
+        eb[nr] = '\0';
+        fclose(ef);
+        assert(strstr(eb, "double free") != NULL);
+
+        const char *leak_src =
+            "func main(): int {\n"
+            "  var p = __ak_alloc(128);\n"
+            "  return 0;\n"
+            "}\n";
+        char lk_exe[512], lk_err[512];
+        snprintf(lk_exe, sizeof(lk_exe), "%s/lk", tmp_dir);
+        snprintf(lk_err, sizeof(lk_err), "%s/lk.err", tmp_dir);
+        diag_list_init(&dl);
+        assert(lexer_tokenize(leak_src, strlen(leak_src), &tl, &dl, &nb));
+        pr = parser_parse(&tl, &dl);
+        memset(&sc, 0, sizeof(sc));
+        assert(semantic_analyze(pr, &sc, &dl));
+        ir = ir_lower(pr, &sc, &dl);
+        assert(codegen_elf64_build_executable(ir, lk_exe, &dl));
+        ir_module_free(ir); semantic_context_free(&sc); ast_free(pr); token_list_free(&tl); free(nb); diag_list_free(&dl);
+
+        snprintf(cmd, sizeof(cmd), "AKSUM_MEM_DEBUG=1 %s 2> %s", lk_exe, lk_err);
+        rc = system(cmd);
+        assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 0);
+        ef = fopen(lk_err, "rb");
+        assert(ef != NULL);
+        nr = fread(eb, 1, sizeof(eb) - 1, ef);
+        eb[nr] = '\0';
+        fclose(ef);
+        assert(strstr(eb, "aksum mem debug: live_bytes=") != NULL);
+
+        unlink(df_ak); unlink(df_exe); unlink(df_err); unlink(lk_exe); unlink(lk_err);
+    }
 
     const char *cl[] = {bad_obj_p, bad_ar_p};
     toolchain_cleanup_temp_dir(tmp_dir, cl, 2);
@@ -2319,8 +2426,8 @@ static void test_v21_cache_and_pkg_hardening(void) {
         if (ps == 0) {
             assert(chdir(sym_dir) == 0);
             FILE *dn = freopen("/dev/null", "w", stderr); (void)dn;
-            char *add_args[] = {"aksum", "pkg", "add", pkg_out, NULL};
-            _exit(pkg_cmd_dispatch(4, add_args));
+            char *add_args[] = {"aksum", "pkg", "add", pkg_out, "--allow-unsigned", NULL};
+            _exit(pkg_cmd_dispatch(5, add_args));
         }
         while (waitpid(ps, &st, 0) < 0 && errno == EINTR) {}
         assert(WIFEXITED(st) && WEXITSTATUS(st) != 0);
@@ -2557,6 +2664,418 @@ static void test_v21_debugger_profiler_and_lsp(void) {
     diag_list_free(&diags);
 }
 
+static void test_v22_backend_llvm_and_arm64_enc(void) {
+    assert(strcmp(aksum_target_name(AK_TARGET_X86_64_LINUX), "x86_64-linux") == 0);
+    assert(strcmp(aksum_target_name(AK_TARGET_LLVM_IR), "llvm-ir") == 0);
+    assert(strcmp(aksum_target_name(AK_TARGET_AARCH64_EXPERIMENTAL), "aarch64-linux-experimental") == 0);
+
+    /* 1. Verify AArch64 A64 32-bit machine encodings */
+    A64Buf ab;
+    a64_init(&ab);
+    uint32_t lbl_msg = a64_new_label(&ab);
+    a64_movz(&ab, A64_X0, 42, 0);
+    a64_add_rr(&ab, A64_X1, A64_X0, A64_X2);
+    a64_sub_rr(&ab, A64_X3, A64_X1, A64_X2);
+    a64_mul_rr(&ab, A64_X4, A64_X3, A64_X0);
+    a64_sdiv_rr(&ab, A64_X5, A64_X4, A64_X0);
+    a64_adr_lbl(&ab, A64_X6, lbl_msg);
+    a64_svc(&ab, 0);
+    a64_ret(&ab);
+    a64_bind_label(&ab, lbl_msg);
+    a64_emit32(&ab, 0x00000041u);
+    assert(a64_resolve_fixups(&ab));
+    uint32_t w0 = (uint32_t)ab.code[0] | ((uint32_t)ab.code[1] << 8) |
+                  ((uint32_t)ab.code[2] << 16) | ((uint32_t)ab.code[3] << 24);
+    assert(w0 == (0xD2800000u | (42u << 5) | 0u));
+    uint32_t w_ret = (uint32_t)ab.code[28] | ((uint32_t)ab.code[29] << 8) |
+                     ((uint32_t)ab.code[30] << 16) | ((uint32_t)ab.code[31] << 24);
+    assert(w_ret == 0xD65F03C0u);
+    a64_free(&ab);
+
+    /* 2. Compile AKSUM module to IR and emit typed LLVM IR + experimental AArch64 ELF64 */
+    const char *src =
+        "func add_mul(a: int, b: int): int {\n"
+        "    if a < b { return (a + b) * 3; }\n"
+        "    return a - b;\n"
+        "}\n"
+        "func main(): int {\n"
+        "    var msg = \"aksum22\";\n"
+        "    if len(msg) > 0 { return add_mul(4, 6); }\n"
+        "    return 0;\n"
+        "}\n";
+    DiagList diags;
+    diag_list_init(&diags);
+    char *norm_buf = NULL;
+    TokenList tokens = {0};
+    assert(lexer_tokenize(src, strlen(src), &tokens, &diags, &norm_buf));
+    ASTNode *program = parser_parse(&tokens, &diags);
+    assert(program && !diag_has_errors(&diags));
+    SemanticContext sctx = {0};
+    assert(semantic_analyze(program, &sctx, &diags) && !diag_has_errors(&diags));
+    IRModule *mod = ir_lower(program, &sctx, &diags);
+    assert(mod && !diag_has_errors(&diags));
+    ir_optimize_level(mod, 2, false);
+
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+
+    char ll_path[512], arm_path[512];
+    snprintf(ll_path, sizeof(ll_path), "%s/out.ll", tmp_dir);
+    snprintf(arm_path, sizeof(arm_path), "%s/out.arm64", tmp_dir);
+    assert(codegen_llvm_emit_file(mod, ll_path, &diags));
+    assert(codegen_arm64_emit_elf64(mod, arm_path, &diags));
+
+    FILE *lf = fopen(ll_path, "rb");
+    assert(lf != NULL);
+    char lbuf[8192];
+    size_t lread = fread(lbuf, 1, sizeof(lbuf) - 1, lf);
+    lbuf[lread] = '\0';
+    fclose(lf);
+    assert(strstr(lbuf, "target triple = \"x86_64-unknown-linux-gnu\"") != NULL);
+    assert(strstr(lbuf, "define i64 @aksum_fn_add_mul(") != NULL);
+    assert(strstr(lbuf, "icmp slt i64") != NULL);
+    assert(strstr(lbuf, "@.str.0") != NULL);
+
+    FILE *af = fopen(arm_path, "rb");
+    assert(af != NULL);
+    uint8_t eh[64];
+    assert(fread(eh, 1, sizeof(eh), af) == sizeof(eh));
+    fclose(af);
+    assert(eh[0] == 0x7F && eh[1] == 'E' && eh[2] == 'L' && eh[3] == 'F');
+    uint16_t e_type = (uint16_t)(eh[16] | ((uint16_t)eh[17] << 8));
+    uint16_t e_machine = (uint16_t)(eh[18] | ((uint16_t)eh[19] << 8));
+    assert(e_type == 2);
+    assert(e_machine == 183); /* EM_AARCH64 */
+
+    char cmd[640];
+    snprintf(cmd, sizeof(cmd), "readelf -h -S -l %s | grep -q AArch64", arm_path);
+    assert(system(cmd) == 0);
+
+    ir_module_free(mod);
+    semantic_context_free(&sctx);
+    ast_free(program);
+    token_list_free(&tokens);
+    free(norm_buf);
+    assert(project_rm_rf(tmp_dir));
+    diag_list_free(&diags);
+}
+
+static void test_v22_dwarf_dap_and_workspace_lsp(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+
+    /* 1. DWARF-4 verification via readelf --debug-dump */
+    const char *src =
+        "func compute(a: int, b: int): int {\n"
+        "    var total = a + b;\n"
+        "    return total * 2;\n"
+        "}\n"
+        "func main(): int {\n"
+        "    return compute(5, 7);\n"
+        "}\n";
+    char exe[512];
+    snprintf(exe, sizeof(exe), "%s/dwarf_prog", tmp_dir);
+    assert(compile_str_to_exe(src, exe, false, &diags));
+
+    char dcmd[2048];
+    snprintf(dcmd, sizeof(dcmd),
+             "readelf --debug-dump=info,abbrev,line,str %s | grep -q 'DW_TAG_subprogram' && "
+             "readelf --debug-dump=info %s | grep -q 'aksum_fn_compute' && "
+             "readelf --debug-dump=line %s | grep -q 'aksum_program.ak'",
+             exe, exe, exe);
+    assert(system(dcmd) == 0);
+
+    /* 2. DAP server E2E over stdio pipes */
+    {
+        int in_pipe[2], out_pipe[2];
+        assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
+        pid_t p = fork();
+        assert(p >= 0);
+        if (p == 0) {
+            dup2(in_pipe[0], STDIN_FILENO);
+            dup2(out_pipe[1], STDOUT_FILENO);
+            close(in_pipe[0]); close(in_pipe[1]);
+            close(out_pipe[0]); close(out_pipe[1]);
+            char *args[] = {"aksum", "dap", NULL};
+            _exit(dap_cmd(2, args));
+        }
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+        FILE *wf = fdopen(in_pipe[1], "wb");
+        assert(wf != NULL);
+
+        char launch_msg[1024];
+        snprintf(launch_msg, sizeof(launch_msg),
+                 "{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":\"%s\",\"stopOnEntry\":false}}",
+                 exe);
+        lsp_write_msg(wf, "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{\"adapterID\":\"aksum\"}}");
+        lsp_write_msg(wf, launch_msg);
+        lsp_write_msg(wf, "{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"program.ak\"},\"breakpoints\":[{\"line\":2}]}}");
+        lsp_write_msg(wf, "{\"seq\":4,\"type\":\"request\",\"command\":\"configurationDone\"}");
+        lsp_write_msg(wf, "{\"seq\":5,\"type\":\"request\",\"command\":\"threads\"}");
+        lsp_write_msg(wf, "{\"seq\":6,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}");
+        lsp_write_msg(wf, "{\"seq\":7,\"type\":\"request\",\"command\":\"scopes\",\"arguments\":{\"frameId\":0}}");
+        lsp_write_msg(wf, "{\"seq\":8,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":1000}}");
+        lsp_write_msg(wf, "{\"seq\":9,\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"expression\":\"a\",\"frameId\":0}}");
+        lsp_write_msg(wf, "{\"seq\":10,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}");
+        lsp_write_msg(wf, "{\"seq\":11,\"type\":\"request\",\"command\":\"disconnect\"}");
+        fclose(wf);
+
+        char *dbuf = (char *)ak_malloc(131072);
+        size_t total = 0;
+        while (total + 1 < 131072) {
+            ssize_t r = read(out_pipe[0], dbuf + total, 131071 - total);
+            if (r <= 0) break;
+            total += (size_t)r;
+        }
+        dbuf[total] = '\0';
+        close(out_pipe[0]);
+        int st = 0;
+        while (waitpid(p, &st, 0) < 0 && errno == EINTR) {}
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        assert(strstr(dbuf, "\"event\":\"initialized\"") != NULL);
+        assert(strstr(dbuf, "\"verified\":true") != NULL);
+        assert(strstr(dbuf, "\"reason\":\"breakpoint\"") != NULL);
+        assert(strstr(dbuf, "aksum_fn_compute") != NULL);
+        assert(strstr(dbuf, "\"name\":\"a\",\"value\":\"5\"") != NULL);
+        assert(strstr(dbuf, "\"result\":\"5\"") != NULL);
+        assert(strstr(dbuf, "\"exitCode\":24") != NULL);
+        free(dbuf);
+    }
+
+    /* 3. Workspace-aware multi-file LSP E2E */
+    {
+        char ws_dir[320], file_a[384], file_b[384];
+        snprintf(ws_dir, sizeof(ws_dir), "%s/ws", tmp_dir);
+        assert(project_mkdir_p(ws_dir));
+        snprintf(file_a, sizeof(file_a), "%s/a.ak", ws_dir);
+        snprintf(file_b, sizeof(file_b), "%s/b.ak", ws_dir);
+        FILE *fa = fopen(file_a, "wb");
+        assert(fa != NULL);
+        fputs("func ws_helper(x: int): int {\n    return x + 10;\n}\n", fa);
+        fclose(fa);
+        FILE *fb = fopen(file_b, "wb");
+        assert(fb != NULL);
+        fputs("func caller(): int {\n    return ws_helper(5);\n}\n", fb);
+        fclose(fb);
+
+        int in_pipe[2], out_pipe[2];
+        assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
+        pid_t p = fork();
+        assert(p >= 0);
+        if (p == 0) {
+            dup2(in_pipe[0], STDIN_FILENO);
+            dup2(out_pipe[1], STDOUT_FILENO);
+            close(in_pipe[0]); close(in_pipe[1]);
+            close(out_pipe[0]); close(out_pipe[1]);
+            _exit(lsp_cmd());
+        }
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+        FILE *wf = fdopen(in_pipe[1], "wb");
+        assert(wf != NULL);
+
+        char init_msg[1024], open_b[1024], def_b[1024], ref_b[1024], ren_b[1024], ca_msg[1024];
+        snprintf(init_msg, sizeof(init_msg),
+                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file://%s\"}}",
+                 ws_dir);
+        snprintf(open_b, sizeof(open_b),
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":"
+                 "{\"uri\":\"file://%s\",\"languageId\":\"aksum\",\"version\":1,"
+                 "\"text\":\"func caller(): int {\\n    return ws_helper(5);\\n}\\n\"}}}",
+                 file_b);
+        snprintf(def_b, sizeof(def_b),
+                 "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/definition\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file://%s\"},\"position\":{\"line\":1,\"character\":13}}}",
+                 file_b);
+        snprintf(ref_b, sizeof(ref_b),
+                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/references\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file://%s\"},\"position\":{\"line\":1,\"character\":13}}}",
+                 file_b);
+        snprintf(ren_b, sizeof(ren_b),
+                 "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/rename\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file://%s\"},\"position\":{\"line\":1,\"character\":13},\"newName\":\"ws_helper2\"}}",
+                 file_b);
+        snprintf(ca_msg, sizeof(ca_msg),
+                 "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"file:///bad_semi.ak\"}}}");
+
+        lsp_write_msg(wf, init_msg);
+        lsp_write_msg(wf, open_b);
+        lsp_write_msg(wf, def_b);
+        lsp_write_msg(wf, ref_b);
+        lsp_write_msg(wf, ren_b);
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"ws_helper\"}}");
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///bad_semi.ak\",\"languageId\":\"aksum\",\"version\":1,\"text\":\"func f(): int { for var i = 0 i < 3; i += 1 {} return 0; }\"}}}");
+        lsp_write_msg(wf, ca_msg);
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\"}");
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+        fclose(wf);
+
+        char *lbuf = (char *)ak_malloc(131072);
+        size_t total = 0;
+        while (total + 1 < 131072) {
+            ssize_t r = read(out_pipe[0], lbuf + total, 131071 - total);
+            if (r <= 0) break;
+            total += (size_t)r;
+        }
+        lbuf[total] = '\0';
+        close(out_pipe[0]);
+        int st = 0;
+        while (waitpid(p, &st, 0) < 0 && errno == EINTR) {}
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        assert(strstr(lbuf, "\"workspaceSymbolProvider\":true") != NULL);
+        assert(strstr(lbuf, "a.ak") != NULL);
+        assert(strstr(lbuf, "b.ak") != NULL);
+        assert(strstr(lbuf, "ws_helper2") != NULL);
+        assert(strstr(lbuf, "\"id\":5,\"result\":[{\"name\":\"ws_helper\"") != NULL);
+        assert(strstr(lbuf, "Insert missing ';'") != NULL);
+        free(lbuf);
+    }
+
+    assert(project_rm_rf(tmp_dir));
+    diag_list_free(&diags);
+}
+
+static char *test_read_file_str(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    rewind(f);
+    char *b = (char *)ak_malloc((size_t)(sz > 0 ? sz : 0) + 1);
+    if (sz > 0) {
+        size_t got = fread(b, 1, (size_t)sz, f);
+        b[got] = '\0';
+    } else {
+        b[0] = '\0';
+    }
+    fclose(f);
+    return b;
+}
+
+static void test_v22_ed25519_pkg_security_and_lockfile(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+
+    char keys_dir[512], lib_dir[512], app_dir[512], pkg_out[512], sig_out[512];
+    snprintf(keys_dir, sizeof(keys_dir), "%s/keys", tmp_dir);
+    snprintf(lib_dir, sizeof(lib_dir), "%s/edlib", tmp_dir);
+    snprintf(app_dir, sizeof(app_dir), "%s/edapp", tmp_dir);
+    snprintf(pkg_out, sizeof(pkg_out), "%s/edlib-1.0.0.akpkg", tmp_dir);
+    snprintf(sig_out, sizeof(sig_out), "%s/edlib-1.0.0.akpkg.sig", tmp_dir);
+    assert(project_mkdir_p(keys_dir));
+    assert(project_mkdir_p(lib_dir));
+    assert(project_mkdir_p(app_dir));
+
+    char lib_src[768], lib_toml[768], lib_ak[1024];
+    snprintf(lib_src, sizeof(lib_src), "%s/src", lib_dir);
+    assert(project_mkdir_p(lib_src));
+    snprintf(lib_toml, sizeof(lib_toml), "%s/aksum.toml", lib_dir);
+    snprintf(lib_ak, sizeof(lib_ak), "%s/lib.ak", lib_src);
+    write_text_file(lib_toml, "[package]\nname=\"edlib\"\nversion=\"1.0.0\"\nentry=\"src/lib.ak\"\nlib=\"src/lib.ak\"\n");
+    write_text_file(lib_ak, "func ed_val(): int { return 77; }\n");
+
+    char app_toml[768], app_src[768], app_ak[1024];
+    snprintf(app_src, sizeof(app_src), "%s/src", app_dir);
+    assert(project_mkdir_p(app_src));
+    snprintf(app_toml, sizeof(app_toml), "%s/aksum.toml", app_dir);
+    snprintf(app_ak, sizeof(app_ak), "%s/main.ak", app_src);
+    write_text_file(app_toml, "[package]\nname=\"edapp\"\nversion=\"0.1.0\"\nentry=\"src/main.ak\"\n");
+    write_text_file(app_ak, "func main(): int { return 0; }\n");
+
+    int st = 0;
+    pid_t pb = fork(); assert(pb >= 0);
+    if (pb == 0) {
+        assert(chdir(lib_dir) == 0);
+        char *args[] = {"aksum", "pkg", "build", "-o", pkg_out, NULL};
+        _exit(pkg_cmd_dispatch(5, args));
+    }
+    while (waitpid(pb, &st, 0) < 0 && errno == EINTR) {}
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    /* 1. Unsigned archive rejected by default on pkg add */
+    pid_t pu = fork(); assert(pu >= 0);
+    if (pu == 0) {
+        assert(chdir(app_dir) == 0);
+        FILE *dn = freopen("/dev/null", "w", stderr); (void)dn;
+        char *args[] = {"aksum", "pkg", "add", pkg_out, "--keys-dir", keys_dir, NULL};
+        _exit(pkg_cmd_dispatch(6, args));
+    }
+    while (waitpid(pu, &st, 0) < 0 && errno == EINTR) {}
+    assert(WIFEXITED(st) && WEXITSTATUS(st) != 0);
+
+    /* 2. Ed25519 keygen produces both .key and .pub; sign writes alg=ed25519 */
+    char key_file[768], pub_file[768];
+    snprintf(key_file, sizeof(key_file), "%s/pub1.key", keys_dir);
+    snprintf(pub_file, sizeof(pub_file), "%s/pub1.pub", keys_dir);
+    char *kg_args[] = {"aksum", "pkg", "keygen", "--name", "pub1", "--keys-dir", keys_dir, NULL};
+    assert(pkg_cmd_dispatch(7, kg_args) == 0);
+    struct stat pst;
+    assert(stat(key_file, &pst) == 0);
+    assert(stat(pub_file, &pst) == 0);
+
+    char *sg_args[] = {"aksum", "pkg", "sign", pkg_out, "--key", key_file, "--sig", sig_out, "--keys-dir", keys_dir, NULL};
+    assert(pkg_cmd_dispatch(10, sg_args) == 0);
+
+    char *sig_txt = test_read_file_str(sig_out);
+    assert(sig_txt != NULL && strstr(sig_txt, "alg=ed25519") != NULL && strstr(sig_txt, "sig_hex=") != NULL);
+    free(sig_txt);
+
+    /* 3. Asymmetric property: remove private key and verify purely via .pub */
+    assert(unlink(key_file) == 0);
+    char *vf_args[] = {"aksum", "pkg", "verify", pkg_out, "--keys-dir", keys_dir, NULL};
+    assert(pkg_cmd_dispatch(6, vf_args) == 0);
+
+    /* 4. Trust-by-default pkg add succeeds with valid Ed25519 sig & generates lockfile v2 */
+    pid_t pa = fork(); assert(pa >= 0);
+    if (pa == 0) {
+        assert(chdir(app_dir) == 0);
+        char *args[] = {"aksum", "pkg", "add", pkg_out, "--keys-dir", keys_dir, NULL};
+        _exit(pkg_cmd_dispatch(6, args));
+    }
+    while (waitpid(pa, &st, 0) < 0 && errno == EINTR) {}
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    char lock_p[768];
+    snprintf(lock_p, sizeof(lock_p), "%s/aksum.lock", app_dir);
+    char *lock_txt = test_read_file_str(lock_p);
+    assert(lock_txt != NULL);
+    assert(strstr(lock_txt, "lock_version = 2") != NULL);
+    assert(strstr(lock_txt, "sig_verified = true") != NULL);
+    assert(strstr(lock_txt, "signer_key = \"pub1\"") != NULL);
+    free(lock_txt);
+
+    /* 5. Lockfile verification on pkg install passes, then rejects tampered archive or lockfile */
+    pid_t pi = fork(); assert(pi >= 0);
+    if (pi == 0) {
+        assert(chdir(app_dir) == 0);
+        char *args[] = {"aksum", "pkg", "install", "--keys-dir", keys_dir, NULL};
+        _exit(pkg_cmd_dispatch(5, args));
+    }
+    while (waitpid(pi, &st, 0) < 0 && errno == EINTR) {}
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    /* Revoke pub1 -> pkg install / verify fails */
+    char *rv_args[] = {"aksum", "pkg", "revoke", "pub1", "--keys-dir", keys_dir, NULL};
+    assert(pkg_cmd_dispatch(6, rv_args) == 0);
+    pid_t pir = fork(); assert(pir >= 0);
+    if (pir == 0) {
+        assert(chdir(app_dir) == 0);
+        FILE *dn = freopen("/dev/null", "w", stderr); (void)dn;
+        char *args[] = {"aksum", "pkg", "install", "--keys-dir", keys_dir, NULL};
+        _exit(pkg_cmd_dispatch(5, args));
+    }
+    while (waitpid(pir, &st, 0) < 0 && errno == EINTR) {}
+    assert(WIFEXITED(st) && WEXITSTATUS(st) != 0);
+
+    assert(project_rm_rf(tmp_dir));
+    diag_list_free(&diags);
+}
+
 int main(void) {
     printf("Running AKSUM C Compiler Test Suite:\n");
     RUN_TEST(test_utf8_and_normalization);
@@ -2589,6 +3108,9 @@ int main(void) {
     RUN_TEST(test_v21_elf_linker_security_hardening);
     RUN_TEST(test_v21_cache_and_pkg_hardening);
     RUN_TEST(test_v21_debugger_profiler_and_lsp);
+    RUN_TEST(test_v22_backend_llvm_and_arm64_enc);
+    RUN_TEST(test_v22_dwarf_dap_and_workspace_lsp);
+    RUN_TEST(test_v22_ed25519_pkg_security_and_lockfile);
     printf("All %d/%d C compiler tests passed.\n", g_tests_passed, g_tests_run);
     return 0;
 }

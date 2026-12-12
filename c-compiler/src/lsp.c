@@ -7,25 +7,30 @@
 #include "parser.h"
 #include "semantic.h"
 #include <ctype.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
 typedef struct {
     char *uri;
     char *text;
+    bool is_open;
 } LspDoc;
 
 static LspDoc *g_docs = NULL;
 static size_t g_doc_count = 0;
 static size_t g_doc_cap = 0;
 
-static void lsp_set_doc(const char *uri, const char *text) {
+static void lsp_set_doc_ex(const char *uri, const char *text, bool is_open) {
     for (size_t i = 0; i < g_doc_count; i++) {
         if (strcmp(g_docs[i].uri, uri) == 0) {
+            if (!is_open && g_docs[i].is_open) return;
             free(g_docs[i].text);
             g_docs[i].text = ak_strdup(text);
+            if (is_open) g_docs[i].is_open = true;
             return;
         }
     }
@@ -36,13 +41,87 @@ static void lsp_set_doc(const char *uri, const char *text) {
     }
     g_docs[g_doc_count].uri = ak_strdup(uri);
     g_docs[g_doc_count].text = ak_strdup(text);
+    g_docs[g_doc_count].is_open = is_open;
     g_doc_count++;
+}
+
+static void lsp_set_doc(const char *uri, const char *text) {
+    lsp_set_doc_ex(uri, text, true);
+}
+
+static char *lsp_read_file_text(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz < 0 || sz > (4L * 1024L * 1024L)) { fclose(f); return NULL; }
+    rewind(f);
+    char *buf = (char *)ak_malloc((size_t)sz + 1);
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[n] = '\0';
+    return buf;
+}
+
+static bool lsp_uri_to_path(const char *uri, char *out, size_t cap) {
+    if (!uri || !uri[0]) return false;
+    if (strncmp(uri, "file://", 7) == 0) {
+        snprintf(out, cap, "%s", uri + 7);
+        return true;
+    }
+    if (uri[0] == '/') {
+        snprintf(out, cap, "%s", uri);
+        return true;
+    }
+    return false;
+}
+
+static void lsp_index_workspace_dir(const char *dir, int depth) {
+    if (!dir || !dir[0] || depth > 5 || g_doc_count >= 512) return;
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL && g_doc_count < 512) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (strcmp(ent->d_name, ".git") == 0 || strcmp(ent->d_name, ".aksum") == 0 ||
+            strcmp(ent->d_name, "target") == 0 || strcmp(ent->d_name, "node_modules") == 0 ||
+            strcmp(ent->d_name, "build") == 0 || strcmp(ent->d_name, "dist") == 0) continue;
+        char full[2048];
+        snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            lsp_index_workspace_dir(full, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            size_t nl = strlen(ent->d_name);
+            if (nl > 3 && strcmp(ent->d_name + nl - 3, ".ak") == 0) {
+                char *txt = lsp_read_file_text(full);
+                if (txt) {
+                    char furi[2080];
+                    snprintf(furi, sizeof(furi), "file://%s", full);
+                    lsp_set_doc_ex(furi, txt, false);
+                    free(txt);
+                }
+            }
+        }
+    }
+    closedir(dp);
 }
 
 static void lsp_close_doc(const char *uri) {
     if (!uri) return;
     for (size_t i = 0; i < g_doc_count; i++) {
         if (strcmp(g_docs[i].uri, uri) == 0) {
+            char path[2048];
+            if (lsp_uri_to_path(uri, path, sizeof(path))) {
+                char *disk = lsp_read_file_text(path);
+                if (disk) {
+                    free(g_docs[i].text);
+                    g_docs[i].text = disk;
+                    g_docs[i].is_open = false;
+                    return;
+                }
+            }
             free(g_docs[i].uri);
             free(g_docs[i].text);
             for (size_t j = i + 1; j < g_doc_count; j++) {
@@ -622,6 +701,13 @@ int lsp_cmd(void) {
         find_json_field(body, "uri", uri, sizeof(uri));
 
         if (strcmp(method, "initialize") == 0) {
+            char ruri[1024] = "", rpath[1024] = "";
+            if (find_json_field(body, "rootUri", ruri, sizeof(ruri)) && ruri[0]) {
+                char dir[1024];
+                if (lsp_uri_to_path(ruri, dir, sizeof(dir))) lsp_index_workspace_dir(dir, 0);
+            } else if (find_json_field(body, "rootPath", rpath, sizeof(rpath)) && rpath[0]) {
+                lsp_index_workspace_dir(rpath, 0);
+            }
             char resp[2048];
             snprintf(resp, sizeof(resp),
                 "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"capabilities\":{"
@@ -631,10 +717,12 @@ int lsp_cmd(void) {
                 "\"definitionProvider\":true,"
                 "\"referencesProvider\":true,"
                 "\"documentSymbolProvider\":true,"
+                "\"workspaceSymbolProvider\":true,"
                 "\"renameProvider\":true,"
+                "\"codeActionProvider\":true,"
                 "\"documentFormattingProvider\":true,"
                 "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]},\"full\":true}"
-                "},\"serverInfo\":{\"name\":\"aksum-lsp\",\"version\":\"2.1.0\"}}}",
+                "},\"serverInfo\":{\"name\":\"aksum-lsp\",\"version\":\"2.2.0\"}}}",
                 has_id ? id_buf : "null");
             lsp_send_raw(resp);
         } else if (strcmp(method, "shutdown") == 0) {
@@ -753,10 +841,27 @@ int lsp_cmd(void) {
             } else if (strcmp(method, "textDocument/definition") == 0) {
                 LspSymbolInfo syms[32];
                 size_t cnt = (prog && sym_name[0]) ? collect_doc_symbols(prog, sym_name, line0 + 1, syms, 32) : 0;
+                const char *def_uri = uri;
+                if (cnt == 0 && sym_name[0]) {
+                    for (size_t di = 0; di < g_doc_count && cnt == 0; di++) {
+                        if (strcmp(g_docs[di].uri, uri) == 0 || !g_docs[di].text) continue;
+                        DiagList d2; diag_list_init(&d2);
+                        TokenList t2 = {0}; char *n2 = NULL;
+                        if (lexer_tokenize(g_docs[di].text, strlen(g_docs[di].text), &t2, &d2, &n2)) {
+                            ASTNode *p2 = parser_parse(&t2, &d2);
+                            if (p2) {
+                                cnt = collect_doc_symbols(p2, sym_name, 0, syms, 32);
+                                if (cnt > 0) def_uri = g_docs[di].uri;
+                                ast_free(p2);
+                            }
+                        }
+                        token_list_free(&t2); free(n2); diag_list_free(&d2);
+                    }
+                }
                 if (cnt > 0) {
                     size_t dl = syms[0].line > 0 ? syms[0].line - 1 : 0;
                     size_t dc = syms[0].col > 0 ? syms[0].col - 1 : 0;
-                    char *euri = json_escape_str(uri);
+                    char *euri = json_escape_str(def_uri);
                     char resp[2048];
                     snprintf(resp, sizeof(resp),
                         "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"uri\":\"%s\",\"range\":"
@@ -773,59 +878,86 @@ int lsp_cmd(void) {
                     lsp_send_raw(resp);
                 }
             } else if (strcmp(method, "textDocument/references") == 0) {
-                size_t cap = 1024 + toks.count * 128;
+                size_t cap = 4096 + g_doc_count * 1024;
                 char *resp = (char *)ak_malloc(cap);
-                char *euri = json_escape_str(uri);
                 size_t pos = (size_t)snprintf(resp, cap, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[",
                                               has_id ? id_buf : "null");
                 bool first = true;
                 if (sym_name[0]) {
                     size_t slen = utf8_cp_len(sym_name);
-                    for (size_t i = 0; i < toks.count && pos + 256 < cap; i++) {
-                        const Token *t = &toks.items[i];
-                        if (t->type == TOKEN_IDENTIFIER && t->lexeme && strcmp(t->lexeme, sym_name) == 0) {
-                            size_t tl = t->line > 0 ? t->line - 1 : 0;
-                            size_t tc = t->column > 0 ? t->column - 1 : 0;
-                            pos += (size_t)snprintf(resp + pos, cap - pos,
-                                "%s{\"uri\":\"%s\",\"range\":{\"start\":{\"line\":%zu,\"character\":%zu},"
-                                "\"end\":{\"line\":%zu,\"character\":%zu}}}",
-                                first ? "" : ",", euri, tl, tc, tl, tc + slen);
-                            first = false;
+                    for (size_t di = 0; di < g_doc_count; di++) {
+                        if (!g_docs[di].text) continue;
+                        TokenList dt = {0}; char *dn = NULL; DiagList dd; diag_list_init(&dd);
+                        if (lexer_tokenize(g_docs[di].text, strlen(g_docs[di].text), &dt, &dd, &dn)) {
+                            char *euri = json_escape_str(g_docs[di].uri);
+                            for (size_t i = 0; i < dt.count && pos + 256 < cap; i++) {
+                                const Token *t = &dt.items[i];
+                                if (t->type == TOKEN_IDENTIFIER && t->lexeme && strcmp(t->lexeme, sym_name) == 0) {
+                                    size_t tl = t->line > 0 ? t->line - 1 : 0;
+                                    size_t tc = t->column > 0 ? t->column - 1 : 0;
+                                    pos += (size_t)snprintf(resp + pos, cap - pos,
+                                        "%s{\"uri\":\"%s\",\"range\":{\"start\":{\"line\":%zu,\"character\":%zu},"
+                                        "\"end\":{\"line\":%zu,\"character\":%zu}}}",
+                                        first ? "" : ",", euri, tl, tc, tl, tc + slen);
+                                    first = false;
+                                }
+                            }
+                            free(euri);
                         }
+                        token_list_free(&dt); free(dn); diag_list_free(&dd);
                     }
                 }
                 snprintf(resp + pos, cap - pos, "]}");
-                free(euri);
                 lsp_send_raw(resp);
                 free(resp);
-            } else { /* textDocument/rename */
+            } else { /* textDocument/rename (workspace-wide across g_docs) */
                 char new_name[256] = "";
                 find_json_field(body, "newName", new_name, sizeof(new_name));
-                size_t cap = 1024 + toks.count * 160;
+                size_t cap = 4096 + g_doc_count * 1024;
                 char *resp = (char *)ak_malloc(cap);
-                char *euri = json_escape_str(uri);
                 char *enew = json_escape_str(new_name);
                 size_t pos = (size_t)snprintf(resp, cap,
-                    "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"changes\":{\"%s\":[",
-                    has_id ? id_buf : "null", euri);
-                bool first = true;
+                    "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"changes\":{",
+                    has_id ? id_buf : "null");
+                bool first_doc = true;
                 if (sym_name[0] && new_name[0]) {
                     size_t slen = utf8_cp_len(sym_name);
-                    for (size_t i = 0; i < toks.count && pos + 256 < cap; i++) {
-                        const Token *t = &toks.items[i];
-                        if (t->type == TOKEN_IDENTIFIER && t->lexeme && strcmp(t->lexeme, sym_name) == 0) {
-                            size_t tl = t->line > 0 ? t->line - 1 : 0;
-                            size_t tc = t->column > 0 ? t->column - 1 : 0;
-                            pos += (size_t)snprintf(resp + pos, cap - pos,
-                                "%s{\"range\":{\"start\":{\"line\":%zu,\"character\":%zu},"
-                                "\"end\":{\"line\":%zu,\"character\":%zu}},\"newText\":\"%s\"}",
-                                first ? "" : ",", tl, tc, tl, tc + slen, enew);
-                            first = false;
+                    for (size_t di = 0; di < g_doc_count && pos + 512 < cap; di++) {
+                        if (!g_docs[di].text) continue;
+                        TokenList dt = {0}; char *dn = NULL; DiagList dd; diag_list_init(&dd);
+                        if (lexer_tokenize(g_docs[di].text, strlen(g_docs[di].text), &dt, &dd, &dn)) {
+                            bool any = false;
+                            for (size_t i = 0; i < dt.count; i++) {
+                                if (dt.items[i].type == TOKEN_IDENTIFIER && dt.items[i].lexeme &&
+                                    strcmp(dt.items[i].lexeme, sym_name) == 0) { any = true; break; }
+                            }
+                            if (any) {
+                                char *euri = json_escape_str(g_docs[di].uri);
+                                pos += (size_t)snprintf(resp + pos, cap - pos, "%s\"%s\":[",
+                                                        first_doc ? "" : ",", euri);
+                                free(euri);
+                                first_doc = false;
+                                bool first_ed = true;
+                                for (size_t i = 0; i < dt.count && pos + 256 < cap; i++) {
+                                    const Token *t = &dt.items[i];
+                                    if (t->type == TOKEN_IDENTIFIER && t->lexeme && strcmp(t->lexeme, sym_name) == 0) {
+                                        size_t tl = t->line > 0 ? t->line - 1 : 0;
+                                        size_t tc = t->column > 0 ? t->column - 1 : 0;
+                                        pos += (size_t)snprintf(resp + pos, cap - pos,
+                                            "%s{\"range\":{\"start\":{\"line\":%zu,\"character\":%zu},"
+                                            "\"end\":{\"line\":%zu,\"character\":%zu}},\"newText\":\"%s\"}",
+                                            first_ed ? "" : ",", tl, tc, tl, tc + slen, enew);
+                                        first_ed = false;
+                                    }
+                                }
+                                pos += (size_t)snprintf(resp + pos, cap - pos, "]");
+                            }
                         }
+                        token_list_free(&dt); free(dn); diag_list_free(&dd);
                     }
                 }
-                snprintf(resp + pos, cap - pos, "]}}}");
-                free(euri); free(enew);
+                snprintf(resp + pos, cap - pos, "}}}");
+                free(enew);
                 lsp_send_raw(resp);
                 free(resp);
             }
@@ -955,6 +1087,110 @@ int lsp_cmd(void) {
                     lsp_send_raw(resp);
                 }
             }
+        } else if (strcmp(method, "workspace/symbol") == 0) {
+            char query[256] = "";
+            find_json_field(body, "query", query, sizeof(query));
+            size_t cap = 4096 + g_doc_count * 512;
+            char *resp = (char *)ak_malloc(cap);
+            size_t pos = (size_t)snprintf(resp, cap, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[", has_id ? id_buf : "null");
+            bool first = true;
+            for (size_t di = 0; di < g_doc_count && pos + 512 < cap; di++) {
+                if (!g_docs[di].text) continue;
+                DiagList dd; diag_list_init(&dd);
+                TokenList dt = {0}; char *dn = NULL;
+                LspSymbolInfo syms[64];
+                size_t scnt = 0;
+                if (lexer_tokenize(g_docs[di].text, strlen(g_docs[di].text), &dt, &dd, &dn)) {
+                    ASTNode *dp = parser_parse(&dt, &dd);
+                    if (dp) {
+                        scnt = collect_doc_symbols(dp, NULL, 0, syms, 64);
+                        ast_free(dp);
+                    }
+                }
+                char *euri = json_escape_str(g_docs[di].uri);
+                for (size_t i = 0; i < scnt && pos + 320 < cap; i++) {
+                    if (query[0] && strstr(syms[i].name, query) == NULL) continue;
+                    int sk = strcmp(syms[i].kind, "func") == 0 ? 12 :
+                             strcmp(syms[i].kind, "struct") == 0 ? 23 :
+                             strcmp(syms[i].kind, "enum") == 0 ? 10 :
+                             strcmp(syms[i].kind, "trait") == 0 ? 11 :
+                             strcmp(syms[i].kind, "method") == 0 ? 6 : 13;
+                    size_t l0 = syms[i].line > 0 ? syms[i].line - 1 : 0;
+                    size_t c0 = syms[i].col > 0 ? syms[i].col - 1 : 0;
+                    char *en = json_escape_str(syms[i].name);
+                    pos += (size_t)snprintf(resp + pos, cap - pos,
+                        "%s{\"name\":\"%s\",\"kind\":%d,\"location\":{\"uri\":\"%s\","
+                        "\"range\":{\"start\":{\"line\":%zu,\"character\":%zu},\"end\":{\"line\":%zu,\"character\":%zu}}}}",
+                        first ? "" : ",", en, sk, euri, l0, c0, l0, c0 + syms[i].len);
+                    free(en);
+                    first = false;
+                }
+                free(euri);
+                free_lsp_symbols(syms, scnt);
+                token_list_free(&dt); free(dn); diag_list_free(&dd);
+            }
+            snprintf(resp + pos, cap - pos, "]}");
+            lsp_send_raw(resp);
+            free(resp);
+        } else if (strcmp(method, "textDocument/codeAction") == 0) {
+            const char *src = uri[0] ? lsp_get_doc(uri) : NULL;
+            size_t cap = 4096;
+            char *resp = (char *)ak_malloc(cap);
+            size_t pos = (size_t)snprintf(resp, cap, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[", has_id ? id_buf : "null");
+            bool first = true;
+            if (src) {
+                DiagList dd; diag_list_init(&dd);
+                TokenList dt = {0}; char *dn = NULL;
+                if (lexer_tokenize(src, strlen(src), &dt, &dd, &dn)) {
+                    ASTNode *dp = parser_parse(&dt, &dd);
+                    char *euri = json_escape_str(uri);
+                    for (size_t i = 0; i < dd.count && pos + 512 < cap; i++) {
+                        if (dd.items[i].message && strstr(dd.items[i].message, "Expected ';'") != NULL) {
+                            size_t l0 = dd.items[i].line > 0 ? dd.items[i].line - 1 : 0;
+                            size_t c0 = dd.items[i].column > 0 ? dd.items[i].column - 1 : 0;
+                            pos += (size_t)snprintf(resp + pos, cap - pos,
+                                "%s{\"title\":\"Insert missing ';'\",\"kind\":\"quickfix\","
+                                "\"edit\":{\"changes\":{\"%s\":[{\"range\":{\"start\":{\"line\":%zu,\"character\":%zu},"
+                                "\"end\":{\"line\":%zu,\"character\":%zu}},\"newText\":\";\"}]}}}",
+                                first ? "" : ",", euri, l0, c0, l0, c0);
+                            first = false;
+                        } else if (dd.items[i].message && strstr(dd.items[i].message, "Expected '}'") != NULL) {
+                            size_t l0 = dd.items[i].line > 0 ? dd.items[i].line - 1 : 0;
+                            size_t c0 = dd.items[i].column > 0 ? dd.items[i].column - 1 : 0;
+                            pos += (size_t)snprintf(resp + pos, cap - pos,
+                                "%s{\"title\":\"Insert missing '}'\",\"kind\":\"quickfix\","
+                                "\"edit\":{\"changes\":{\"%s\":[{\"range\":{\"start\":{\"line\":%zu,\"character\":%zu},"
+                                "\"end\":{\"line\":%zu,\"character\":%zu}},\"newText\":\"}\"}]}}}",
+                                first ? "" : ",", euri, l0, c0, l0, c0);
+                            first = false;
+                        }
+                    }
+                    if (dp && !diag_has_errors(&dd)) {
+                        char *fmt = aksum_format_ast(dp);
+                        if (fmt) {
+                            char *efmt = json_escape_str(fmt);
+                            size_t need = pos + strlen(efmt) + 512;
+                            if (need > cap) {
+                                cap = need + 256;
+                                resp = (char *)ak_realloc(resp, cap);
+                            }
+                            pos += (size_t)snprintf(resp + pos, cap - pos,
+                                "%s{\"title\":\"Format AKSUM document\",\"kind\":\"source.fixAll\","
+                                "\"edit\":{\"changes\":{\"%s\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+                                "\"end\":{\"line\":999999,\"character\":0}},\"newText\":\"%s\"}]}}}",
+                                first ? "" : ",", euri, efmt);
+                            free(efmt);
+                            free(fmt);
+                        }
+                    }
+                    free(euri);
+                    ast_free(dp);
+                }
+                token_list_free(&dt); free(dn); diag_list_free(&dd);
+            }
+            snprintf(resp + pos, cap - pos, "]}");
+            lsp_send_raw(resp);
+            free(resp);
         } else if (has_id) {
             char resp[256];
             snprintf(resp, sizeof(resp), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", id_buf);

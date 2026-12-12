@@ -6,6 +6,7 @@
 #include "toolchain.h"
 #include <ctype.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -14,6 +15,80 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#define AK_EVP_PKEY_ED25519 1087
+
+typedef struct evp_pkey_st AkEvpPkey;
+typedef struct evp_pkey_ctx_st AkEvpPkeyCtx;
+typedef struct evp_md_ctx_st AkEvpMdCtx;
+
+typedef struct {
+    bool initialized;
+    bool available;
+    void *handle;
+    AkEvpPkeyCtx *(*EVP_PKEY_CTX_new_from_name)(void *, const char *, const char *);
+    int (*EVP_PKEY_keygen_init)(AkEvpPkeyCtx *);
+    int (*EVP_PKEY_keygen)(AkEvpPkeyCtx *, AkEvpPkey **);
+    void (*EVP_PKEY_CTX_free)(AkEvpPkeyCtx *);
+    AkEvpPkey *(*EVP_PKEY_new_raw_private_key)(int, void *, const uint8_t *, size_t);
+    AkEvpPkey *(*EVP_PKEY_new_raw_public_key)(int, void *, const uint8_t *, size_t);
+    int (*EVP_PKEY_get_raw_private_key)(const AkEvpPkey *, uint8_t *, size_t *);
+    int (*EVP_PKEY_get_raw_public_key)(const AkEvpPkey *, uint8_t *, size_t *);
+    void (*EVP_PKEY_free)(AkEvpPkey *);
+    AkEvpMdCtx *(*EVP_MD_CTX_new)(void);
+    void (*EVP_MD_CTX_free)(AkEvpMdCtx *);
+    int (*EVP_DigestSignInit)(AkEvpMdCtx *, AkEvpPkeyCtx **, const void *, void *, AkEvpPkey *);
+    int (*EVP_DigestSign)(AkEvpMdCtx *, uint8_t *, size_t *, const uint8_t *, size_t);
+    int (*EVP_DigestVerifyInit)(AkEvpMdCtx *, AkEvpPkeyCtx **, const void *, void *, AkEvpPkey *);
+    int (*EVP_DigestVerify)(AkEvpMdCtx *, const uint8_t *, size_t, const uint8_t *, size_t);
+} PkgCryptoApi;
+
+static PkgCryptoApi g_pkg_crypto = {0};
+
+static bool load_crypto_sym(void *h, const char *name, void *fn_out) {
+    void *sym = dlsym(h, name);
+    if (!sym) return false;
+    memcpy(fn_out, &sym, sizeof(sym));
+    return true;
+}
+
+static bool pkg_crypto_init(void) {
+    if (g_pkg_crypto.initialized) return g_pkg_crypto.available;
+    g_pkg_crypto.initialized = true;
+    void *h = dlopen("libcrypto.so.3", RTLD_LAZY);
+    if (!h) h = dlopen("libcrypto.so", RTLD_LAZY);
+    if (!h) return false;
+    bool ok =
+        load_crypto_sym(h, "EVP_PKEY_CTX_new_from_name", &g_pkg_crypto.EVP_PKEY_CTX_new_from_name) &&
+        load_crypto_sym(h, "EVP_PKEY_keygen_init", &g_pkg_crypto.EVP_PKEY_keygen_init) &&
+        load_crypto_sym(h, "EVP_PKEY_keygen", &g_pkg_crypto.EVP_PKEY_keygen) &&
+        load_crypto_sym(h, "EVP_PKEY_CTX_free", &g_pkg_crypto.EVP_PKEY_CTX_free) &&
+        load_crypto_sym(h, "EVP_PKEY_new_raw_private_key", &g_pkg_crypto.EVP_PKEY_new_raw_private_key) &&
+        load_crypto_sym(h, "EVP_PKEY_new_raw_public_key", &g_pkg_crypto.EVP_PKEY_new_raw_public_key) &&
+        load_crypto_sym(h, "EVP_PKEY_get_raw_private_key", &g_pkg_crypto.EVP_PKEY_get_raw_private_key) &&
+        load_crypto_sym(h, "EVP_PKEY_get_raw_public_key", &g_pkg_crypto.EVP_PKEY_get_raw_public_key) &&
+        load_crypto_sym(h, "EVP_PKEY_free", &g_pkg_crypto.EVP_PKEY_free) &&
+        load_crypto_sym(h, "EVP_MD_CTX_new", &g_pkg_crypto.EVP_MD_CTX_new) &&
+        load_crypto_sym(h, "EVP_MD_CTX_free", &g_pkg_crypto.EVP_MD_CTX_free) &&
+        load_crypto_sym(h, "EVP_DigestSignInit", &g_pkg_crypto.EVP_DigestSignInit) &&
+        load_crypto_sym(h, "EVP_DigestSign", &g_pkg_crypto.EVP_DigestSign) &&
+        load_crypto_sym(h, "EVP_DigestVerifyInit", &g_pkg_crypto.EVP_DigestVerifyInit) &&
+        load_crypto_sym(h, "EVP_DigestVerify", &g_pkg_crypto.EVP_DigestVerify);
+    if (!ok) {
+        dlclose(h);
+        return false;
+    }
+    g_pkg_crypto.handle = h;
+    g_pkg_crypto.available = true;
+    return true;
+}
+
+typedef struct {
+    char key_id[128];
+    char fp[65];
+    char alg[32];
+    bool sig_verified;
+} PkgSigInfo;
 
 #define PKG_MAX_ARCHIVE_FILES        4096u
 #define PKG_MAX_SINGLE_FILE_BYTES    (64ULL * 1024ULL * 1024ULL)
@@ -432,21 +507,106 @@ static bool copy_dir_filtered(const char *src_dir, const char *dst_dir) {
     return true;
 }
 
-static bool write_lockfile(const AksumManifest *m) {
+typedef struct {
+    char name[128];
+    char version[64];
+    char source[512];
+    char sha256[65];
+    char signer_key[128];
+    char signer_fp[65];
+    bool sig_verified;
+} PkgLockEntry;
+
+static bool read_lockfile(const char *path, PkgLockEntry **out_entries, size_t *out_cnt) {
+    *out_entries = NULL;
+    *out_cnt = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    PkgLockEntry *arr = NULL;
+    size_t cnt = 0, cap = 0;
+    PkgLockEntry cur;
+    memset(&cur, 0, sizeof(cur));
+    bool in_pkg = false;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!p[0] || p[0] == '#') continue;
+        if (strcmp(p, "[[package]]") == 0) {
+            if (in_pkg && cur.name[0]) {
+                if (cnt == cap) {
+                    cap = cap == 0 ? 8 : cap * 2;
+                    arr = (PkgLockEntry *)ak_realloc(arr, cap * sizeof(PkgLockEntry));
+                }
+                arr[cnt++] = cur;
+            }
+            memset(&cur, 0, sizeof(cur));
+            in_pkg = true;
+            continue;
+        }
+        if (!in_pkg) continue;
+        char *eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *k = p;
+        char *v = eq + 1;
+        while (k[0] && (k[strlen(k) - 1] == ' ' || k[strlen(k) - 1] == '\t')) k[strlen(k) - 1] = '\0';
+        while (*v == ' ' || *v == '\t') v++;
+        if (v[0] == '"' && strlen(v) >= 2 && v[strlen(v) - 1] == '"') {
+            v[strlen(v) - 1] = '\0';
+            v++;
+        }
+        if (strcmp(k, "name") == 0) snprintf(cur.name, sizeof(cur.name), "%s", v);
+        else if (strcmp(k, "version") == 0) snprintf(cur.version, sizeof(cur.version), "%s", v);
+        else if (strcmp(k, "source") == 0) snprintf(cur.source, sizeof(cur.source), "%s", v);
+        else if (strcmp(k, "sha256") == 0) snprintf(cur.sha256, sizeof(cur.sha256), "%s", v);
+        else if (strcmp(k, "signer_key") == 0) snprintf(cur.signer_key, sizeof(cur.signer_key), "%s", v);
+        else if (strcmp(k, "signer_fp") == 0) snprintf(cur.signer_fp, sizeof(cur.signer_fp), "%s", v);
+        else if (strcmp(k, "sig_verified") == 0) cur.sig_verified = (strcmp(v, "true") == 0);
+    }
+    if (in_pkg && cur.name[0]) {
+        if (cnt == cap) {
+            cap = cap == 0 ? 8 : cap * 2;
+            arr = (PkgLockEntry *)ak_realloc(arr, cap * sizeof(PkgLockEntry));
+        }
+        arr[cnt++] = cur;
+    }
+    fclose(f);
+    *out_entries = arr;
+    *out_cnt = cnt;
+    return true;
+}
+
+static bool write_lockfile_ex(const AksumManifest *m, const PkgSigInfo *sigs) {
     FILE *f = fopen("aksum.lock", "wb");
     if (!f) return false;
-    fprintf(f, "# AKSUM native lockfile (auto-generated)\n");
-    fprintf(f, "lock_version = 1\n\n");
+    fprintf(f, "# AKSUM native lockfile v2 (auto-generated)\n");
+    fprintf(f, "lock_version = 2\n\n");
     for (size_t i = 0; i < m->dep_count; i++) {
         const AksumDep *d = &m->deps[i];
         fprintf(f, "[[package]]\n");
         fprintf(f, "name = \"%s\"\n", d->name);
         fprintf(f, "version = \"%s\"\n", d->version ? d->version : "0.1.0");
         if (d->path && d->path[0]) fprintf(f, "source = \"%s\"\n", d->path);
-        fprintf(f, "sha256 = \"%s\"\n\n", d->sha256 ? d->sha256 : "");
+        fprintf(f, "sha256 = \"%s\"\n", d->sha256 ? d->sha256 : "");
+        if (sigs && sigs[i].sig_verified) {
+            fprintf(f, "sig_verified = true\n");
+            fprintf(f, "sig_alg = \"%s\"\n", sigs[i].alg);
+            fprintf(f, "signer_key = \"%s\"\n", sigs[i].key_id);
+            fprintf(f, "signer_fp = \"%s\"\n", sigs[i].fp);
+        } else {
+            fprintf(f, "sig_verified = false\n");
+        }
+        fputc('\n', f);
     }
     fclose(f);
     return true;
+}
+
+static bool write_lockfile(const AksumManifest *m) {
+    return write_lockfile_ex(m, NULL);
 }
 
 static int cmd_pkg_init(void) {
@@ -521,17 +681,27 @@ static int cmd_pkg_build(const char *out_override) {
     return 0;
 }
 
+static bool verify_pkg_archive_sig(const char *pkg_path, const char *sig_file,
+                                   const char *key_file, const char *kdir,
+                                   bool print_ok, PkgSigInfo *out_info);
+
 static bool install_from_source(const char *spec,
                                 const char *explicit_path,
                                 const char *repo_dir,
                                 const char *expected_sha,
+                                bool allow_unsigned,
+                                const char *keys_dir_opt,
+                                const char *sig_override,
                                 char **out_name,
                                 char **out_ver,
                                 char **out_src,
-                                char out_sha[65]) {
+                                char out_sha[65],
+                                PkgSigInfo *out_sig) {
     const char *src_path = explicit_path ? explicit_path : spec;
     struct stat st;
     char found_buf[4096] = "";
+
+    if (out_sig) memset(out_sig, 0, sizeof(*out_sig));
 
     if (stat(src_path, &st) != 0) {
         const char *repos[3] = {repo_dir, getenv("AKSUM_PKG_REPO"), ".aksum/repo"};
@@ -558,6 +728,19 @@ static bool install_from_source(const char *spec,
             fprintf(stderr, "aksum pkg error: SHA-256 mismatch for '%s' (expected %s, got %s)\n",
                     src_path, expected_sha, out_sha);
             return false;
+        }
+        if (!allow_unsigned) {
+            const char *kdir_env = getenv("AKSUM_PKG_KEYS_DIR");
+            const char *kdir = (keys_dir_opt && keys_dir_opt[0]) ? keys_dir_opt
+                               : ((kdir_env && kdir_env[0]) ? kdir_env : ".aksum/keys");
+            PkgSigInfo sinfo;
+            if (!verify_pkg_archive_sig(src_path, sig_override, NULL, kdir, false, &sinfo)) {
+                fprintf(stderr, "aksum pkg security error: refusing untrusted/unsigned archive '%s'\n"
+                                "  (sign archive, trust publisher key in '%s', or pass --allow-unsigned)\n",
+                        src_path, kdir);
+                return false;
+            }
+            if (out_sig) *out_sig = sinfo;
         }
         DiagList diags;
         diag_list_init(&diags);
@@ -616,15 +799,21 @@ static bool install_from_source(const char *spec,
 
 static int cmd_pkg_add(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "Usage: aksum pkg add <name_or_path> [--path <dir_or_akpkg>] [--repo <dir>]\n");
+        fprintf(stderr, "Usage: aksum pkg add <name_or_path> [--path <dir_or_akpkg>] [--repo <dir>] [--keys-dir <dir>] [--sig <sig_file>] [--allow-unsigned]\n");
         return 1;
     }
     const char *spec = argv[3];
     const char *explicit_path = NULL;
     const char *repo_dir = NULL;
+    const char *keys_dir = NULL;
+    const char *sig_file = NULL;
+    bool allow_unsigned = false;
     for (int i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--path") == 0 && i + 1 < argc) explicit_path = argv[++i];
         else if (strcmp(argv[i], "--repo") == 0 && i + 1 < argc) repo_dir = argv[++i];
+        else if (strcmp(argv[i], "--keys-dir") == 0 && i + 1 < argc) keys_dir = argv[++i];
+        else if (strcmp(argv[i], "--sig") == 0 && i + 1 < argc) sig_file = argv[++i];
+        else if (strcmp(argv[i], "--allow-unsigned") == 0) allow_unsigned = true;
     }
 
     AksumManifest m;
@@ -638,7 +827,9 @@ static int cmd_pkg_add(int argc, char **argv) {
 
     char *pname = NULL, *pver = NULL, *psrc = NULL;
     char sha[65] = "";
-    if (!install_from_source(spec, explicit_path, repo_dir, NULL, &pname, &pver, &psrc, sha)) {
+    PkgSigInfo sinfo;
+    if (!install_from_source(spec, explicit_path, repo_dir, NULL, allow_unsigned,
+                             keys_dir, sig_file, &pname, &pver, &psrc, sha, &sinfo)) {
         manifest_free(&m);
         diag_list_free(&diags);
         return 1;
@@ -646,9 +837,15 @@ static int cmd_pkg_add(int argc, char **argv) {
 
     manifest_set_dep(&m, pname, pver, psrc, sha);
     manifest_save("aksum.toml", &m, &diags);
-    write_lockfile(&m);
+    PkgSigInfo *sigs = (PkgSigInfo *)ak_calloc(m.dep_count > 0 ? m.dep_count : 1, sizeof(PkgSigInfo));
+    for (size_t i = 0; i < m.dep_count; i++) {
+        if (strcmp(m.deps[i].name, pname) == 0) sigs[i] = sinfo;
+    }
+    write_lockfile_ex(&m, sigs);
+    free(sigs);
 
-    printf("Added package %s@%s (sha256: %.12s...)\n", pname, pver, sha);
+    printf("Added package %s@%s (sha256: %.12s..., %s)\n",
+           pname, pver, sha, sinfo.sig_verified ? "signed+trusted" : "unsigned-local");
     free(pname); free(pver); free(psrc);
     manifest_free(&m);
     diag_list_free(&diags);
@@ -742,10 +939,14 @@ static bool semver_satisfies(const char *ver, const char *req) {
 
 static int cmd_pkg_install_or_update(bool is_update, int argc, char **argv) {
     const char *repo_dir = NULL;
+    const char *keys_dir = NULL;
     bool offline = false;
+    bool allow_unsigned = false;
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--repo") == 0 && i + 1 < argc) repo_dir = argv[++i];
+        else if (strcmp(argv[i], "--keys-dir") == 0 && i + 1 < argc) keys_dir = argv[++i];
         else if (strcmp(argv[i], "--offline") == 0) offline = true;
+        else if (strcmp(argv[i], "--allow-unsigned") == 0) allow_unsigned = true;
     }
     AksumManifest m;
     DiagList diags;
@@ -756,8 +957,30 @@ static int cmd_pkg_install_or_update(bool is_update, int argc, char **argv) {
         return 1;
     }
 
+    PkgLockEntry *lock_entries = NULL;
+    size_t lock_cnt = 0;
+    if (!is_update) {
+        read_lockfile("aksum.lock", &lock_entries, &lock_cnt);
+    }
+
+    PkgSigInfo *sigs = (PkgSigInfo *)ak_calloc(m.dep_count > 0 ? m.dep_count : 1, sizeof(PkgSigInfo));
+
     for (size_t i = 0; i < m.dep_count; i++) {
         AksumDep *d = &m.deps[i];
+        const char *locked_sha = NULL;
+        if (!is_update && lock_entries) {
+            for (size_t li = 0; li < lock_cnt; li++) {
+                if (strcmp(lock_entries[li].name, d->name) == 0 && lock_entries[li].sha256[0]) {
+                    locked_sha = lock_entries[li].sha256;
+                    if (d->sha256 && d->sha256[0] && strcmp(d->sha256, locked_sha) != 0) {
+                        fprintf(stderr, "aksum pkg lockfile error: '%s' manifest sha256 disagrees with aksum.lock\n", d->name);
+                        free(sigs); free(lock_entries); manifest_free(&m); diag_list_free(&diags);
+                        return 1;
+                    }
+                    break;
+                }
+            }
+        }
         if (offline && (!d->path || !d->path[0]) && !repo_dir) {
             char local_pkg[4096];
             snprintf(local_pkg, sizeof(local_pkg), ".aksum/pkgs/%s", d->name);
@@ -769,8 +992,11 @@ static int cmd_pkg_install_or_update(bool is_update, int argc, char **argv) {
         }
         char *pname = NULL, *pver = NULL, *psrc = NULL;
         char sha[65] = "";
-        const char *expected = is_update ? NULL : d->sha256;
-        if (!install_from_source(d->name, d->path, repo_dir, expected, &pname, &pver, &psrc, sha)) {
+        const char *expected = is_update ? NULL : (locked_sha ? locked_sha : d->sha256);
+        if (!install_from_source(d->name, d->path, repo_dir, expected, allow_unsigned,
+                                 keys_dir, NULL, &pname, &pver, &psrc, sha, &sigs[i])) {
+            free(sigs);
+            free(lock_entries);
             manifest_free(&m);
             diag_list_free(&diags);
             return 1;
@@ -779,6 +1005,7 @@ static int cmd_pkg_install_or_update(bool is_update, int argc, char **argv) {
             fprintf(stderr, "aksum pkg error: '%s' version %s does not satisfy constraint '%s'\n",
                     pname, pver, d->version);
             free(pname); free(pver); free(psrc);
+            free(sigs); free(lock_entries);
             manifest_free(&m);
             diag_list_free(&diags);
             return 1;
@@ -789,7 +1016,9 @@ static int cmd_pkg_install_or_update(bool is_update, int argc, char **argv) {
     }
 
     manifest_save("aksum.toml", &m, &diags);
-    write_lockfile(&m);
+    write_lockfile_ex(&m, sigs);
+    free(sigs);
+    free(lock_entries);
     manifest_free(&m);
     diag_list_free(&diags);
     return 0;
@@ -951,12 +1180,21 @@ static const char *default_keys_dir(const char *override_dir) {
     return (env && env[0]) ? env : ".aksum/keys";
 }
 
-static bool load_pkg_key_file(const char *key_path, char out_id[128], char out_fp[65], uint8_t out_secret[32]) {
+typedef struct {
+    char alg[32];
+    char key_id[128];
+    char fp[65];
+    uint8_t priv[32];
+    uint8_t pub[32];
+    bool has_priv;
+    bool has_pub;
+} PkgKeyData;
+
+static bool load_pkg_key_data(const char *key_path, PkgKeyData *out) {
     FILE *f = fopen(key_path, "rb");
     if (!f) return false;
-    out_id[0] = '\0';
-    out_fp[0] = '\0';
-    char sec_hex[128] = "";
+    memset(out, 0, sizeof(*out));
+    char priv_hex[128] = "", pub_hex[128] = "", sec_hex[128] = "";
     char line[512];
     while (fgets(line, sizeof(line), f)) {
         size_t n = strlen(line);
@@ -964,13 +1202,34 @@ static bool load_pkg_key_file(const char *key_path, char out_id[128], char out_f
         char *eq = strchr(line, '=');
         if (!eq) continue;
         *eq = '\0';
-        if (strcmp(line, "key_id") == 0) snprintf(out_id, 128, "%s", eq + 1);
-        else if (strcmp(line, "fingerprint") == 0) snprintf(out_fp, 65, "%s", eq + 1);
+        if (strcmp(line, "alg") == 0) snprintf(out->alg, sizeof(out->alg), "%s", eq + 1);
+        else if (strcmp(line, "key_id") == 0) snprintf(out->key_id, sizeof(out->key_id), "%s", eq + 1);
+        else if (strcmp(line, "fingerprint") == 0) snprintf(out->fp, sizeof(out->fp), "%s", eq + 1);
+        else if (strcmp(line, "priv_hex") == 0) snprintf(priv_hex, sizeof(priv_hex), "%s", eq + 1);
+        else if (strcmp(line, "pub_hex") == 0) snprintf(pub_hex, sizeof(pub_hex), "%s", eq + 1);
         else if (strcmp(line, "secret_hex") == 0) snprintf(sec_hex, sizeof(sec_hex), "%s", eq + 1);
     }
     fclose(f);
-    if (!out_id[0] || strlen(out_fp) != 64) return false;
-    return hex_to_bytes(sec_hex, out_secret, 32);
+    if (!out->key_id[0] || strlen(out->fp) != 64) return false;
+    if (!out->alg[0]) {
+        if (pub_hex[0] || priv_hex[0]) snprintf(out->alg, sizeof(out->alg), "ed25519");
+        else snprintf(out->alg, sizeof(out->alg), "hmac-sha256");
+    }
+    if (priv_hex[0]) {
+        if (!hex_to_bytes(priv_hex, out->priv, 32)) return false;
+        out->has_priv = true;
+    } else if (sec_hex[0]) {
+        if (!hex_to_bytes(sec_hex, out->priv, 32)) return false;
+        out->has_priv = true;
+    }
+    if (pub_hex[0]) {
+        if (!hex_to_bytes(pub_hex, out->pub, 32)) return false;
+        out->has_pub = true;
+        char calc_fp[65] = "";
+        aksum_sha256_hex(out->pub, 32, calc_fp);
+        if (!const_time_hex_eq(calc_fp, out->fp)) return false;
+    }
+    return out->has_priv || out->has_pub;
 }
 
 static int lookup_key_trust_status(const char *keys_dir, const char *fp, const char *key_id) {
@@ -1062,29 +1321,57 @@ static int cmd_pkg_keygen(int argc, char **argv) {
     const char *kdir = default_keys_dir(keys_dir_arg);
     if (!project_mkdir_p(kdir)) return 1;
 
-    uint8_t secret[32];
-    FILE *ur = fopen("/dev/urandom", "rb");
-    if (!ur || fread(secret, 1, 32, ur) != 32) {
-        if (ur) fclose(ur);
-        fprintf(stderr, "aksum pkg keygen: failed to read /dev/urandom\n");
+    if (!pkg_crypto_init()) {
+        fprintf(stderr, "aksum pkg keygen: OpenSSL libcrypto.so.3 unavailable for Ed25519\n");
         return 1;
     }
-    fclose(ur);
 
-    char fp[65] = "", sec_hex[65] = "";
-    aksum_sha256_hex(secret, 32, fp);
-    bytes_to_hex(secret, 32, sec_hex);
+    AkEvpPkeyCtx *kctx = g_pkg_crypto.EVP_PKEY_CTX_new_from_name(NULL, "ED25519", NULL);
+    AkEvpPkey *pkey = NULL;
+    if (!kctx || g_pkg_crypto.EVP_PKEY_keygen_init(kctx) <= 0 ||
+        g_pkg_crypto.EVP_PKEY_keygen(kctx, &pkey) <= 0 || !pkey) {
+        if (kctx) g_pkg_crypto.EVP_PKEY_CTX_free(kctx);
+        fprintf(stderr, "aksum pkg keygen: Ed25519 key generation failed\n");
+        return 1;
+    }
+    g_pkg_crypto.EVP_PKEY_CTX_free(kctx);
 
-    char key_path[4096];
+    uint8_t priv[32], pub[32];
+    size_t priv_len = 32, pub_len = 32;
+    if (g_pkg_crypto.EVP_PKEY_get_raw_private_key(pkey, priv, &priv_len) <= 0 || priv_len != 32 ||
+        g_pkg_crypto.EVP_PKEY_get_raw_public_key(pkey, pub, &pub_len) <= 0 || pub_len != 32) {
+        g_pkg_crypto.EVP_PKEY_free(pkey);
+        fprintf(stderr, "aksum pkg keygen: failed to extract raw Ed25519 key bytes\n");
+        return 1;
+    }
+    g_pkg_crypto.EVP_PKEY_free(pkey);
+
+    char fp[65] = "", priv_hex[65] = "", pub_hex[65] = "";
+    aksum_sha256_hex(pub, 32, fp);
+    bytes_to_hex(priv, 32, priv_hex);
+    bytes_to_hex(pub, 32, pub_hex);
+
+    char key_path[4096], pub_path[4096];
     snprintf(key_path, sizeof(key_path), "%s/%s.key", kdir, key_id);
+    snprintf(pub_path, sizeof(pub_path), "%s/%s.pub", kdir, key_id);
+
     FILE *kf = fopen(key_path, "wb");
     if (!kf) { fprintf(stderr, "aksum pkg keygen: cannot write '%s'\n", key_path); return 1; }
-    fprintf(kf, "key_id=%s\nfingerprint=%s\nsecret_hex=%s\n", key_id, fp, sec_hex);
+    fprintf(kf, "alg=ed25519\nkey_id=%s\nfingerprint=%s\npriv_hex=%s\npub_hex=%s\n",
+            key_id, fp, priv_hex, pub_hex);
     fclose(kf);
     chmod(key_path, 0600);
 
+    FILE *pf = fopen(pub_path, "wb");
+    if (!pf) { fprintf(stderr, "aksum pkg keygen: cannot write '%s'\n", pub_path); return 1; }
+    fprintf(pf, "alg=ed25519\nkey_id=%s\nfingerprint=%s\npub_hex=%s\n",
+            key_id, fp, pub_hex);
+    fclose(pf);
+    chmod(pub_path, 0644);
+
     if (!update_key_trust_db(kdir, fp, key_id, "trusted")) return 1;
-    printf("Generated signing key '%s'\n  key_file   : %s\n  fingerprint: %s\n", key_id, key_path, fp);
+    printf("Generated signing key '%s' (Ed25519)\n  key_file   : %s\n  pub_file   : %s\n  fingerprint: %s\n",
+           key_id, key_path, pub_path, fp);
     return 0;
 }
 
@@ -1114,14 +1401,13 @@ static int cmd_pkg_sign(int argc, char **argv) {
         sig_file = default_sig;
     }
 
-    char key_id[128] = "", fp[65] = "";
-    uint8_t secret[32];
-    if (!load_pkg_key_file(key_file, key_id, fp, secret)) {
-        fprintf(stderr, "aksum pkg sign: cannot load key '%s'\n", key_file);
+    PkgKeyData kd;
+    if (!load_pkg_key_data(key_file, &kd) || !kd.has_priv) {
+        fprintf(stderr, "aksum pkg sign: cannot load private signing key '%s'\n", key_file);
         return 1;
     }
-    if (lookup_key_trust_status(kdir, fp, key_id) < 0) {
-        fprintf(stderr, "aksum pkg sign: key '%s' is revoked\n", key_id);
+    if (lookup_key_trust_status(kdir, kd.fp, kd.key_id) < 0) {
+        fprintf(stderr, "aksum pkg sign: key '%s' is revoked\n", kd.key_id);
         return 1;
     }
 
@@ -1131,38 +1417,54 @@ static int cmd_pkg_sign(int argc, char **argv) {
         return 1;
     }
 
-    uint8_t mac[32];
-    pkg_hmac_sha256(secret, 32, (const uint8_t *)pkg_sha, 64, mac);
-    char mac_hex[65] = "";
-    bytes_to_hex(mac, 32, mac_hex);
-
     FILE *sf = fopen(sig_file, "wb");
     if (!sf) {
         fprintf(stderr, "aksum pkg sign: cannot write signature '%s'\n", sig_file);
         return 1;
     }
-    fprintf(sf, "sig_v=1\nalg=hmac-sha256\nkey_id=%s\nfingerprint=%s\nsha256=%s\nhmac_sha256=%s\n",
-            key_id, fp, pkg_sha, mac_hex);
+
+    if (strcmp(kd.alg, "ed25519") == 0) {
+        if (!pkg_crypto_init()) {
+            fclose(sf);
+            fprintf(stderr, "aksum pkg sign: OpenSSL libcrypto.so.3 unavailable\n");
+            return 1;
+        }
+        AkEvpPkey *pkey = g_pkg_crypto.EVP_PKEY_new_raw_private_key(AK_EVP_PKEY_ED25519, NULL, kd.priv, 32);
+        AkEvpMdCtx *mctx = g_pkg_crypto.EVP_MD_CTX_new();
+        uint8_t sig[64];
+        size_t sig_len = sizeof(sig);
+        bool ok = pkey && mctx &&
+                  g_pkg_crypto.EVP_DigestSignInit(mctx, NULL, NULL, NULL, pkey) == 1 &&
+                  g_pkg_crypto.EVP_DigestSign(mctx, sig, &sig_len, (const uint8_t *)pkg_sha, 64) == 1 &&
+                  sig_len == 64;
+        if (mctx) g_pkg_crypto.EVP_MD_CTX_free(mctx);
+        if (pkey) g_pkg_crypto.EVP_PKEY_free(pkey);
+        if (!ok) {
+            fclose(sf);
+            fprintf(stderr, "aksum pkg sign: Ed25519 signature failure\n");
+            return 1;
+        }
+        char pub_hex[65] = "", sig_hex[129] = "";
+        bytes_to_hex(kd.pub, 32, pub_hex);
+        bytes_to_hex(sig, 64, sig_hex);
+        fprintf(sf, "sig_v=2\nalg=ed25519\nkey_id=%s\nfingerprint=%s\npub_hex=%s\nsha256=%s\nsig_hex=%s\n",
+                kd.key_id, kd.fp, pub_hex, pkg_sha, sig_hex);
+    } else {
+        uint8_t mac[32];
+        pkg_hmac_sha256(kd.priv, 32, (const uint8_t *)pkg_sha, 64, mac);
+        char mac_hex[65] = "";
+        bytes_to_hex(mac, 32, mac_hex);
+        fprintf(sf, "sig_v=1\nalg=hmac-sha256\nkey_id=%s\nfingerprint=%s\nsha256=%s\nhmac_sha256=%s\n",
+                kd.key_id, kd.fp, pkg_sha, mac_hex);
+    }
     fclose(sf);
-    printf("Signed %s -> %s (key=%s, fp=%.12s...)\n", pkg_path, sig_file, key_id, fp);
+    printf("Signed %s -> %s (alg=%s, key=%s, fp=%.12s...)\n", pkg_path, sig_file, kd.alg, kd.key_id, kd.fp);
     return 0;
 }
 
-static int cmd_pkg_verify(int argc, char **argv) {
-    if (argc < 4) {
-        fprintf(stderr, "Usage: aksum pkg verify <file.akpkg> [--sig <sig_file>] [--key <key_file>] [--keys-dir <dir>]\n");
-        return 1;
-    }
-    const char *pkg_path = argv[3];
-    const char *key_file = NULL;
-    const char *sig_file = NULL;
-    const char *keys_dir_arg = NULL;
-    for (int i = 4; i < argc; i++) {
-        if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) key_file = argv[++i];
-        else if (strcmp(argv[i], "--sig") == 0 && i + 1 < argc) sig_file = argv[++i];
-        else if (strcmp(argv[i], "--keys-dir") == 0 && i + 1 < argc) keys_dir_arg = argv[++i];
-    }
-    const char *kdir = default_keys_dir(keys_dir_arg);
+static bool verify_pkg_archive_sig(const char *pkg_path, const char *sig_file,
+                                   const char *key_file, const char *kdir,
+                                   bool print_ok, PkgSigInfo *out_info) {
     char default_sig[4096];
     if (!sig_file) {
         snprintf(default_sig, sizeof(default_sig), "%s.sig", pkg_path);
@@ -1172,9 +1474,10 @@ static int cmd_pkg_verify(int argc, char **argv) {
     FILE *sf = fopen(sig_file, "rb");
     if (!sf) {
         fprintf(stderr, "aksum pkg verify: missing signature '%s'\n", sig_file);
-        return 1;
+        return false;
     }
     char alg[64] = "", key_id[128] = "", fp[65] = "", sig_sha[65] = "", sig_mac[65] = "";
+    char sig_hex[160] = "", sig_pub_hex[80] = "";
     char line[512];
     while (fgets(line, sizeof(line), sf)) {
         size_t n = strlen(line);
@@ -1187,65 +1490,137 @@ static int cmd_pkg_verify(int argc, char **argv) {
         else if (strcmp(line, "fingerprint") == 0) snprintf(fp, sizeof(fp), "%s", eq + 1);
         else if (strcmp(line, "sha256") == 0) snprintf(sig_sha, sizeof(sig_sha), "%s", eq + 1);
         else if (strcmp(line, "hmac_sha256") == 0) snprintf(sig_mac, sizeof(sig_mac), "%s", eq + 1);
+        else if (strcmp(line, "sig_hex") == 0) snprintf(sig_hex, sizeof(sig_hex), "%s", eq + 1);
+        else if (strcmp(line, "pub_hex") == 0) snprintf(sig_pub_hex, sizeof(sig_pub_hex), "%s", eq + 1);
     }
     fclose(sf);
 
-    if (strcmp(alg, "hmac-sha256") != 0 || !key_id[0] || strlen(fp) != 64 ||
-        strlen(sig_sha) != 64 || strlen(sig_mac) != 64) {
+    bool is_ed = (strcmp(alg, "ed25519") == 0);
+    bool is_hmac = (strcmp(alg, "hmac-sha256") == 0);
+    if ((!is_ed && !is_hmac) || !key_id[0] || strlen(fp) != 64 || strlen(sig_sha) != 64 ||
+        (is_ed && strlen(sig_hex) != 128) || (is_hmac && strlen(sig_mac) != 64)) {
         fprintf(stderr, "aksum pkg verify: malformed signature '%s'\n", sig_file);
-        return 1;
+        return false;
     }
 
     int trust = lookup_key_trust_status(kdir, fp, key_id);
     if (trust < 0) {
         fprintf(stderr, "aksum pkg verify FAIL: key '%s' (%.12s...) has been REVOKED\n", key_id, fp);
-        return 1;
+        return false;
     }
     if (trust == 0) {
         fprintf(stderr, "aksum pkg verify FAIL: key '%s' (%.12s...) is not in trusted store\n", key_id, fp);
-        return 1;
+        return false;
     }
 
     char resolved_key[4096];
     if (!key_file) {
-        if (!pkg_is_safe_rel_path(key_id) || strchr(key_id, '/')) return 1;
-        snprintf(resolved_key, sizeof(resolved_key), "%s/%s.key", kdir, key_id);
+        if (!pkg_is_safe_rel_path(key_id) || strchr(key_id, '/')) return false;
+        if (is_ed) {
+            snprintf(resolved_key, sizeof(resolved_key), "%s/%s.pub", kdir, key_id);
+            struct stat kst;
+            if (stat(resolved_key, &kst) != 0) {
+                snprintf(resolved_key, sizeof(resolved_key), "%s/%s.key", kdir, key_id);
+            }
+        } else {
+            snprintf(resolved_key, sizeof(resolved_key), "%s/%s.key", kdir, key_id);
+        }
         key_file = resolved_key;
     }
 
-    char loaded_id[128] = "", loaded_fp[65] = "";
-    uint8_t secret[32];
-    if (!load_pkg_key_file(key_file, loaded_id, loaded_fp, secret)) {
+    PkgKeyData kd;
+    if (!load_pkg_key_data(key_file, &kd)) {
         fprintf(stderr, "aksum pkg verify FAIL: cannot load key '%s'\n", key_file);
-        return 1;
+        return false;
     }
-    if (!const_time_hex_eq(loaded_fp, fp)) {
+    if (!const_time_hex_eq(kd.fp, fp)) {
         fprintf(stderr, "aksum pkg verify FAIL: key fingerprint mismatch\n");
-        return 1;
+        return false;
     }
 
     char actual_sha[65] = "";
     if (!aksum_sha256_file_hex(pkg_path, actual_sha) || !const_time_hex_eq(actual_sha, sig_sha)) {
         fprintf(stderr, "aksum pkg verify FAIL: package digest mismatch\n");
-        return 1;
+        return false;
     }
 
-    uint8_t mac[32];
-    pkg_hmac_sha256(secret, 32, (const uint8_t *)actual_sha, 64, mac);
-    char actual_mac[65] = "";
-    bytes_to_hex(mac, 32, actual_mac);
-    if (!const_time_hex_eq(actual_mac, sig_mac)) {
-        fprintf(stderr, "aksum pkg verify FAIL: invalid HMAC signature\n");
-        return 1;
+    if (is_ed) {
+        if (!kd.has_pub) {
+            fprintf(stderr, "aksum pkg verify FAIL: key '%s' lacks Ed25519 public key\n", key_file);
+            return false;
+        }
+        if (sig_pub_hex[0]) {
+            char loaded_pub_hex[65] = "";
+            bytes_to_hex(kd.pub, 32, loaded_pub_hex);
+            if (!const_time_hex_eq(loaded_pub_hex, sig_pub_hex)) {
+                fprintf(stderr, "aksum pkg verify FAIL: public key mismatch vs signature\n");
+                return false;
+            }
+        }
+        uint8_t sig_bytes[64];
+        if (!hex_to_bytes(sig_hex, sig_bytes, 64)) return false;
+        if (!pkg_crypto_init()) {
+            fprintf(stderr, "aksum pkg verify FAIL: OpenSSL libcrypto.so.3 unavailable\n");
+            return false;
+        }
+        AkEvpPkey *pub_pkey = g_pkg_crypto.EVP_PKEY_new_raw_public_key(AK_EVP_PKEY_ED25519, NULL, kd.pub, 32);
+        AkEvpMdCtx *mctx = g_pkg_crypto.EVP_MD_CTX_new();
+        int vr = 0;
+        if (pub_pkey && mctx && g_pkg_crypto.EVP_DigestVerifyInit(mctx, NULL, NULL, NULL, pub_pkey) == 1) {
+            vr = g_pkg_crypto.EVP_DigestVerify(mctx, sig_bytes, 64, (const uint8_t *)actual_sha, 64);
+        }
+        if (mctx) g_pkg_crypto.EVP_MD_CTX_free(mctx);
+        if (pub_pkey) g_pkg_crypto.EVP_PKEY_free(pub_pkey);
+        if (vr != 1) {
+            fprintf(stderr, "aksum pkg verify FAIL: invalid Ed25519 signature\n");
+            return false;
+        }
+    } else {
+        if (!kd.has_priv) return false;
+        uint8_t mac[32];
+        pkg_hmac_sha256(kd.priv, 32, (const uint8_t *)actual_sha, 64, mac);
+        char actual_mac[65] = "";
+        bytes_to_hex(mac, 32, actual_mac);
+        if (!const_time_hex_eq(actual_mac, sig_mac)) {
+            fprintf(stderr, "aksum pkg verify FAIL: invalid HMAC signature\n");
+            return false;
+        }
     }
 
-    printf("Verified signature OK: %s (key=%s, fp=%.12s...)\n", pkg_path, key_id, fp);
-    return 0;
+    if (out_info) {
+        memset(out_info, 0, sizeof(*out_info));
+        snprintf(out_info->alg, sizeof(out_info->alg), "%.31s", alg);
+        snprintf(out_info->key_id, sizeof(out_info->key_id), "%s", key_id);
+        snprintf(out_info->fp, sizeof(out_info->fp), "%s", fp);
+        out_info->sig_verified = true;
+    }
+    if (print_ok) {
+        printf("Verified signature OK: %s (alg=%s, key=%s, fp=%.12s...)\n", pkg_path, alg, key_id, fp);
+    }
+    return true;
+}
+
+static int cmd_pkg_verify(int argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "Usage: aksum pkg verify <file.akpkg> [--sig <sig_file>] [--key <key_or_pub_file>] [--keys-dir <dir>]\n");
+        return 1;
+    }
+    const char *pkg_path = argv[3];
+    const char *key_file = NULL;
+    const char *sig_file = NULL;
+    const char *keys_dir_arg = NULL;
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) key_file = argv[++i];
+        else if (strcmp(argv[i], "--sig") == 0 && i + 1 < argc) sig_file = argv[++i];
+        else if (strcmp(argv[i], "--keys-dir") == 0 && i + 1 < argc) keys_dir_arg = argv[++i];
+    }
+    const char *kdir = default_keys_dir(keys_dir_arg);
+    return verify_pkg_archive_sig(pkg_path, sig_file, key_file, kdir, true, NULL) ? 0 : 1;
 }
 
 static int cmd_pkg_trust_or_revoke(bool is_revoke, int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "Usage: aksum pkg %s <key_file_or_id_or_fingerprint> [--keys-dir <dir>]\n",
+        fprintf(stderr, "Usage: aksum pkg %s <key_or_pub_or_id_or_fingerprint> [--keys-dir <dir>]\n",
                 is_revoke ? "revoke" : "trust");
         return 1;
     }
@@ -1256,20 +1631,38 @@ static int cmd_pkg_trust_or_revoke(bool is_revoke, int argc, char **argv) {
     }
     const char *kdir = default_keys_dir(keys_dir_arg);
 
-    char key_id[128] = "", fp[65] = "";
-    uint8_t secret[32];
-    if (load_pkg_key_file(spec, key_id, fp, secret)) {
-        if (!update_key_trust_db(kdir, fp, key_id, is_revoke ? "revoked" : "trusted")) return 1;
-        printf("%s key '%s' (fp=%.12s...)\n", is_revoke ? "Revoked" : "Trusted", key_id, fp);
+    PkgKeyData kd;
+    if (load_pkg_key_data(spec, &kd)) {
+        if (!update_key_trust_db(kdir, kd.fp, kd.key_id, is_revoke ? "revoked" : "trusted")) return 1;
+        if (!is_revoke && kd.has_pub) {
+            char dst_pub[4096];
+            snprintf(dst_pub, sizeof(dst_pub), "%s/%s.pub", kdir, kd.key_id);
+            struct stat pst;
+            if (stat(dst_pub, &pst) != 0) {
+                FILE *pf = fopen(dst_pub, "wb");
+                if (pf) {
+                    char pub_hex[65] = "";
+                    bytes_to_hex(kd.pub, 32, pub_hex);
+                    fprintf(pf, "alg=ed25519\nkey_id=%s\nfingerprint=%s\npub_hex=%s\n",
+                            kd.key_id, kd.fp, pub_hex);
+                    fclose(pf);
+                }
+            }
+        }
+        printf("%s key '%s' (fp=%.12s...)\n", is_revoke ? "Revoked" : "Trusted", kd.key_id, kd.fp);
         return 0;
     }
 
     char candidate_key[4096];
     if (pkg_is_safe_rel_path(spec) && !strchr(spec, '/')) {
-        snprintf(candidate_key, sizeof(candidate_key), "%s/%s.key", kdir, spec);
-        if (load_pkg_key_file(candidate_key, key_id, fp, secret)) {
-            if (!update_key_trust_db(kdir, fp, key_id, is_revoke ? "revoked" : "trusted")) return 1;
-            printf("%s key '%s' (fp=%.12s...)\n", is_revoke ? "Revoked" : "Trusted", key_id, fp);
+        snprintf(candidate_key, sizeof(candidate_key), "%s/%s.pub", kdir, spec);
+        if (!load_pkg_key_data(candidate_key, &kd)) {
+            snprintf(candidate_key, sizeof(candidate_key), "%s/%s.key", kdir, spec);
+            if (!load_pkg_key_data(candidate_key, &kd)) kd.key_id[0] = '\0';
+        }
+        if (kd.key_id[0]) {
+            if (!update_key_trust_db(kdir, kd.fp, kd.key_id, is_revoke ? "revoked" : "trusted")) return 1;
+            printf("%s key '%s' (fp=%.12s...)\n", is_revoke ? "Revoked" : "Trusted", kd.key_id, kd.fp);
             return 0;
         }
     }
@@ -1434,14 +1827,14 @@ int pkg_cmd_dispatch(int argc, char **argv) {
                "  aksum pkg pack [-o <file.akpkg>]\n"
                "  aksum pkg publish [--repo <dir>]\n"
                "  aksum pkg keygen [--name <id>] [--keys-dir <dir>]\n"
-               "  aksum pkg sign <file.akpkg> [--key <key_file>] [--sig <sig_file>]\n"
-               "  aksum pkg verify <file.akpkg> [--sig <sig_file>] [--key <key_file>]\n"
-               "  aksum pkg trust <key_file_or_id> [--keys-dir <dir>]\n"
+               "  aksum pkg sign <file.akpkg> [--key <key_file>] [--sig <sig_file>] [--keys-dir <dir>]\n"
+               "  aksum pkg verify <file.akpkg> [--sig <sig_file>] [--key <key_or_pub>] [--keys-dir <dir>]\n"
+               "  aksum pkg trust <key_or_pub_or_id> [--keys-dir <dir>]\n"
                "  aksum pkg revoke <key_id_or_fp> [--keys-dir <dir>]\n"
-               "  aksum pkg add <name_or_path> [--path <dir_or_akpkg>] [--repo <dir>]\n"
+               "  aksum pkg add <name_or_path> [--path <dir_or_akpkg>] [--repo <dir>] [--keys-dir <dir>] [--allow-unsigned]\n"
                "  aksum pkg remove <name>\n"
-               "  aksum pkg install [--offline] [--repo <dir>]\n"
-               "  aksum pkg update [--repo <dir>]\n"
+               "  aksum pkg install [--offline] [--repo <dir>] [--keys-dir <dir>] [--allow-unsigned]\n"
+               "  aksum pkg update [--repo <dir>] [--keys-dir <dir>] [--allow-unsigned]\n"
                "  aksum pkg audit [--json]\n"
                "  aksum pkg graph\n"
                "  aksum pkg list\n"

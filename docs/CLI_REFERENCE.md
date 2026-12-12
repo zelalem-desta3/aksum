@@ -15,8 +15,9 @@
 | `aksum pkg <subcmd>` | Offline package manager (`init`, `build`, `publish`, `audit [--json]`, `graph`, `keygen`, `sign`, `verify`, `trust`, `revoke`, `add`, `remove`, `install`, `update`, `list`, `info`) |
 | `aksum doc [path] [-o dir]` | Extract `///` doc comments into offline `API.md` + `index.html` |
 | `aksum debug <exe> [-- args]` | Launch interactive `ptrace` native debugger (`akdb`) |
+| `aksum dap` | Start Debug Adapter Protocol (DAP) JSON-RPC server over stdin/stdout |
 | `aksum prof [--freq N] [--out f] <exe\|file.ak>` | Statistical PC + `rusage` native profiler |
-| `aksum lsp` | Start JSON-RPC 2.0 Language Server on stdin/stdout |
+| `aksum lsp` | Start workspace-aware JSON-RPC 2.0 Language Server on stdin/stdout |
 | `aksum doctor` | Report standalone engine and environment readiness |
 | `aksum version` | Print compiler version and target ABI |
 
@@ -26,6 +27,10 @@
 - `-c` / `--emit-obj`, `--shared`, `--lib`: Emit `.o` (`ET_REL`), `.so` (`ET_DYN`), or `.a` archive
 - `--freestanding`, `--no-runtime`: Emit freestanding ELF64 binary without AKSUM OS runtime startup
 - `--target <triple>`: Set/validate target triple (supported: `x86_64-linux`; unsupported triples error clearly)
+- `--profile <debug|release>`: Select debug (`-O0` + DWARF-4) or release (`-O2`) build profile
+- `--emit-llvm`: Emit typed textual LLVM IR (`.ll`) instead of native ELF64 binary
+- `--emit-arm64-elf-experimental`: Emit experimental static AArch64 (`EM_AARCH64`) ELF64 binary
+- `--allow-unsigned`: Allow installing unsigned/untrusted `.akpkg` archives during `aksum pkg add`/`install`
 - `--soname <name>`, `--emit-header <file.h>`: Set `DT_SONAME` and generate C ABI header for `@export`/`@repr(C)` declarations
 - `-l<lib>`, `-L<dir>`: Link external shared libraries dynamically (`PT_INTERP`/`DT_NEEDED`)
 - `-O0` / `--debug`, `-O1`, `-O2` / `--release`, `-O3`, `-Os`, `-Oz`: Optimization profile

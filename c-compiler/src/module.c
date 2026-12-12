@@ -257,11 +257,23 @@ static void merge_program_into(ModLoader *ml, ASTNode *sub, bool is_root) {
     sub->as.program.function_count = 0;
 
     for (size_t i = 0; i < sub->as.program.extern_fn_count; i++) {
+        ASTNode *xfn = sub->as.program.extern_fns[i];
+        bool dup_x = false;
+        for (size_t k = 0; k < m->as.program.extern_fn_count; k++) {
+            if (strcmp(m->as.program.extern_fns[k]->as.func.name, xfn->as.func.name) == 0) {
+                dup_x = true;
+                break;
+            }
+        }
+        if (dup_x) {
+            ast_free(xfn);
+            continue;
+        }
         if (m->as.program.extern_fn_count == ml->xcap) {
             ml->xcap = ml->xcap == 0 ? 8 : ml->xcap * 2;
             m->as.program.extern_fns = (ASTNode **)ak_realloc(m->as.program.extern_fns, ml->xcap * sizeof(ASTNode *));
         }
-        m->as.program.extern_fns[m->as.program.extern_fn_count++] = sub->as.program.extern_fns[i];
+        m->as.program.extern_fns[m->as.program.extern_fn_count++] = xfn;
     }
     free(sub->as.program.extern_fns);
     sub->as.program.extern_fns = NULL;

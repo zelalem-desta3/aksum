@@ -1870,6 +1870,9 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
             } else if (strcmp(c, "__ak_syscall6") == 0) {
                 rt_target = "aksum_rt_syscall6";
                 ret_ty = IR_TY_I64;
+            } else if (strcmp(c, "__ak_ccall") == 0) {
+                rt_target = "aksum_rt_ccall";
+                ret_ty = IR_TY_I64;
             } else if (strcmp(c, "__ak_alloc") == 0) {
                 rt_target = "aksum_rt_alloc";
                 ret_ty = IR_TY_I64;

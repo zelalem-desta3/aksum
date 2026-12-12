@@ -24,6 +24,7 @@ typedef struct {
     uint32_t lbl_memcpy;
     uint32_t lbl_shutdown;
     uint32_t lbl_syscall6;
+    uint32_t lbl_ccall;
     uint32_t lbl_mem_read8;
     uint32_t lbl_mem_write8;
     uint32_t lbl_mem_read64;

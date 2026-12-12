@@ -2,7 +2,7 @@ CC ?= gcc
 AR ?= ar
 CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -Iinclude
 SAN_FLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude
-LDFLAGS :=
+LDFLAGS := -ldl
 
 BUILD_DIR := build
 OBJ_DIR := $(BUILD_DIR)/obj
@@ -29,6 +29,9 @@ LIB_SRCS := \
 	src/linker.c \
 	src/rt_x86_64.c \
 	src/codegen_elf64.c \
+	src/codegen_llvm.c \
+	src/arm64_enc.c \
+	src/codegen_arm64.c \
 	src/module.c \
 	src/toolchain.c \
 	src/sha256.c \
@@ -36,6 +39,7 @@ LIB_SRCS := \
 	src/pkg.c \
 	src/docgen.c \
 	src/debugger.c \
+	src/dap.c \
 	src/lsp.c
 
 LIB_OBJS := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(LIB_SRCS))

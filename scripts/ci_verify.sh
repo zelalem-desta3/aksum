@@ -25,10 +25,15 @@ h3=$(sha256sum "${TMP_BOOT}/stage3" | awk '{print $1}')
 test "$h2" = "$h3"
 echo "Bootstrap fixpoint OK: sha256=${h2}"
 
-echo "[3/8] Conformance, concurrency stress, and 23-module stdlib stability..."
+echo "[3/8] Conformance, concurrency stress, 23-module stdlib stability, and AKSUM 2.2 TLS/typography..."
 "$AKSUM" run tests/conformance_v21.ak
 "$AKSUM" run tests/concurrency_stress.ak
 "$AKSUM" run tests/stdlib_stability.ak
+"$AKSUM" run tests/net_tls_v22.ak
+"$AKSUM" run tests/ethiopic_typography_v22.ak
+"$AKSUM" run tests/std_tests.ak -- --hello
+"$AKSUM" run tests/std2_tests.ak
+(cd tools/aksum_selfhost && timeout 15s "$AKSUM" test)
 
 echo "[4/8] Showcase apps 01..11 build + test..."
 for d in apps/01_task_cli apps/02_file_util apps/03_http_api apps/04_net_diag apps/05_csv_proc apps/06_concurrent apps/07_pkg_consumer/mathlib apps/07_pkg_consumer/app apps/08_db_rest_api apps/09_gui_app apps/10_freestanding apps/11_c_ffi; do
@@ -36,8 +41,12 @@ for d in apps/01_task_cli apps/02_file_util apps/03_http_api apps/04_net_diag ap
 done
 
 echo "[5/8] Cross-arch target honesty check..."
-if "$AKSUM" build --target aarch64-linux examples/hello_geez.ak -o "${TMP_BOOT}/bad" 2>/dev/null; then
+if "$AKSUM" build --target aarch64-linux examples/hello_geez.ak -o "${TMP_BOOT}/bad_arm64" 2>/dev/null; then
   echo "ERROR: expected --target aarch64-linux to fail" >&2
+  exit 1
+fi
+if "$AKSUM" build --target riscv64-linux examples/hello_geez.ak -o "${TMP_BOOT}/bad_rv64" 2>/dev/null; then
+  echo "ERROR: expected --target riscv64-linux to fail" >&2
   exit 1
 fi
 

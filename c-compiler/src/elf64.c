@@ -103,6 +103,213 @@ static uint32_t bv_add_str(ByteVec *v, const char *s) {
     return off;
 }
 
+static void bv_add_u8(ByteVec *v, uint8_t b) { bv_append(v, &b, 1); }
+static void bv_add_u16(ByteVec *v, uint16_t w) { bv_append(v, &w, 2); }
+static void bv_add_u32(ByteVec *v, uint32_t d) { bv_append(v, &d, 4); }
+static void bv_add_u64(ByteVec *v, uint64_t q) { bv_append(v, &q, 8); }
+
+static void bv_add_uleb128(ByteVec *v, uint64_t val) {
+    do {
+        uint8_t byte = (uint8_t)(val & 0x7Fu);
+        val >>= 7;
+        if (val != 0) byte |= 0x80u;
+        bv_add_u8(v, byte);
+    } while (val != 0);
+}
+
+static void bv_add_sleb128(ByteVec *v, int64_t val) {
+    bool more = true;
+    while (more) {
+        uint8_t byte = (uint8_t)(val & 0x7Fu);
+        val >>= 7;
+        bool sign_bit = (byte & 0x40u) != 0;
+        if ((val == 0 && !sign_bit) || (val == -1 && sign_bit)) {
+            more = false;
+        } else {
+            byte |= 0x80u;
+        }
+        bv_add_u8(v, byte);
+    }
+}
+
+static void build_dwarf4_sections(const Elf64ImageSpec *spec,
+                                  ByteVec *dbg_str,
+                                  ByteVec *dbg_abbrev,
+                                  ByteVec *dbg_info,
+                                  ByteVec *dbg_line) {
+    uint32_t s_prod = bv_add_str(dbg_str, "AKSUM Native 2.2 (x86_64-linux)");
+    uint32_t s_unit = bv_add_str(dbg_str, "aksum_program.ak");
+    uint32_t s_i64 = bv_add_str(dbg_str, "i64");
+
+    /* .debug_abbrev */
+    /* 1: DW_TAG_compile_unit (0x11), children=1 */
+    bv_add_uleb128(dbg_abbrev, 1);
+    bv_add_uleb128(dbg_abbrev, 0x11);
+    bv_add_u8(dbg_abbrev, 1);
+    bv_add_uleb128(dbg_abbrev, 0x25); bv_add_uleb128(dbg_abbrev, 0x0e); /* DW_AT_producer, strp */
+    bv_add_uleb128(dbg_abbrev, 0x13); bv_add_uleb128(dbg_abbrev, 0x05); /* DW_AT_language, data2 */
+    bv_add_uleb128(dbg_abbrev, 0x03); bv_add_uleb128(dbg_abbrev, 0x0e); /* DW_AT_name, strp */
+    bv_add_uleb128(dbg_abbrev, 0x10); bv_add_uleb128(dbg_abbrev, 0x17); /* DW_AT_stmt_list, sec_offset */
+    bv_add_uleb128(dbg_abbrev, 0x11); bv_add_uleb128(dbg_abbrev, 0x01); /* DW_AT_low_pc, addr */
+    bv_add_uleb128(dbg_abbrev, 0x12); bv_add_uleb128(dbg_abbrev, 0x07); /* DW_AT_high_pc, data8 */
+    bv_add_u8(dbg_abbrev, 0); bv_add_u8(dbg_abbrev, 0);
+
+    /* 2: DW_TAG_base_type (0x24), children=0 */
+    bv_add_uleb128(dbg_abbrev, 2);
+    bv_add_uleb128(dbg_abbrev, 0x24);
+    bv_add_u8(dbg_abbrev, 0);
+    bv_add_uleb128(dbg_abbrev, 0x0b); bv_add_uleb128(dbg_abbrev, 0x0b); /* DW_AT_byte_size, data1 */
+    bv_add_uleb128(dbg_abbrev, 0x3e); bv_add_uleb128(dbg_abbrev, 0x0b); /* DW_AT_encoding, data1 */
+    bv_add_uleb128(dbg_abbrev, 0x03); bv_add_uleb128(dbg_abbrev, 0x0e); /* DW_AT_name, strp */
+    bv_add_u8(dbg_abbrev, 0); bv_add_u8(dbg_abbrev, 0);
+
+    /* 3: DW_TAG_subprogram (0x2e), children=1 */
+    bv_add_uleb128(dbg_abbrev, 3);
+    bv_add_uleb128(dbg_abbrev, 0x2e);
+    bv_add_u8(dbg_abbrev, 1);
+    bv_add_uleb128(dbg_abbrev, 0x03); bv_add_uleb128(dbg_abbrev, 0x0e); /* DW_AT_name, strp */
+    bv_add_uleb128(dbg_abbrev, 0x11); bv_add_uleb128(dbg_abbrev, 0x01); /* DW_AT_low_pc, addr */
+    bv_add_uleb128(dbg_abbrev, 0x12); bv_add_uleb128(dbg_abbrev, 0x07); /* DW_AT_high_pc, data8 */
+    bv_add_uleb128(dbg_abbrev, 0x40); bv_add_uleb128(dbg_abbrev, 0x18); /* DW_AT_frame_base, exprloc */
+    bv_add_u8(dbg_abbrev, 0); bv_add_u8(dbg_abbrev, 0);
+
+    /* 4: DW_TAG_variable (0x34), children=0 */
+    bv_add_uleb128(dbg_abbrev, 4);
+    bv_add_uleb128(dbg_abbrev, 0x34);
+    bv_add_u8(dbg_abbrev, 0);
+    bv_add_uleb128(dbg_abbrev, 0x03); bv_add_uleb128(dbg_abbrev, 0x0e); /* DW_AT_name, strp */
+    bv_add_uleb128(dbg_abbrev, 0x49); bv_add_uleb128(dbg_abbrev, 0x13); /* DW_AT_type, ref4 */
+    bv_add_uleb128(dbg_abbrev, 0x02); bv_add_uleb128(dbg_abbrev, 0x18); /* DW_AT_location, exprloc */
+    bv_add_u8(dbg_abbrev, 0); bv_add_u8(dbg_abbrev, 0);
+
+    bv_add_u8(dbg_abbrev, 0); /* end of abbrev table */
+
+    /* .debug_info (DWARF-4 32-bit unit) */
+    bv_add_u32(dbg_info, 0); /* unit_length placeholder */
+    bv_add_u16(dbg_info, 4); /* DWARF version 4 */
+    bv_add_u32(dbg_info, 0); /* debug_abbrev_offset */
+    bv_add_u8(dbg_info, 8);  /* address_size */
+
+    bv_add_uleb128(dbg_info, 1); /* CU DIE */
+    bv_add_u32(dbg_info, s_prod);
+    bv_add_u16(dbg_info, 0x000c); /* DW_LANG_C99 */
+    bv_add_u32(dbg_info, s_unit);
+    bv_add_u32(dbg_info, 0);      /* stmt_list */
+    bv_add_u64(dbg_info, spec->text_vaddr);
+    bv_add_u64(dbg_info, (uint64_t)spec->text_size);
+
+    uint32_t i64_type_off = (uint32_t)dbg_info->len;
+    bv_add_uleb128(dbg_info, 2); /* i64 base_type DIE */
+    bv_add_u8(dbg_info, 8);
+    bv_add_u8(dbg_info, 5); /* DW_ATE_signed */
+    bv_add_u32(dbg_info, s_i64);
+
+    for (size_t i = 0; i < spec->sym_count; i++) {
+        uint32_t fn_str = bv_add_str(dbg_str, spec->syms[i].name ? spec->syms[i].name : "");
+        uint64_t fn_sz = spec->syms[i].size > 0 ? spec->syms[i].size : 1;
+        bv_add_uleb128(dbg_info, 3); /* subprogram */
+        bv_add_u32(dbg_info, fn_str);
+        bv_add_u64(dbg_info, spec->syms[i].vaddr);
+        bv_add_u64(dbg_info, fn_sz);
+        bv_add_uleb128(dbg_info, 1);
+        bv_add_u8(dbg_info, 0x56); /* DW_OP_reg6 (RBP) */
+
+        if (i >= 1) {
+            uint32_t fn_idx = (uint32_t)(i - 1);
+            for (size_t v = 0; v < spec->dbg_var_count; v++) {
+                const Elf64DbgVar *vr = &spec->dbg_vars[v];
+                if (vr->fn_index != fn_idx || !vr->name || !vr->name[0]) continue;
+                uint32_t v_str = bv_add_str(dbg_str, vr->name);
+                bv_add_uleb128(dbg_info, 4); /* variable */
+                bv_add_u32(dbg_info, v_str);
+                bv_add_u32(dbg_info, i64_type_off);
+                if ((vr->type_id & 0x100u) != 0 && (vr->type_id & 0xFFu) <= 31u) {
+                    uint8_t dreg = (uint8_t)(vr->type_id & 0xFFu);
+                    bv_add_uleb128(dbg_info, 1);
+                    bv_add_u8(dbg_info, (uint8_t)(0x50u + dreg)); /* DW_OP_regN */
+                } else {
+                    ByteVec expr = {0};
+                    bv_add_u8(&expr, 0x91); /* DW_OP_fbreg */
+                    bv_add_sleb128(&expr, (int64_t)vr->rbp_offset);
+                    bv_add_uleb128(dbg_info, expr.len);
+                    bv_append(dbg_info, expr.buf, expr.len);
+                    free(expr.buf);
+                }
+            }
+        }
+        bv_add_u8(dbg_info, 0); /* end subprogram children */
+    }
+    bv_add_u8(dbg_info, 0); /* end CU children */
+    uint32_t info_len = (uint32_t)(dbg_info->len - 4);
+    memcpy(dbg_info->buf, &info_len, 4);
+
+    /* .debug_line (DWARF-4 Line Program) */
+    bv_add_u32(dbg_line, 0); /* unit_length placeholder */
+    bv_add_u16(dbg_line, 4); /* version 4 */
+    bv_add_u32(dbg_line, 0); /* header_length placeholder */
+    bv_add_u8(dbg_line, 1);  /* minimum_instruction_length */
+    bv_add_u8(dbg_line, 1);  /* maximum_operations_per_instruction (DWARF-4) */
+    bv_add_u8(dbg_line, 1);  /* default_is_stmt */
+    bv_add_u8(dbg_line, (uint8_t)(int8_t)-5); /* line_base */
+    bv_add_u8(dbg_line, 14); /* line_range */
+    bv_add_u8(dbg_line, 13); /* opcode_base */
+    static const uint8_t std_lens[12] = {0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1};
+    bv_append(dbg_line, std_lens, sizeof(std_lens));
+    bv_add_u8(dbg_line, 0); /* empty include_directories */
+    bv_append(dbg_line, "aksum_program.ak", 17);
+    bv_add_uleb128(dbg_line, 0); /* dir index */
+    bv_add_uleb128(dbg_line, 0); /* mtime */
+    bv_add_uleb128(dbg_line, 0); /* file size */
+    bv_add_u8(dbg_line, 0);      /* end file_names */
+    uint32_t line_hdr_len = (uint32_t)(dbg_line->len - 10);
+    memcpy(dbg_line->buf + 6, &line_hdr_len, 4);
+
+    uint64_t cur_addr = 0;
+    int64_t cur_line = 1;
+    bool have_addr = false;
+    for (size_t i = 0; i < spec->dbg_line_count; i++) {
+        uint64_t addr = spec->dbg_lines[i].vaddr;
+        int64_t line = spec->dbg_lines[i].line > 0 ? (int64_t)spec->dbg_lines[i].line : 1;
+        uint32_t col = spec->dbg_lines[i].column > 0 ? spec->dbg_lines[i].column : 1;
+        if (!have_addr || addr < cur_addr) {
+            bv_add_u8(dbg_line, 0x00);
+            bv_add_uleb128(dbg_line, 9);
+            bv_add_u8(dbg_line, 0x02); /* DW_LNE_set_address */
+            bv_add_u64(dbg_line, addr);
+            cur_addr = addr;
+            have_addr = true;
+        } else if (addr > cur_addr) {
+            bv_add_u8(dbg_line, 0x02); /* DW_LNS_advance_pc */
+            bv_add_uleb128(dbg_line, addr - cur_addr);
+            cur_addr = addr;
+        }
+        bv_add_u8(dbg_line, 0x05); /* DW_LNS_set_column */
+        bv_add_uleb128(dbg_line, col);
+        if (line != cur_line) {
+            bv_add_u8(dbg_line, 0x03); /* DW_LNS_advance_line */
+            bv_add_sleb128(dbg_line, line - cur_line);
+            cur_line = line;
+        }
+        bv_add_u8(dbg_line, 0x01); /* DW_LNS_copy */
+    }
+    uint64_t end_addr = spec->text_vaddr + spec->text_size;
+    if (!have_addr) {
+        bv_add_u8(dbg_line, 0x00);
+        bv_add_uleb128(dbg_line, 9);
+        bv_add_u8(dbg_line, 0x02);
+        bv_add_u64(dbg_line, end_addr);
+    } else if (end_addr > cur_addr) {
+        bv_add_u8(dbg_line, 0x02);
+        bv_add_uleb128(dbg_line, end_addr - cur_addr);
+    }
+    bv_add_u8(dbg_line, 0x00);
+    bv_add_uleb128(dbg_line, 1);
+    bv_add_u8(dbg_line, 0x01); /* DW_LNE_end_sequence */
+
+    uint32_t line_len = (uint32_t)(dbg_line->len - 4);
+    memcpy(dbg_line->buf, &line_len, 4);
+}
+
 bool elf64_write_executable(const char *path, const Elf64ImageSpec *spec, DiagList *diags) {
     if (!path || !spec) {
         diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0, "Invalid ELF64 image specification");
@@ -121,7 +328,7 @@ bool elf64_write_executable(const char *path, const Elf64ImageSpec *spec, DiagLi
     size_t rw_memsz = spec->data_size + spec->bss_size;
     if (rw_memsz == 0) rw_memsz = 16;
 
-    /* Build .shstrtab, .strtab, .symtab, .aksum_dbg */
+    /* Build .shstrtab, .strtab, .symtab, .aksum_dbg, and DWARF-4 sections */
     ByteVec shstr = {0};
     bv_add_str(&shstr, "");
     uint32_t sh_name_text = bv_add_str(&shstr, ".text");
@@ -131,6 +338,10 @@ bool elf64_write_executable(const char *path, const Elf64ImageSpec *spec, DiagLi
     uint32_t sh_name_symtab = bv_add_str(&shstr, ".symtab");
     uint32_t sh_name_strtab = bv_add_str(&shstr, ".strtab");
     uint32_t sh_name_dbg = bv_add_str(&shstr, ".aksum_dbg");
+    uint32_t sh_name_dbg_str = bv_add_str(&shstr, ".debug_str");
+    uint32_t sh_name_dbg_abbrev = bv_add_str(&shstr, ".debug_abbrev");
+    uint32_t sh_name_dbg_info = bv_add_str(&shstr, ".debug_info");
+    uint32_t sh_name_dbg_line = bv_add_str(&shstr, ".debug_line");
     uint32_t sh_name_shstrtab = bv_add_str(&shstr, ".shstrtab");
 
     ByteVec strtab = {0};
@@ -178,13 +389,20 @@ bool elf64_write_executable(const char *path, const Elf64ImageSpec *spec, DiagLi
         bv_append(&dbg, &tid, 4);
     }
 
+    ByteVec dbg_str = {0}, dbg_abbrev = {0}, dbg_info = {0}, dbg_line = {0};
+    build_dwarf4_sections(spec, &dbg_str, &dbg_abbrev, &dbg_info, &dbg_line);
+
     size_t symtab_off = align_up(data_off + rw_filesz, 8u);
     size_t strtab_off = align_up(symtab_off + symtab.len, 8u);
     size_t dbg_off = align_up(strtab_off + strtab.len, 8u);
-    size_t shstr_off = align_up(dbg_off + dbg.len, 8u);
+    size_t dbg_str_off = align_up(dbg_off + dbg.len, 8u);
+    size_t dbg_abbrev_off = align_up(dbg_str_off + dbg_str.len, 8u);
+    size_t dbg_info_off = align_up(dbg_abbrev_off + dbg_abbrev.len, 8u);
+    size_t dbg_line_off = align_up(dbg_info_off + dbg_info.len, 8u);
+    size_t shstr_off = align_up(dbg_line_off + dbg_line.len, 8u);
     size_t shdr_off = align_up(shstr_off + shstr.len, 8u);
 
-    const uint16_t num_shdrs = 9;
+    const uint16_t num_shdrs = 13;
     size_t total_file_size = shdr_off + (size_t)num_shdrs * sizeof(Elf64_Shdr_Raw);
 
     uint8_t *img = (uint8_t *)ak_calloc(1, total_file_size);
@@ -205,7 +423,7 @@ bool elf64_write_executable(const char *path, const Elf64ImageSpec *spec, DiagLi
     eh.e_phnum = 2;
     eh.e_shentsize = sizeof(Elf64_Shdr_Raw);
     eh.e_shnum = num_shdrs;
-    eh.e_shstrndx = 8;
+    eh.e_shstrndx = 12;
     memcpy(img, &eh, sizeof(eh));
 
     Elf64_Phdr_Raw ph[2] = {0};
@@ -236,9 +454,13 @@ bool elf64_write_executable(const char *path, const Elf64ImageSpec *spec, DiagLi
     if (symtab.len > 0) memcpy(img + symtab_off, symtab.buf, symtab.len);
     if (strtab.len > 0) memcpy(img + strtab_off, strtab.buf, strtab.len);
     if (dbg.len > 0) memcpy(img + dbg_off, dbg.buf, dbg.len);
+    if (dbg_str.len > 0) memcpy(img + dbg_str_off, dbg_str.buf, dbg_str.len);
+    if (dbg_abbrev.len > 0) memcpy(img + dbg_abbrev_off, dbg_abbrev.buf, dbg_abbrev.len);
+    if (dbg_info.len > 0) memcpy(img + dbg_info_off, dbg_info.buf, dbg_info.len);
+    if (dbg_line.len > 0) memcpy(img + dbg_line_off, dbg_line.buf, dbg_line.len);
     if (shstr.len > 0) memcpy(img + shstr_off, shstr.buf, shstr.len);
 
-    Elf64_Shdr_Raw sh[9] = {0};
+    Elf64_Shdr_Raw sh[13] = {0};
     /* 1: .text */
     sh[1].sh_name = sh_name_text; sh[1].sh_type = 1; sh[1].sh_flags = 6;
     sh[1].sh_addr = ELF64_BASE_VADDR + text_off; sh[1].sh_offset = text_off;
@@ -266,9 +488,21 @@ bool elf64_write_executable(const char *path, const Elf64ImageSpec *spec, DiagLi
     /* 7: .aksum_dbg */
     sh[7].sh_name = sh_name_dbg; sh[7].sh_type = 1;
     sh[7].sh_offset = dbg_off; sh[7].sh_size = dbg.len; sh[7].sh_addralign = 8;
-    /* 8: .shstrtab */
-    sh[8].sh_name = sh_name_shstrtab; sh[8].sh_type = 3;
-    sh[8].sh_offset = shstr_off; sh[8].sh_size = shstr.len; sh[8].sh_addralign = 1;
+    /* 8: .debug_str */
+    sh[8].sh_name = sh_name_dbg_str; sh[8].sh_type = 1;
+    sh[8].sh_offset = dbg_str_off; sh[8].sh_size = dbg_str.len; sh[8].sh_addralign = 1;
+    /* 9: .debug_abbrev */
+    sh[9].sh_name = sh_name_dbg_abbrev; sh[9].sh_type = 1;
+    sh[9].sh_offset = dbg_abbrev_off; sh[9].sh_size = dbg_abbrev.len; sh[9].sh_addralign = 1;
+    /* 10: .debug_info */
+    sh[10].sh_name = sh_name_dbg_info; sh[10].sh_type = 1;
+    sh[10].sh_offset = dbg_info_off; sh[10].sh_size = dbg_info.len; sh[10].sh_addralign = 1;
+    /* 11: .debug_line */
+    sh[11].sh_name = sh_name_dbg_line; sh[11].sh_type = 1;
+    sh[11].sh_offset = dbg_line_off; sh[11].sh_size = dbg_line.len; sh[11].sh_addralign = 1;
+    /* 12: .shstrtab */
+    sh[12].sh_name = sh_name_shstrtab; sh[12].sh_type = 3;
+    sh[12].sh_offset = shstr_off; sh[12].sh_size = shstr.len; sh[12].sh_addralign = 1;
 
     memcpy(img + shdr_off, sh, sizeof(sh));
 
@@ -277,12 +511,14 @@ bool elf64_write_executable(const char *path, const Elf64ImageSpec *spec, DiagLi
         diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0,
                  "Cannot create executable '%s': %s", path, strerror(errno));
         free(img); free(shstr.buf); free(strtab.buf); free(symtab.buf); free(dbg.buf);
+        free(dbg_str.buf); free(dbg_abbrev.buf); free(dbg_info.buf); free(dbg_line.buf);
         return false;
     }
     size_t wr = fwrite(img, 1, total_file_size, f);
     fclose(f);
 
     free(img); free(shstr.buf); free(strtab.buf); free(symtab.buf); free(dbg.buf);
+    free(dbg_str.buf); free(dbg_abbrev.buf); free(dbg_info.buf); free(dbg_line.buf);
 
     if (wr != total_file_size) {
         diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0,
