@@ -2049,6 +2049,37 @@ static void test_v21_elf_linker_security_hardening(void) {
     assert(diag_has_errors(&d2));
     diag_list_free(&d2);
 
+    /* 2b. A valid section-name string table is accepted; a non-NUL first byte is rejected. */
+    uint8_t shstr_elf[203] = {0};
+    shstr_elf[0] = 0x7F; shstr_elf[1] = 'E'; shstr_elf[2] = 'L'; shstr_elf[3] = 'F';
+    shstr_elf[4] = 2; shstr_elf[5] = 1; shstr_elf[6] = 1;
+    memcpy(shstr_elf + 16, &et_rel, 2);
+    memcpy(shstr_elf + 18, &em_x64, 2);
+    uint64_t shstr_shoff = 64, shstr_offset = 192, shstr_size = 11, shstr_align = 1;
+    uint16_t shstr_ehnum = 2, shstr_index = 1;
+    memcpy(shstr_elf + 40, &shstr_shoff, 8);
+    memcpy(shstr_elf + 52, &ehsz, 2);
+    memcpy(shstr_elf + 58, &shentsz, 2);
+    memcpy(shstr_elf + 60, &shstr_ehnum, 2);
+    memcpy(shstr_elf + 62, &shstr_index, 2);
+    uint32_t shstr_name = 1, shstr_type = AK_SHT_STRTAB;
+    memcpy(shstr_elf + 128, &shstr_name, 4);
+    memcpy(shstr_elf + 132, &shstr_type, 4);
+    memcpy(shstr_elf + 152, &shstr_offset, 8);
+    memcpy(shstr_elf + 160, &shstr_size, 8);
+    memcpy(shstr_elf + 176, &shstr_align, 8);
+    memcpy(shstr_elf + 192, "\0.shstrtab\0", 11);
+    DiagList d_shstr_ok; diag_list_init(&d_shstr_ok);
+    assert(elf_obj_read_rel_buf(shstr_elf, sizeof(shstr_elf), "valid_shstr.o", &out_obj, &d_shstr_ok));
+    elf_obj_free(&out_obj);
+    diag_list_free(&d_shstr_ok);
+
+    shstr_elf[192] = 'X';
+    DiagList d_shstr_bad; diag_list_init(&d_shstr_bad);
+    assert(!elf_obj_read_rel_buf(shstr_elf, sizeof(shstr_elf), "bad_shstr.o", &out_obj, &d_shstr_bad));
+    assert(diag_has_errors(&d_shstr_bad));
+    diag_list_free(&d_shstr_bad);
+
     /* 3. Linker must reject out-of-bounds relocation offset in object section */
     char tmp_dir[256] = {0};
     assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
