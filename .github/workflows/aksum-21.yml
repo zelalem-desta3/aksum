@@ -51,18 +51,20 @@ jobs:
       - name: Install web workbench dependencies
         run: npm install --no-audit --no-fund
 
-      - name: Run AKSUM compiler, sanitizer, bootstrap, stdlib, apps, benchmark and distribution gates
-        run: bash scripts/ci_verify.sh
-
+      # Vite clears its default dist/ directory. Build the web app first;
+      # scripts/ci_verify.sh then creates the native distribution in dist/.
       - name: Build web workbench production bundle
         run: npm run build
+
+      - name: Run AKSUM compiler, sanitizer, bootstrap, stdlib, apps, benchmark and distribution gates
+        run: bash scripts/ci_verify.sh
 
       - name: Upload distribution artifacts
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: aksum-2.1-linux-x86_64
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
           path: |
             dist/aksum-2.1.0-linux-x86_64.tar.gz
