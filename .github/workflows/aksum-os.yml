@@ -1,0 +1,52 @@
+name: AKSUM OS bare-metal verification
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "os/aksum-os/**"
+      - "scripts/fetch_limine.sh"
+      - "c-compiler/**"
+      - ".github/workflows/aksum-os.yml"
+  push:
+    branches: [main, "aksum-os-*"]
+    paths:
+      - "os/aksum-os/**"
+      - "scripts/fetch_limine.sh"
+      - "c-compiler/**"
+      - ".github/workflows/aksum-os.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bare-metal-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build and emulation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils xorriso qemu-system-x86 git
+
+      - name: Build AKSUM native compiler
+        run: make -C c-compiler
+
+      - name: Fetch pinned Limine bootloader
+        run: make -C os/aksum-os fetch-limine
+
+      - name: Compile AKSUM kernel object and link ELF
+        run: make -C os/aksum-os kernel
+
+      - name: Verify kernel ELF structure
+        run: make -C os/aksum-os check-elf
+
+      - name: Build bootable ISO
+        run: make -C os/aksum-os image
+
+      - name: Boot ISO and execute AKSUM kernel function in QEMU
+        run: make -C os/aksum-os test
