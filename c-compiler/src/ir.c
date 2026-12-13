@@ -230,6 +230,49 @@ static void add_cfg_edge(IRFunction *fn, size_t from, size_t to) {
     b->preds[b->pred_count++] = from;
 }
 
+void ir_rebuild_cfg(IRFunction *fn) {
+    if (!fn) return;
+    for (size_t b = 0; b < fn->block_count; b++) {
+        IRBasicBlock *bb = &fn->blocks[b];
+        bb->id = b;
+        free(bb->preds);
+        bb->preds = NULL;
+        bb->pred_count = 0;
+        free(bb->succs);
+        bb->succs = NULL;
+        bb->succ_count = 0;
+        bb->terminated = false;
+    }
+    for (size_t b = 0; b < fn->block_count; b++) {
+        IRBasicBlock *bb = &fn->blocks[b];
+        if (bb->inst_count == 0) continue;
+        const IRInst *last = &bb->insts[bb->inst_count - 1];
+        if (last->opcode == IR_JMP) {
+            bb->terminated = true;
+            if (last->target_bb < fn->block_count) {
+                add_cfg_edge(fn, b, last->target_bb);
+            }
+        } else if (last->opcode == IR_BR) {
+            bb->terminated = true;
+            if (last->target_bb < fn->block_count) {
+                add_cfg_edge(fn, b, last->target_bb);
+            }
+            if (last->false_bb < fn->block_count) {
+                add_cfg_edge(fn, b, last->false_bb);
+            }
+        } else if (last->opcode == IR_RET) {
+            bb->terminated = true;
+        }
+    }
+}
+
+void ir_module_rebuild_cfg(IRModule *mod) {
+    if (!mod) return;
+    for (size_t f = 0; f < mod->function_count; f++) {
+        ir_rebuild_cfg(&mod->functions[f]);
+    }
+}
+
 static void emit_inst(Lowerer *l, IRInst inst) {
     IRBasicBlock *bb = &l->fn->blocks[l->cur_bb];
     if (bb->terminated) {

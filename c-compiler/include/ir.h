@@ -185,6 +185,8 @@ IRModule *ir_lower(const ASTNode *program, const SemanticContext *ctx, DiagList 
 void ir_module_free(IRModule *mod);
 void ir_module_dump(const IRModule *mod);
 bool ir_verify(const IRModule *mod, DiagList *diags);
+void ir_rebuild_cfg(IRFunction *fn);
+void ir_module_rebuild_cfg(IRModule *mod);
 void ir_optimize(IRModule *mod, bool constant_folding, bool dce);
 void ir_optimize_level(IRModule *mod, int opt_level, bool opt_size);
 

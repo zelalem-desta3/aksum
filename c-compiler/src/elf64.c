@@ -132,6 +132,23 @@ static void bv_add_sleb128(ByteVec *v, int64_t val) {
     }
 }
 
+static uint8_t x64_reg_to_dwarf(uint8_t x64_reg) {
+    static const uint8_t map[16] = {
+        0, 2, 1, 3, 7, 6, 4, 5, /* RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI */
+        8, 9, 10, 11, 12, 13, 14, 15
+    };
+    return x64_reg < 16 ? map[x64_reg] : x64_reg;
+}
+
+static uint32_t emit_dwarf_base_type(ByteVec *dbg_info, uint8_t byte_sz, uint8_t encoding, uint32_t name_str_off) {
+    uint32_t off = (uint32_t)dbg_info->len;
+    bv_add_uleb128(dbg_info, 2); /* abbrev 2: DW_TAG_base_type */
+    bv_add_u8(dbg_info, byte_sz);
+    bv_add_u8(dbg_info, encoding);
+    bv_add_u32(dbg_info, name_str_off);
+    return off;
+}
+
 static void build_dwarf4_sections(const Elf64ImageSpec *spec,
                                   ByteVec *dbg_str,
                                   ByteVec *dbg_abbrev,
@@ -140,6 +157,13 @@ static void build_dwarf4_sections(const Elf64ImageSpec *spec,
     uint32_t s_prod = bv_add_str(dbg_str, "AKSUM Native 2.2 (x86_64-linux)");
     uint32_t s_unit = bv_add_str(dbg_str, "aksum_program.ak");
     uint32_t s_i64 = bv_add_str(dbg_str, "i64");
+    uint32_t s_i32 = bv_add_str(dbg_str, "i32");
+    uint32_t s_u64 = bv_add_str(dbg_str, "u64");
+    uint32_t s_f64 = bv_add_str(dbg_str, "f64");
+    uint32_t s_f32 = bv_add_str(dbg_str, "f32");
+    uint32_t s_bool = bv_add_str(dbg_str, "bool");
+    uint32_t s_str = bv_add_str(dbg_str, "str");
+    uint32_t s_ptr = bv_add_str(dbg_str, "ptr");
 
     /* .debug_abbrev */
     /* 1: DW_TAG_compile_unit (0x11), children=1 */
@@ -182,6 +206,15 @@ static void build_dwarf4_sections(const Elf64ImageSpec *spec,
     bv_add_uleb128(dbg_abbrev, 0x02); bv_add_uleb128(dbg_abbrev, 0x18); /* DW_AT_location, exprloc */
     bv_add_u8(dbg_abbrev, 0); bv_add_u8(dbg_abbrev, 0);
 
+    /* 5: DW_TAG_formal_parameter (0x05), children=0 */
+    bv_add_uleb128(dbg_abbrev, 5);
+    bv_add_uleb128(dbg_abbrev, 0x05);
+    bv_add_u8(dbg_abbrev, 0);
+    bv_add_uleb128(dbg_abbrev, 0x03); bv_add_uleb128(dbg_abbrev, 0x0e); /* DW_AT_name, strp */
+    bv_add_uleb128(dbg_abbrev, 0x49); bv_add_uleb128(dbg_abbrev, 0x13); /* DW_AT_type, ref4 */
+    bv_add_uleb128(dbg_abbrev, 0x02); bv_add_uleb128(dbg_abbrev, 0x18); /* DW_AT_location, exprloc */
+    bv_add_u8(dbg_abbrev, 0); bv_add_u8(dbg_abbrev, 0);
+
     bv_add_u8(dbg_abbrev, 0); /* end of abbrev table */
 
     /* .debug_info (DWARF-4 32-bit unit) */
@@ -198,11 +231,14 @@ static void build_dwarf4_sections(const Elf64ImageSpec *spec,
     bv_add_u64(dbg_info, spec->text_vaddr);
     bv_add_u64(dbg_info, (uint64_t)spec->text_size);
 
-    uint32_t i64_type_off = (uint32_t)dbg_info->len;
-    bv_add_uleb128(dbg_info, 2); /* i64 base_type DIE */
-    bv_add_u8(dbg_info, 8);
-    bv_add_u8(dbg_info, 5); /* DW_ATE_signed */
-    bv_add_u32(dbg_info, s_i64);
+    uint32_t i64_type_off = emit_dwarf_base_type(dbg_info, 8, 5, s_i64);   /* DW_ATE_signed */
+    uint32_t i32_type_off = emit_dwarf_base_type(dbg_info, 4, 5, s_i32);   /* DW_ATE_signed */
+    uint32_t u64_type_off = emit_dwarf_base_type(dbg_info, 8, 7, s_u64);   /* DW_ATE_unsigned */
+    uint32_t f64_type_off = emit_dwarf_base_type(dbg_info, 8, 4, s_f64);   /* DW_ATE_float */
+    uint32_t f32_type_off = emit_dwarf_base_type(dbg_info, 4, 4, s_f32);   /* DW_ATE_float */
+    uint32_t bool_type_off = emit_dwarf_base_type(dbg_info, 1, 2, s_bool); /* DW_ATE_boolean */
+    uint32_t str_type_off = emit_dwarf_base_type(dbg_info, 8, 1, s_str);   /* DW_ATE_address */
+    uint32_t ptr_type_off = emit_dwarf_base_type(dbg_info, 8, 1, s_ptr);   /* DW_ATE_address */
 
     for (size_t i = 0; i < spec->sym_count; i++) {
         uint32_t fn_str = bv_add_str(dbg_str, spec->syms[i].name ? spec->syms[i].name : "");
@@ -220,11 +256,22 @@ static void build_dwarf4_sections(const Elf64ImageSpec *spec,
                 const Elf64DbgVar *vr = &spec->dbg_vars[v];
                 if (vr->fn_index != fn_idx || !vr->name || !vr->name[0]) continue;
                 uint32_t v_str = bv_add_str(dbg_str, vr->name);
-                bv_add_uleb128(dbg_info, 4); /* variable */
+                uint32_t ty_off = i64_type_off;
+                switch (vr->ir_type) {
+                    case 1: case 2: case 3: ty_off = i32_type_off; break; /* I8/I16/I32 */
+                    case 5: case 6: case 7: case 8: ty_off = u64_type_off; break; /* U8..U64 */
+                    case 9: ty_off = f32_type_off; break; /* F32 */
+                    case 10: ty_off = f64_type_off; break; /* F64 */
+                    case 11: ty_off = bool_type_off; break; /* BOOL */
+                    case 13: ty_off = str_type_off; break; /* STR */
+                    case 14: case 15: case 16: ty_off = ptr_type_off; break; /* ARRAY/STRUCT/PTR */
+                    default: ty_off = i64_type_off; break;
+                }
+                bv_add_uleb128(dbg_info, vr->is_param ? 5 : 4); /* formal_parameter or variable */
                 bv_add_u32(dbg_info, v_str);
-                bv_add_u32(dbg_info, i64_type_off);
+                bv_add_u32(dbg_info, ty_off);
                 if ((vr->type_id & 0x100u) != 0 && (vr->type_id & 0xFFu) <= 31u) {
-                    uint8_t dreg = (uint8_t)(vr->type_id & 0xFFu);
+                    uint8_t dreg = x64_reg_to_dwarf((uint8_t)(vr->type_id & 0xFFu));
                     bv_add_uleb128(dbg_info, 1);
                     bv_add_u8(dbg_info, (uint8_t)(0x50u + dreg)); /* DW_OP_regN */
                 } else {

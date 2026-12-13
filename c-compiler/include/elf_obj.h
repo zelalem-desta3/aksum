@@ -11,6 +11,7 @@
 #define AK_ET_EXEC 2
 #define AK_ET_DYN  3
 #define AK_EM_X86_64 62
+#define AK_EM_AARCH64 183
 
 /* Hardened resource limits for untrusted ELF objects and static archives */
 #define AK_MAX_ELF_FILE_SIZE (64u * 1024u * 1024u)
@@ -62,6 +63,13 @@
 #define AK_R_X86_64_GOTPCRELX     41
 #define AK_R_X86_64_REX_GOTPCRELX 42
 
+/* AArch64 Relocation Types */
+#define AK_R_AARCH64_ABS64                257
+#define AK_R_AARCH64_ADR_PREL_PG_HI21     275
+#define AK_R_AARCH64_ADD_ABS_LO12_NC      277
+#define AK_R_AARCH64_JUMP26               282
+#define AK_R_AARCH64_CALL26               283
+
 typedef struct {
     uint64_t offset;
     uint32_t sym_index;
@@ -92,6 +100,7 @@ typedef struct {
 
 typedef struct {
     char *origin;
+    uint16_t machine; /* 0 defaults to AK_EM_X86_64 */
     ElfObjSection *secs; /* 1-based index when referenced by sym/rela; secs[0] is dummy SHT_NULL */
     size_t sec_count;
     size_t sec_cap;

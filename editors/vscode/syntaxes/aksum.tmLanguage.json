@@ -1,0 +1,124 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "AKSUM",
+  "scopeName": "source.aksum",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.aksum",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.aksum",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.aksum",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.aksum",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.aksum",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            {
+              "name": "constant.character.escape.aksum",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.aksum",
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.aksum",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9]+)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.aksum",
+          "match": "\\b[0-9][0-9_]*\\b"
+        },
+        {
+          "name": "constant.numeric.ethiopic.aksum",
+          "match": "[\\u1369-\\u137C]+"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.aksum",
+          "match": "\\b(if|else|while|for|in|break|continue|return|match|async|await|as|where)\\b|(ከሆነ|ካልሆነ|በሆነ|ለ|ውስጥ|አቁም|ቀጥል|ተመለስ|ጠብቅ)"
+        },
+        {
+          "name": "keyword.declaration.aksum",
+          "match": "\\b(func|var|const|struct|enum|trait|impl|import|module|extern|unsafe|self|pub)\\b|(ተግባር|ለውጥ|ቋሚ|መዋቅር|ውጭ|ያልተጠበቀ|ክፍል)"
+        },
+        {
+          "name": "constant.language.boolean.aksum",
+          "match": "\\b(true|false|null)\\b|(እውነት|ውሸት|ባዶ)"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.aksum",
+          "match": "\\b(void|int|i8|i16|i32|i64|u8|u16|u32|u64|float|f32|f64|bool|str|string|char|Future|Option|Result|Ptr|Slice)\\b|(ተስፋ)"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.aksum",
+          "match": "\\b(println|print|len|push|pop|syscall)\\b|(አትም)"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.aksum",
+          "match": "([A-Za-z_\\u1200-\\u135F][A-Za-z0-9_\\u1200-\\u135F]*)(?=\\s*\\()"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.aksum",
+          "match": "(->|=>|==|!=|<=|>=|&&|\\|\\||\\+=|-=|\\*=|/=|<<|>>|[+\\-*/%=!<>&|^~])"
+        }
+      ]
+    }
+  }
+}

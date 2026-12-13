@@ -17,13 +17,14 @@
 #include "source.h"
 #include "toolchain.h"
 #include "tools.h"
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define AKSUM_VERSION_STR "aksum 2.1.0 (AKSUM Native 2.0 C11 standalone compiler, target x86_64-linux ELF64)"
+#define AKSUM_VERSION_STR "aksum 2.2.0 (AKSUM Native 2.2 C11 standalone compiler, targets x86_64-linux / aarch64-linux)"
 
 static void print_usage(void) {
     printf("AKSUM Ge'ez Native Compiler & Development Environment\n");
@@ -37,8 +38,10 @@ static void print_usage(void) {
     printf("  aksum test [path] [options]      Discover and run AKSUM tests\n");
     printf("  aksum clean                      Remove target/ and build caches\n");
     printf("  aksum check <file.ak>            Typecheck and verify without emitting\n");
+    printf("  aksum lint [path] [--strict]     Lint diagnostics & formatting checks\n");
     printf("  aksum fmt <file.ak> [-w]         Format AKSUM source code\n");
-    printf("  aksum pkg <subcmd> ...           Offline package manager (.akpkg)\n");
+    printf("  aksum target <list|show> [triple] Inspect supported native & LLVM targets\n");
+    printf("  aksum pkg <subcmd> ...           Package manager (.akpkg); aliases: install, update, package, publish, add, remove\n");
     printf("  aksum doc [path] [-o dir]        Generate Markdown + HTML API docs\n");
     printf("  aksum debug <exe> [-- args]      Interactive ptrace native debugger\n");
     printf("  aksum dap                        Start Debug Adapter Protocol (DAP) server\n");
@@ -52,7 +55,8 @@ static void print_usage(void) {
     printf("  --shared                         Emit shared library (.so, ET_DYN)\n");
     printf("  --lib                            Emit static archive library (.a)\n");
     printf("  --freestanding                   No AKSUM runtime startup or libc linkage\n");
-    printf("  --target <triple>                Target triple (supported: x86_64-linux)\n");
+    printf("  --target <triple>                Target triple (x86_64-linux, aarch64-linux)\n");
+    printf("  --backend <native|llvm>          Select codegen backend (default: native)\n");
     printf("  --soname <name>                  Set DT_SONAME for shared library\n");
     printf("  --emit-header <file.h>           Emit C header for @export / @repr(C) decls\n");
     printf("  -l<lib>                          Link shared library (e.g. -lc, -lm, -ldl)\n");
@@ -64,9 +68,9 @@ static void print_usage(void) {
     printf("  --offline                        Enforce offline build/package resolution\n");
     printf("  -j <n>, --jobs <n>               Parallel worker hint\n");
     printf("  -I <dir> | --std-dir <dir>       Extra module / stdlib search paths\n");
-    printf("  --emit-ir | --emit-asm           Dump IR or x86-64 assembly\n");
+    printf("  --emit-ir | --emit-asm           Dump IR or assembly\n");
     printf("  --emit-llvm                      Emit typed LLVM IR (.ll) via backend interface\n");
-    printf("  --emit-arm64-elf-experimental    Emit experimental AArch64 ELF64 binary\n");
+    printf("  --emit-arm64-elf-experimental    Emit AArch64 ELF64 binary\n");
     printf("  --dump-tokens | --dump-ast       Dump lexer tokens or parsed AST\n");
 }
 
@@ -136,6 +140,7 @@ typedef struct {
     int jobs;
     const char *std_dir;
     const char *target;
+    AksumBackendKind backend;
     const char *soname;
     const char *emit_header_path;
     const char *extra_dirs[32];
@@ -150,18 +155,22 @@ typedef struct {
 
 static bool validate_supported_target(const char *t) {
     if (!t || !t[0]) return true;
-    if (strcmp(t, "x86_64-linux") == 0 ||
-        strcmp(t, "x86_64-unknown-linux-gnu") == 0 ||
-        strcmp(t, "x86_64-linux-gnu") == 0 ||
-        strcmp(t, "x86_64") == 0) {
+    AksumTargetInfo info = {0};
+    if (aksum_resolve_target(t, &info) && info.native_supported) {
         return true;
     }
     fprintf(stderr,
             "error [target]: Unsupported target '%s'. "
-            "AKSUM 2.1 currently implements native code generation and ELF64 linking only for x86_64-linux "
-            "(other architectures such as aarch64/riscv64 are not yet implemented).\n",
+            "Supported native targets: x86_64-linux-gnu (x86_64-linux) and aarch64-linux-gnu (aarch64-linux).\n",
             t);
     return false;
+}
+
+static AksumTargetArch resolve_effective_target_arch(const char *t, bool arm64_exp) {
+    if (arm64_exp) return AK_TARGET_AARCH64_LINUX;
+    AksumTargetInfo info = {0};
+    if (aksum_resolve_target(t, &info)) return info.arch;
+    return AK_TARGET_X86_64_LINUX;
 }
 
 static void infer_project_root(const char *input_path, char *out_root, size_t out_sz) {
@@ -360,6 +369,138 @@ static int cmd_fmt(const char *input_path, bool write_in_place) {
     return 0;
 }
 
+static void lint_one_file(const char *path, bool strict, int *files_checked, int *warn_cnt, int *err_cnt) {
+    (*files_checked)++;
+    DiagList diags;
+    diag_list_init(&diags);
+    AksumSource src = {0};
+    if (!source_load_file(path, &src, &diags)) {
+        diag_print_all(&diags, path);
+        (*err_cnt)++;
+        diag_list_free(&diags);
+        return;
+    }
+    TokenList tokens = {0};
+    char *norm_buf = NULL;
+    if (!lexer_tokenize(src.data, src.length, &tokens, &diags, &norm_buf) || diag_has_errors(&diags)) {
+        diag_print_all(&diags, path);
+        (*err_cnt)++;
+        token_list_free(&tokens);
+        free(norm_buf);
+        source_free(&src);
+        diag_list_free(&diags);
+        return;
+    }
+    ASTNode *program = parser_parse(&tokens, &diags);
+    bool formatted_differs = false;
+    if (program && !diag_has_errors(&diags)) {
+        char *formatted = aksum_format_ast(program);
+        if (formatted && strcmp(src.data, formatted) != 0) {
+            formatted_differs = true;
+        }
+        free(formatted);
+
+        SemanticContext sctx = {0};
+        semantic_analyze(program, &sctx, &diags);
+        semantic_context_free(&sctx);
+    }
+    for (size_t i = 0; i < diags.count; i++) {
+        if (diags.items[i].severity == DIAG_ERROR) (*err_cnt)++;
+        else (*warn_cnt)++;
+    }
+    if (diags.count > 0) diag_print_all(&diags, path);
+
+    if (formatted_differs) {
+        fprintf(stderr, "%s: warning [lint/fmt]: file differs from canonical 'aksum fmt' style\n", path);
+        (*warn_cnt)++;
+        if (strict) (*err_cnt)++;
+    }
+
+    ast_free(program);
+    token_list_free(&tokens);
+    free(norm_buf);
+    source_free(&src);
+    diag_list_free(&diags);
+}
+
+static void lint_walk_path(const char *path, bool strict, int *files_checked, int *warn_cnt, int *err_cnt, int depth) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0 || depth > 8) return;
+    if (S_ISREG(st.st_mode)) {
+        if (is_ak_source(path)) lint_one_file(path, strict, files_checked, warn_cnt, err_cnt);
+        return;
+    }
+    if (!S_ISDIR(st.st_mode)) return;
+    DIR *dp = opendir(path);
+    if (!dp) return;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (strcmp(ent->d_name, ".git") == 0 || strcmp(ent->d_name, "target") == 0 ||
+            strcmp(ent->d_name, "node_modules") == 0 || strcmp(ent->d_name, "build") == 0 ||
+            strcmp(ent->d_name, "dist") == 0 || strcmp(ent->d_name, ".aksum") == 0) continue;
+        char full[4096];
+        snprintf(full, sizeof(full), "%s/%s", path, ent->d_name);
+        lint_walk_path(full, strict, files_checked, warn_cnt, err_cnt, depth + 1);
+    }
+    closedir(dp);
+}
+
+static int cmd_lint(int argc, char **argv) {
+    bool strict = false;
+    const char *paths[32];
+    size_t path_cnt = 0;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--strict") == 0) strict = true;
+        else if (argv[i][0] == '-') {
+            fprintf(stderr, "Usage: aksum lint [path...] [--strict]\n");
+            return 1;
+        } else if (path_cnt < 32) {
+            paths[path_cnt++] = argv[i];
+        }
+    }
+    int checked = 0, warnings = 0, errors = 0;
+    if (path_cnt == 0) {
+        if (file_exists_here("src")) lint_walk_path("src", strict, &checked, &warnings, &errors, 0);
+        else lint_walk_path(".", strict, &checked, &warnings, &errors, 0);
+    } else {
+        for (size_t i = 0; i < path_cnt; i++) {
+            lint_walk_path(paths[i], strict, &checked, &warnings, &errors, 0);
+        }
+    }
+    printf("aksum lint: checked %d file(s), %d warning(s), %d error(s)\n", checked, warnings, errors);
+    return errors > 0 ? 1 : 0;
+}
+
+static int cmd_target(int argc, char **argv) {
+    const char *sub = argc >= 3 ? argv[2] : "list";
+    if (strcmp(sub, "list") == 0) {
+        printf("Supported AKSUM targets:\n");
+        printf("  x86_64-linux-gnu   (default, native ELF64 + DWARF-4, LLVM IR backend)\n");
+        printf("  aarch64-linux-gnu  (native AArch64 ELF64 ET_REL/ET_EXEC, LLVM IR backend)\n");
+        printf("Supported backends:\n");
+        printf("  native  (default standalone machine code generator & ELF64 linker)\n");
+        printf("  llvm    (typed LLVM IR lowering + llc/clang compilation)\n");
+        return 0;
+    }
+    if (strcmp(sub, "show") == 0) {
+        const char *spec = argc >= 4 ? argv[3] : "x86_64-linux-gnu";
+        AksumTargetInfo info = {0};
+        if (!aksum_resolve_target(spec, &info) || !info.native_supported) {
+            fprintf(stderr, "Unsupported target '%s'. Run 'aksum target list'.\n", spec);
+            return 1;
+        }
+        printf("target: %s\n", info.canonical_triple);
+        printf("llvm_triple: %s\n", info.llvm_triple);
+        printf("pointer_width: %d\n", info.pointer_size * 8);
+        printf("object_format: ELF64\n");
+        printf("native_backend: supported\n");
+        return 0;
+    }
+    fprintf(stderr, "Usage: aksum target <list|show> [triple]\n");
+    return 1;
+}
+
 static CodegenBuildOpts build_opts_from_flags(const CompileFlags *flags,
                                               const char *const *extra_inputs,
                                               size_t extra_input_count) {
@@ -471,7 +612,11 @@ static int cmd_build_or_run(const char *argv0,
         return 1;
     }
 
-    if (flags->emit_asm && !run_after_build) {
+    AksumTargetArch target_arch = resolve_effective_target_arch(flags ? flags->target : NULL,
+                                                              flags && flags->emit_arm64_experimental);
+    bool is_arm64 = (target_arch == AK_TARGET_AARCH64_LINUX || target_arch == AK_TARGET_AARCH64_EXPERIMENTAL);
+
+    if (flags->emit_asm && !run_after_build && flags->backend != AK_BACKEND_LLVM && !is_arm64) {
         char asm_copy_path[4104];
         snprintf(asm_copy_path, sizeof(asm_copy_path), "%s.s", exe_path);
         codegen_x86_64_emit(mod, asm_copy_path, &diags);
@@ -479,9 +624,22 @@ static int cmd_build_or_run(const char *argv0,
 
     bool built = false;
     if (flags->emit_llvm && !run_after_build) {
-        built = codegen_llvm_emit_file(mod, exe_path, &diags);
-    } else if (flags->emit_arm64_experimental && !run_after_build) {
-        built = codegen_arm64_emit_elf64(mod, exe_path, &diags);
+        built = codegen_llvm_emit_file_for_target(mod, target_arch, exe_path, &diags);
+    } else if (flags->backend == AK_BACKEND_LLVM) {
+        built = codegen_llvm_build(mod, target_arch, exe_path,
+                                   flags->emit_obj, flags->emit_asm, flags->opt_level, &diags);
+    } else if (is_arm64 && !run_after_build) {
+        CodegenBuildOpts opts = build_opts_from_flags(flags, bin_extras, bin_extra_cnt);
+        built = codegen_arm64_build_with_opts(mod, exe_path, &opts, &diags);
+    } else if (is_arm64 && run_after_build) {
+#if defined(__aarch64__)
+        CodegenBuildOpts opts = build_opts_from_flags(flags, bin_extras, bin_extra_cnt);
+        built = codegen_arm64_build_with_opts(mod, exe_path, &opts, &diags);
+#else
+        diag_add(&diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0,
+                 "Cannot execute AArch64 binary directly on x86_64 host (use 'aksum build --target aarch64-linux' to cross-compile)");
+        built = false;
+#endif
     } else {
         CodegenBuildOpts opts = build_opts_from_flags(flags, bin_extras, bin_extra_cnt);
         built = codegen_elf64_build_with_opts(mod, exe_path, &opts, &diags);
@@ -602,8 +760,12 @@ static int cmd_project_build_or_run(const char *output_path,
     copts.extra_dirs = flags->extra_dirs;
     copts.extra_dir_count = flags->extra_dir_count;
 
+    AksumTargetArch target_arch = resolve_effective_target_arch(eff_target, flags->emit_arm64_experimental);
+    bool is_arm64 = (target_arch == AK_TARGET_AARCH64_LINUX || target_arch == AK_TARGET_AARCH64_EXPERIMENTAL);
+
     bool custom_output_kind = flags->emit_obj || flags->emit_shared || flags->emit_static_lib ||
                               flags->emit_llvm || flags->emit_arm64_experimental ||
+                              flags->backend != AK_BACKEND_NATIVE || is_arm64 ||
                               flags->extra_input_count > 0 ||
                               flags->shared_lib_count > 0 || flags->emit_header_path != NULL;
     bool need_diag_emit = flags->emit_ir || flags->emit_asm || flags->dump_tokens || flags->dump_ast;
@@ -622,16 +784,20 @@ static int cmd_project_build_or_run(const char *output_path,
             diag_list_free(&diags);
             return 1;
         }
-        if (flags->emit_asm) {
+        if (flags->emit_asm && flags->backend != AK_BACKEND_LLVM && !is_arm64) {
             char asm_copy[4104];
             snprintf(asm_copy, sizeof(asm_copy), "%s.s", exe_path);
             codegen_x86_64_emit(mod, asm_copy, &diags);
         }
         bool built = false;
         if (flags->emit_llvm && !run_after_build) {
-            built = codegen_llvm_emit_file(mod, exe_path, &diags);
-        } else if (flags->emit_arm64_experimental && !run_after_build) {
-            built = codegen_arm64_emit_elf64(mod, exe_path, &diags);
+            built = codegen_llvm_emit_file_for_target(mod, target_arch, exe_path, &diags);
+        } else if (flags->backend == AK_BACKEND_LLVM) {
+            built = codegen_llvm_build(mod, target_arch, exe_path,
+                                       flags->emit_obj, flags->emit_asm, flags->opt_level, &diags);
+        } else if (is_arm64 && !run_after_build) {
+            CodegenBuildOpts opts = build_opts_from_flags(flags, flags->extra_inputs, flags->extra_input_count);
+            built = codegen_arm64_build_with_opts(mod, exe_path, &opts, &diags);
         } else {
             CodegenBuildOpts opts = build_opts_from_flags(flags, flags->extra_inputs, flags->extra_input_count);
             built = codegen_elf64_build_with_opts(mod, exe_path, &opts, &diags);
@@ -948,6 +1114,19 @@ static bool parse_common_flag(int argc, char **argv, int *i_ptr, CompileFlags *f
         flags->target = a + 9;
         return true;
     }
+    if (strcmp(a, "--backend") == 0 && i + 1 < argc) {
+        const char *bk = argv[++i];
+        *i_ptr = i;
+        if (strcmp(bk, "native") == 0) { flags->backend = AK_BACKEND_NATIVE; return true; }
+        if (strcmp(bk, "llvm") == 0) { flags->backend = AK_BACKEND_LLVM; return true; }
+        return false;
+    }
+    if (strncmp(a, "--backend=", 10) == 0 && a[10]) {
+        const char *bk = a + 10;
+        if (strcmp(bk, "native") == 0) { flags->backend = AK_BACKEND_NATIVE; return true; }
+        if (strcmp(bk, "llvm") == 0) { flags->backend = AK_BACKEND_LLVM; return true; }
+        return false;
+    }
     return false;
 }
 
@@ -998,6 +1177,26 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "pkg") == 0) {
         return pkg_cmd_dispatch(argc, argv);
+    }
+    if (strcmp(cmd, "install") == 0 || strcmp(cmd, "update") == 0 ||
+        strcmp(cmd, "publish") == 0 || strcmp(cmd, "package") == 0 ||
+        strcmp(cmd, "add") == 0 || strcmp(cmd, "remove") == 0) {
+        const char *mapped = (strcmp(cmd, "package") == 0) ? "build" : cmd;
+        char **pargv = (char **)ak_malloc((size_t)(argc + 2) * sizeof(char *));
+        pargv[0] = argv[0];
+        pargv[1] = "pkg";
+        pargv[2] = (char *)mapped;
+        for (int i = 2; i < argc; i++) pargv[i + 1] = argv[i];
+        pargv[argc + 1] = NULL;
+        int rc = pkg_cmd_dispatch(argc + 1, pargv);
+        free(pargv);
+        return rc;
+    }
+    if (strcmp(cmd, "lint") == 0) {
+        return cmd_lint(argc, argv);
+    }
+    if (strcmp(cmd, "target") == 0) {
+        return cmd_target(argc, argv);
     }
     if (strcmp(cmd, "doc") == 0) {
         return docgen_cmd(argc, argv);

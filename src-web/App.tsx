@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
@@ -6,755 +6,1449 @@ import {
   Code2,
   Copy,
   Cpu,
-  FileCode,
-  Layers,
+  Edit3,
+  FlaskConical,
+  Hammer,
+  Keyboard,
   Play,
-  RotateCcw,
+  Save,
+  Search,
+  Sparkles,
   Terminal,
-  Zap,
+  Wand2,
+  X,
 } from 'lucide-react';
 import { compileAndRun } from './compiler';
-import { SAMPLE_PROGRAMS, SampleProgram } from './compiler/samples';
-import { ASTNode, OptimizationFlags, TargetArch, TokenType } from './compiler/types';
+import { SAMPLE_PROGRAMS } from './compiler/samples';
+import { TargetArch, TokenType } from './compiler/types';
+import { AstInspector } from './components/AstInspector';
+import { WorkspaceSidebar } from './components/WorkspaceSidebar';
+import {
+  LspCompletionItem,
+  LspDiagnostic,
+  LspLocation,
+  LspSymbol,
+  OpenTab,
+  PkgInfo,
+  RunBuildResponse,
+  TreeNode,
+} from './types/ide';
 
-type OutputTab = 'output' | 'tokens' | 'ast' | 'ir' | 'asm';
+type BottomTab = 'terminal' | 'problems' | 'ir_llvm' | 'browser_ast';
 
-const GEEZ_QUICK_KEYWORDS = [
-  { geez: 'ተግባር', english: 'func' },
-  { geez: 'ዋና', english: 'main' },
-  { geez: 'ለውጥ', english: 'var' },
-  { geez: 'ቋሚ', english: 'const' },
-  { geez: 'ከሆነ', english: 'if' },
-  { geez: 'ሌላ', english: 'else' },
-  { geez: 'እስከ', english: 'while' },
-  { geez: 'ለ', english: 'for' },
-  { geez: 'ውስጥ', english: 'in' },
-  { geez: 'ወደ', english: 'switch' },
-  { geez: 'ጉዳይ', english: 'case' },
-  { geez: 'ነባሪ', english: 'default' },
-  { geez: 'መዋቅር', english: 'struct' },
-  { geez: 'አስተናግድ', english: 'defer' },
-  { geez: 'ተመለስ', english: 'return' },
-  { geez: 'አትም', english: 'print' },
-  { geez: 'ኢ32', english: 'i32' },
+const GEEZ_QUICK_KEYS = [
+  { label: 'ተግባር', hint: 'func', insert: 'ተግባር ' },
+  { label: 'ዋና', hint: 'main', insert: 'ዋና' },
+  { label: 'ለውጥ', hint: 'var', insert: 'ለውጥ ' },
+  { label: 'ቋሚ', hint: 'const', insert: 'ቋሚ ' },
+  { label: 'ከሆነ', hint: 'if', insert: 'ከሆነ ' },
+  { label: 'ሌላ', hint: 'else', insert: 'ሌላ ' },
+  { label: 'እስከ', hint: 'while', insert: 'እስከ ' },
+  { label: 'ለ', hint: 'for', insert: 'ለ ' },
+  { label: 'ውስጥ', hint: 'in', insert: 'ውስጥ ' },
+  { label: 'መዋቅር', hint: 'struct', insert: 'መዋቅር ' },
+  { label: 'ጨምር', hint: 'import', insert: 'ጨምር ' },
+  { label: 'ተመለስ', hint: 'return', insert: 'ተመለስ ' },
+  { label: 'አትም', hint: 'print', insert: 'አትም(' },
+  { label: 'እውነት', hint: 'true', insert: 'እውነት' },
+  { label: 'ሐሰት', hint: 'false', insert: 'ሐሰት' },
+  { label: '፩', hint: '1', insert: '፩' },
+  { label: '፲', hint: '10', insert: '፲' },
 ];
 
-function ASTTree({ node, depth = 0 }: { node: ASTNode; depth?: number }) {
-  const indent = depth * 16;
+function computeLineCol(text: string, offset: number): { line: number; col: number } {
+  const prefix = text.slice(0, Math.max(0, offset));
+  const lines = prefix.split('\n');
+  const line = lines.length - 1;
+  const col = lines[lines.length - 1].length;
+  return { line, col };
+}
 
-  const renderLabel = () => {
-    switch (node.kind) {
-      case 'Program':
-        return (
-          <span className="text-amber-400 font-semibold">
-            Program ({node.functions.length} fn, {node.structs.length} struct,{' '}
-            {node.enums.length} enum, {node.statements.length} stmt)
-          </span>
-        );
-      case 'Function':
-        return (
-          <span className="text-sky-400">
-            Function <span className="text-emerald-300">{node.name}</span>(
-            {node.params.map((p) => `${p.name}: ${p.paramType}`).join(', ')}) :{' '}
-            <span className="text-purple-300">{node.returnType}</span>
-          </span>
-        );
-      case 'StructDecl':
-        return (
-          <span className="text-teal-300">
-            StructDecl <span className="text-white">{node.name}</span> (
-            {node.fields.map((f) => `${f.name}: ${f.fieldType}`).join(', ')})
-          </span>
-        );
-      case 'EnumDecl':
-        return (
-          <span className="text-teal-300">
-            EnumDecl <span className="text-white">{node.name}</span> (
-            {node.variants.join(', ')})
-          </span>
-        );
-      case 'Block':
-        return <span className="text-slate-400">Block ({node.statements.length})</span>;
-      case 'VarDecl':
-        return (
-          <span className="text-cyan-300">
-            {node.isMutable ? 'VarDecl' : 'ConstDecl'}{' '}
-            <span className="text-white">{node.name}</span>
-            {node.declaredType ? `: ${node.declaredType}` : ''}
-          </span>
-        );
-      case 'Assign': {
-        const targetLabel =
-          node.target.kind === 'VarTarget'
-            ? node.target.name
-            : node.target.kind === 'IndexTarget'
-              ? '[index]'
-              : `.${node.target.property}`;
-        return (
-          <span className="text-cyan-300">
-            Assign <span className="text-white">{targetLabel}</span> {node.operator}
-          </span>
-        );
-      }
-      case 'Return':
-        return <span className="text-rose-400">Return</span>;
-      case 'Defer':
-        return <span className="text-fuchsia-300">Defer</span>;
-      case 'If':
-        return <span className="text-amber-300">If</span>;
-      case 'While':
-        return <span className="text-amber-300">While</span>;
-      case 'For':
-        return <span className="text-amber-300">For</span>;
-      case 'ForIn':
-        return (
-          <span className="text-amber-300">
-            ForIn <span className="text-white">{node.variable}</span>
-          </span>
-        );
-      case 'Switch':
-        return <span className="text-amber-300">Switch ({node.cases.length} cases)</span>;
-      case 'Break':
-        return <span className="text-rose-300">Break</span>;
-      case 'Continue':
-        return <span className="text-rose-300">Continue</span>;
-      case 'Call':
-        return (
-          <span className="text-emerald-400">
-            Call <span className="text-white">{node.callee}</span>({node.args.length})
-          </span>
-        );
-      case 'ArrayLiteral':
-        return <span className="text-indigo-300">ArrayLiteral ({node.elements.length})</span>;
-      case 'IndexExpr':
-        return <span className="text-indigo-300">IndexExpr</span>;
-      case 'StructLiteral':
-        return (
-          <span className="text-teal-300">
-            StructLiteral <span className="text-white">{node.structName}</span>
-          </span>
-        );
-      case 'MemberExpr':
-        return (
-          <span className="text-teal-200">
-            MemberExpr <span className="text-white">.{node.property}</span>
-          </span>
-        );
-      case 'BinaryOp':
-        return <span className="text-orange-300">BinaryOp ({node.op})</span>;
-      case 'UnaryOp':
-        return <span className="text-orange-300">UnaryOp ({node.op})</span>;
-      case 'Integer':
-        return <span className="text-lime-300">Integer ({node.value})</span>;
-      case 'Float':
-        return <span className="text-lime-300">Float ({node.value})</span>;
-      case 'String':
-        return <span className="text-yellow-200">String ({JSON.stringify(node.value)})</span>;
-      case 'Char':
-        return <span className="text-yellow-200">Char ({JSON.stringify(node.value)})</span>;
-      case 'Bool':
-        return <span className="text-purple-300">Bool ({String(node.value)})</span>;
-      case 'Identifier':
-        return <span className="text-slate-200">Identifier ({node.name})</span>;
-    }
-  };
-
-  const children: ASTNode[] = [];
-  if (node.kind === 'Program') {
-    children.push(...node.structs, ...node.enums, ...node.statements, ...node.functions);
-  } else if (node.kind === 'Function') {
-    children.push(node.body);
-  } else if (node.kind === 'Block') {
-    children.push(...node.statements);
-  } else if (node.kind === 'VarDecl' && node.init) {
-    children.push(node.init);
-  } else if (node.kind === 'Assign') {
-    children.push(node.expr);
-  } else if (node.kind === 'Return' && node.expr) {
-    children.push(node.expr);
-  } else if (node.kind === 'Defer') {
-    children.push(node.statement);
-  } else if (node.kind === 'If') {
-    children.push(node.condition, node.thenBranch);
-    if (node.elseBranch) children.push(node.elseBranch);
-  } else if (node.kind === 'While') {
-    children.push(node.condition, node.body);
-  } else if (node.kind === 'For') {
-    if (node.init) children.push(node.init);
-    if (node.condition) children.push(node.condition);
-    if (node.update) children.push(node.update);
-    children.push(node.body);
-  } else if (node.kind === 'ForIn') {
-    children.push(node.iterable);
-    if (node.rangeEnd) children.push(node.rangeEnd);
-    children.push(node.body);
-  } else if (node.kind === 'Switch') {
-    children.push(node.discriminant);
-    for (const c of node.cases) children.push(...c.statements);
-  } else if (node.kind === 'Call') {
-    children.push(...node.args);
-  } else if (node.kind === 'ArrayLiteral') {
-    children.push(...node.elements);
-  } else if (node.kind === 'IndexExpr') {
-    children.push(node.object, node.index);
-  } else if (node.kind === 'StructLiteral') {
-    for (const f of node.fields) children.push(f.value);
-  } else if (node.kind === 'MemberExpr') {
-    children.push(node.object);
-  } else if (node.kind === 'BinaryOp') {
-    children.push(node.left, node.right);
-  } else if (node.kind === 'UnaryOp') {
-    children.push(node.operand);
+function lineColToOffset(text: string, line: number, col: number): number {
+  const lines = text.split('\n');
+  let off = 0;
+  const targetLine = Math.min(Math.max(0, line), lines.length - 1);
+  for (let i = 0; i < targetLine; i++) {
+    off += lines[i].length + 1;
   }
+  return off + Math.min(Math.max(0, col), lines[targetLine]?.length ?? 0);
+}
 
-  return (
-    <div>
-      <div
-        className="py-0.5 text-xs font-mono leading-relaxed hover:bg-white/5 rounded px-1"
-        style={{ paddingLeft: `${indent + 6}px` }}
-      >
-        {depth > 0 && <span className="text-slate-600 mr-1.5">├─</span>}
-        {renderLabel()}
-      </div>
-      {children.map((child, idx) => (
-        <ASTTree key={idx} node={child} depth={depth + 1} />
-      ))}
-    </div>
-  );
+function uriToRelPath(uri: string, workspaceRoot: string): string {
+  const cleanRoot = workspaceRoot.replace(/\/+$/, '');
+  const prefix = `file://${cleanRoot}/`;
+  if (uri.startsWith(prefix)) {
+    return uri.slice(prefix.length);
+  }
+  return uri.replace(/^file:\/\//, '');
+}
+
+function firstTreeFile(nodes: TreeNode[]): string | null {
+  for (const n of nodes) {
+    if (n.type === 'file') return n.path;
+    if (n.type === 'dir' && n.children) {
+      const found = firstTreeFile(n.children);
+      if (found) return found;
+    }
+  }
+  return null;
 }
 
 export default function App() {
-  const [selectedSampleId, setSelectedSampleId] = useState<string>(SAMPLE_PROGRAMS[1].id);
-  const [sourceCode, setSourceCode] = useState<string>(SAMPLE_PROGRAMS[1].code);
-  const [arch, setArch] = useState<TargetArch>('x86_64');
-  const [optFlags, setOptFlags] = useState<OptimizationFlags>({
-    constantFolding: true,
-    deadCodeElimination: true,
+  const [workspaceRoot, setWorkspaceRoot] = useState<string>('');
+  const [compilerAvailable, setCompilerAvailable] = useState<boolean>(true);
+  const [tree, setTree] = useState<TreeNode[]>([]);
+  const [tabs, setTabs] = useState<OpenTab[]>([]);
+  const [activePath, setActivePath] = useState<string>('');
+
+  const [backend, setBackend] = useState<'native' | 'llvm'>('native');
+  const [target, setTarget] = useState<'x86_64-linux-gnu' | 'aarch64-linux-gnu'>('x86_64-linux-gnu');
+  const [optLevel, setOptLevel] = useState<'-O0' | '-O1' | '-O2' | '-O3'>('-O2');
+
+  const [bottomTab, setBottomTab] = useState<BottomTab>('terminal');
+  const [showGeezBar, setShowGeezBar] = useState<boolean>(true);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  const [terminalOut, setTerminalOut] = useState<{
+    action: string;
+    ok: boolean;
+    exitCode?: number;
+    durationMs?: number;
+    stdout: string;
+    stderr: string;
+    elfHeader?: string;
+  }>({
+    action: 'ready',
+    ok: true,
+    stdout: 'AKSUM Native 2.2 IDE ready. Click Run, Build, or Test to invoke the standalone C11 compiler.',
+    stderr: '',
   });
-  const [activeTab, setActiveTab] = useState<OutputTab>('output');
-  const [showKeywordBar, setShowKeywordBar] = useState<boolean>(true);
-  const [copiedAsm, setCopiedAsm] = useState<boolean>(false);
+
+  const [irText, setIrText] = useState<string>('');
+  const [llvmText, setLlvmText] = useState<string>('');
+  const [copiedIr, setCopiedIr] = useState<boolean>(false);
+
+  const [diagnostics, setDiagnostics] = useState<LspDiagnostic[]>([]);
+  const [symbols, setSymbols] = useState<LspSymbol[]>([]);
+  const [pkgInfo, setPkgInfo] = useState<PkgInfo | null>(null);
+
+  const [cursorOffset, setCursorOffset] = useState<number>(0);
+  const [lspPanel, setLspPanel] = useState<{
+    title: string;
+    text?: string;
+    locations?: LspLocation[];
+    completions?: LspCompletionItem[];
+  } | null>(null);
+  const [renameOpen, setRenameOpen] = useState<boolean>(false);
+  const [renameNewName, setRenameNewName] = useState<string>('');
+  const [browserViewMode, setBrowserViewMode] = useState<'ast' | 'tokens' | 'asm'>('ast');
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const gutterRef = useRef<HTMLDivElement | null>(null);
 
-  const selectedSample: SampleProgram = useMemo(
-    () => SAMPLE_PROGRAMS.find((s) => s.id === selectedSampleId) ?? SAMPLE_PROGRAMS[0],
-    [selectedSampleId],
+  const activeTab = useMemo(
+    () => tabs.find((t) => t.path === activePath) ?? null,
+    [tabs, activePath],
+  );
+  const activeCode = activeTab?.content ?? '';
+
+  const dirtyPaths = useMemo(() => {
+    const s = new Set<string>();
+    for (const t of tabs) {
+      if (t.content !== t.savedContent) s.add(t.path);
+    }
+    return s;
+  }, [tabs]);
+
+  const cursorPos = useMemo(
+    () => computeLineCol(activeCode, cursorOffset),
+    [activeCode, cursorOffset],
   );
 
-  const [compileResult, setCompileResult] = useState(() =>
-    compileAndRun(SAMPLE_PROGRAMS[1].code, 'x86_64', {
-      constantFolding: true,
-      deadCodeElimination: true,
-    }),
-  );
+  const browserAnalysis = useMemo(() => {
+    const btArch: TargetArch = target.startsWith('aarch64') ? 'arm64' : 'x86_64';
+    return compileAndRun(activeCode, btArch, {
+      constantFolding: optLevel !== '-O0',
+      deadCodeElimination: optLevel === '-O2' || optLevel === '-O3',
+    });
+  }, [activeCode, target, optLevel]);
 
-  const handleCompile = (
-    code = sourceCode,
-    targetArch = arch,
-    flags = optFlags,
-  ) => {
-    const res = compileAndRun(code, targetArch, flags);
-    setCompileResult(res);
-  };
+  const loadFilesTree = useCallback(async (): Promise<TreeNode[]> => {
+    const res = await fetch('/api/files');
+    const data = (await res.json()) as { ok: boolean; tree?: TreeNode[] };
+    if (data.ok && data.tree) {
+      setTree(data.tree);
+      return data.tree;
+    }
+    return [];
+  }, []);
+
+  const refreshPkg = useCallback(async (forPath?: string) => {
+    const p = forPath ?? activePath;
+    const qs = p ? `?path=${encodeURIComponent(p)}` : '';
+    const res = await fetch(`/api/pkg${qs}`);
+    const data = (await res.json()) as { ok: boolean } & Partial<PkgInfo>;
+    if (data.ok) {
+      setPkgInfo({
+        projectDir: data.projectDir ?? '.',
+        manifest: data.manifest ?? '',
+        lockfile: data.lockfile ?? '',
+        packagesText: data.packagesText ?? '',
+        graphText: data.graphText ?? '',
+      });
+    }
+  }, [activePath]);
+
+  const openFile = useCallback(
+    async (relPath: string, jumpPos?: { line: number; character: number }) => {
+      const existing = tabs.find((t) => t.path === relPath);
+      if (existing) {
+        setActivePath(relPath);
+        if (jumpPos) {
+          requestAnimationFrame(() => {
+            const el = textareaRef.current;
+            if (!el) return;
+            const off = lineColToOffset(existing.content, jumpPos.line, jumpPos.character);
+            el.focus();
+            el.setSelectionRange(off, off);
+            setCursorOffset(off);
+          });
+        }
+        return;
+      }
+
+      const res = await fetch(`/api/file?path=${encodeURIComponent(relPath)}`);
+      const data = (await res.json()) as { ok: boolean; content?: string; error?: string };
+      if (!data.ok || typeof data.content !== 'string') return;
+      const loadedContent = data.content;
+      setTabs((prev) => {
+        if (prev.some((t) => t.path === relPath)) return prev;
+        return [...prev, { path: relPath, content: loadedContent, savedContent: loadedContent }];
+      });
+      setActivePath(relPath);
+      if (jumpPos) {
+        requestAnimationFrame(() => {
+          const el = textareaRef.current;
+          if (!el) return;
+          const off = lineColToOffset(loadedContent, jumpPos.line, jumpPos.character);
+          el.focus();
+          el.setSelectionRange(off, off);
+          setCursorOffset(off);
+        });
+      }
+    },
+    [tabs],
+  );
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      handleCompile(sourceCode, arch, optFlags);
-    }, 150);
-    return () => clearTimeout(timer);
-  }, [sourceCode, arch, optFlags]);
+    (async () => {
+      try {
+        const hRes = await fetch('/api/health');
+        const hData = (await hRes.json()) as {
+          ok: boolean;
+          compilerAvailable?: boolean;
+          workspaceRoot?: string;
+        };
+        if (hData.workspaceRoot) setWorkspaceRoot(hData.workspaceRoot);
+        if (typeof hData.compilerAvailable === 'boolean') {
+          setCompilerAvailable(hData.compilerAvailable);
+        }
+      } catch {
+        // Ignore transient startup failure
+      }
+      const initialTree = await loadFilesTree();
+      const defaultPath = 'geez_project/src/main.ak';
+      const hasDefault = JSON.stringify(initialTree).includes(defaultPath);
+      const first = hasDefault ? defaultPath : firstTreeFile(initialTree);
+      if (first) {
+        await openFile(first);
+      }
+      await refreshPkg(first ?? '');
+    })();
+    // Initial boot only
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  const handleSampleChange = (sample: SampleProgram) => {
-    setSelectedSampleId(sample.id);
-    setSourceCode(sample.code);
+  const syncDiagnosticsAndSymbols = useCallback(
+    async (filePath: string, text: string) => {
+      if (!filePath.endsWith('.ak')) {
+        setDiagnostics([]);
+        setSymbols([]);
+        return;
+      }
+      try {
+        const [diagRes, symRes] = await Promise.all([
+          fetch('/api/lsp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: filePath, text, action: 'diagnostics' }),
+          }).then((r) => r.json() as Promise<{ ok: boolean; diagnostics?: LspDiagnostic[] }>),
+          fetch('/api/lsp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: filePath, text, action: 'documentSymbol' }),
+          }).then((r) => r.json() as Promise<{ ok: boolean; result?: LspSymbol[] }>),
+        ]);
+        if (diagRes.ok && Array.isArray(diagRes.diagnostics)) {
+          setDiagnostics(diagRes.diagnostics);
+        }
+        if (symRes.ok && Array.isArray(symRes.result)) {
+          setSymbols(symRes.result);
+        }
+      } catch {
+        // Keep current diagnostics on transient error
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!activeTab) return;
+    const timer = setTimeout(() => {
+      void syncDiagnosticsAndSymbols(activeTab.path, activeTab.content);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [activeTab?.path, activeTab?.content, syncDiagnosticsAndSymbols]);
+
+  const updateActiveContent = (newText: string) => {
+    setTabs((prev) =>
+      prev.map((t) => (t.path === activePath ? { ...t, content: newText } : t)),
+    );
   };
 
-  const handleInsertKeyword = (word: string) => {
+  const saveFile = useCallback(
+    async (targetPath = activePath, overrideText?: string): Promise<boolean> => {
+      const tab = tabs.find((t) => t.path === targetPath);
+      const content = overrideText ?? tab?.content;
+      if (!targetPath || typeof content !== 'string') return false;
+      const res = await fetch('/api/file', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: targetPath, content }),
+      });
+      const data = (await res.json()) as { ok: boolean; error?: string };
+      if (data.ok) {
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.path === targetPath ? { ...t, content, savedContent: content } : t,
+          ),
+        );
+        return true;
+      }
+      setTerminalOut({
+        action: 'save',
+        ok: false,
+        stdout: '',
+        stderr: data.error || 'Failed to save file',
+      });
+      return false;
+    },
+    [activePath, tabs],
+  );
+
+  const saveDirtyTabs = async () => {
+    for (const t of tabs) {
+      if (t.content !== t.savedContent) {
+        await saveFile(t.path, t.content);
+      }
+    }
+  };
+
+  const handleCreateFile = async (relPath: string) => {
+    const res = await fetch('/api/file', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: relPath,
+        content: relPath.endsWith('.ak')
+          ? `// ${relPath}\nfunc helper(x: int): int {\n    return x * 2;\n}\n`
+          : '',
+      }),
+    });
+    const data = (await res.json()) as { ok: boolean };
+    if (data.ok) {
+      await loadFilesTree();
+      await openFile(relPath);
+    }
+  };
+
+  const handleDeletePath = async (relPath: string) => {
+    await fetch(`/api/file?path=${encodeURIComponent(relPath)}`, { method: 'DELETE' });
+    setTabs((prev) => prev.filter((t) => t.path !== relPath && !t.path.startsWith(`${relPath}/`)));
+    if (activePath === relPath || activePath.startsWith(`${relPath}/`)) {
+      setActivePath('');
+    }
+    const nextTree = await loadFilesTree();
+    if (activePath === relPath) {
+      const next = firstTreeFile(nextTree);
+      if (next) await openFile(next);
+    }
+  };
+
+  const closeTab = (relPath: string) => {
+    setTabs((prev) => {
+      const next = prev.filter((t) => t.path !== relPath);
+      if (activePath === relPath) {
+        setActivePath(next.length > 0 ? next[next.length - 1].path : '');
+      }
+      return next;
+    });
+  };
+
+  const handleRunNative = async () => {
+    if (!activePath) return;
+    setBusyAction('run');
+    try {
+      await saveDirtyTabs();
+      const res = await fetch('/api/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: activePath, target, backend, optLevel }),
+      });
+      const data = (await res.json()) as RunBuildResponse;
+      setTerminalOut({
+        action: 'aksum run',
+        ok: data.ok,
+        exitCode: data.exitCode,
+        durationMs: data.durationMs,
+        stdout: data.stdout ?? '',
+        stderr: data.stderr || data.error || '',
+      });
+      setBottomTab('terminal');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleBuildNative = async () => {
+    if (!activePath) return;
+    setBusyAction('build');
+    try {
+      await saveDirtyTabs();
+      const [binRes, llvmRes] = await Promise.all([
+        fetch('/api/build', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            path: activePath,
+            target,
+            backend,
+            optLevel,
+            emitIr: true,
+          }),
+        }).then((r) => r.json() as Promise<RunBuildResponse>),
+        fetch('/api/build', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            path: activePath,
+            target,
+            backend: 'native',
+            optLevel,
+            emitLlvm: true,
+          }),
+        }).then((r) => r.json() as Promise<RunBuildResponse>),
+      ]);
+      setIrText(binRes.stdout ?? '');
+      setLlvmText(llvmRes.llvmText ?? '');
+      setTerminalOut({
+        action: `aksum build (${target}, ${backend})`,
+        ok: binRes.ok,
+        exitCode: binRes.exitCode,
+        durationMs: binRes.durationMs,
+        stdout: binRes.ok
+          ? `Native ELF64 build succeeded (${target}, ${optLevel}).\nSee IR / LLVM tab for lowered IR and LLVM bitcode text.`
+          : '',
+        stderr: binRes.stderr || binRes.error || '',
+        elfHeader: binRes.elfHeader,
+      });
+      setBottomTab('terminal');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleTestNative = async () => {
+    if (!activePath) return;
+    setBusyAction('test');
+    try {
+      await saveDirtyTabs();
+      const res = await fetch('/api/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: activePath }),
+      });
+      const data = (await res.json()) as RunBuildResponse;
+      setTerminalOut({
+        action: 'aksum test',
+        ok: data.ok,
+        exitCode: data.exitCode,
+        durationMs: data.durationMs,
+        stdout: data.stdout ?? '',
+        stderr: data.stderr || data.error || '',
+      });
+      setBottomTab('terminal');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleFormatNative = async () => {
+    if (!activePath) return;
+    setBusyAction('fmt');
+    try {
+      await saveFile();
+      const res = await fetch('/api/fmt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: activePath, write: true }),
+      });
+      const data = (await res.json()) as RunBuildResponse;
+      if (data.ok) {
+        const reload = await fetch(`/api/file?path=${encodeURIComponent(activePath)}`);
+        const rdata = (await reload.json()) as { ok: boolean; content?: string };
+        if (rdata.ok && typeof rdata.content === 'string') {
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.path === activePath
+                ? { ...t, content: rdata.content!, savedContent: rdata.content! }
+                : t,
+            ),
+          );
+        }
+      } else {
+        setTerminalOut({
+          action: 'aksum fmt',
+          ok: false,
+          stdout: data.stdout ?? '',
+          stderr: data.stderr || data.error || 'Format failed',
+        });
+        setBottomTab('terminal');
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleLintNative = async () => {
+    if (!activePath) return;
+    setBusyAction('lint');
+    try {
+      await saveFile();
+      const res = await fetch('/api/lint', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: activePath }),
+      });
+      const data = (await res.json()) as RunBuildResponse;
+      setTerminalOut({
+        action: 'aksum lint',
+        ok: data.ok,
+        exitCode: data.exitCode,
+        durationMs: data.durationMs,
+        stdout: data.stdout ?? '',
+        stderr: data.stderr || data.error || '',
+      });
+      setBottomTab('terminal');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleLspAction = async (
+    action: 'hover' | 'definition' | 'references' | 'signatureHelp' | 'completion',
+  ) => {
+    if (!activePath) return;
+    const res = await fetch('/api/lsp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: activePath,
+        text: activeCode,
+        action,
+        line: cursorPos.line,
+        character: cursorPos.col,
+      }),
+    });
+    const data = (await res.json()) as {
+      ok: boolean;
+      result?: unknown;
+      diagnostics?: LspDiagnostic[];
+      error?: string;
+    };
+    if (!data.ok) {
+      setLspPanel({ title: `LSP ${action}`, text: data.error || 'Request failed' });
+      return;
+    }
+    if (action === 'hover') {
+      const r = data.result as { contents?: { value?: string } | string } | null;
+      const text =
+        typeof r?.contents === 'string'
+          ? r.contents
+          : r?.contents?.value ?? 'No hover information at cursor.';
+      setLspPanel({ title: 'LSP Hover', text });
+    } else if (action === 'definition') {
+      const locs = Array.isArray(data.result)
+        ? (data.result as LspLocation[])
+        : data.result
+          ? [data.result as LspLocation]
+          : [];
+      if (locs.length === 1 && locs[0].uri) {
+        const rel = uriToRelPath(locs[0].uri, workspaceRoot);
+        await openFile(rel, locs[0].range.start);
+        setLspPanel(null);
+      } else {
+        setLspPanel({
+          title: 'Go to Definition',
+          text: locs.length === 0 ? 'No definition found at cursor.' : undefined,
+          locations: locs,
+        });
+      }
+    } else if (action === 'references') {
+      const locs = Array.isArray(data.result) ? (data.result as LspLocation[]) : [];
+      setLspPanel({
+        title: `References (${locs.length})`,
+        text: locs.length === 0 ? 'No references found at cursor.' : undefined,
+        locations: locs,
+      });
+    } else if (action === 'signatureHelp') {
+      const sig = data.result as {
+        signatures?: Array<{ label?: string; documentation?: string }>;
+      } | null;
+      const item = sig?.signatures?.[0];
+      setLspPanel({
+        title: 'Signature Help',
+        text: item?.label
+          ? `${item.label}${item.documentation ? `\n${item.documentation}` : ''}`
+          : 'No active call signature at cursor.',
+      });
+    } else if (action === 'completion') {
+      const raw = data.result as
+        | { items?: LspCompletionItem[] }
+        | LspCompletionItem[]
+        | null;
+      const items = Array.isArray(raw) ? raw : raw?.items ?? [];
+      setLspPanel({
+        title: `Completions (${items.length})`,
+        completions: items.slice(0, 24),
+        text: items.length === 0 ? 'No completion items.' : undefined,
+      });
+    }
+  };
+
+  const handleLspRename = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activePath || !renameNewName.trim()) return;
+    const res = await fetch('/api/lsp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: activePath,
+        text: activeCode,
+        action: 'rename',
+        line: cursorPos.line,
+        character: cursorPos.col,
+        newName: renameNewName.trim(),
+      }),
+    });
+    const data = (await res.json()) as {
+      ok: boolean;
+      result?: {
+        changes?: Record<
+          string,
+          Array<{
+            range: { start: { line: number; character: number }; end: { line: number; character: number } };
+            newText: string;
+          }>
+        >;
+      };
+      error?: string;
+    };
+    const changes = data.result?.changes;
+    if (!data.ok || !changes) {
+      setLspPanel({ title: 'Rename Symbol', text: data.error || 'No symbol at cursor to rename.' });
+      return;
+    }
+
+    let filesUpdated = 0;
+    for (const [uri, edits] of Object.entries(changes)) {
+      const rel = uriToRelPath(uri, workspaceRoot);
+      let fileText = tabs.find((t) => t.path === rel)?.content;
+      if (typeof fileText !== 'string') {
+        const fRes = await fetch(`/api/file?path=${encodeURIComponent(rel)}`);
+        const fData = (await fRes.json()) as { ok: boolean; content?: string };
+        if (fData.ok && typeof fData.content === 'string') fileText = fData.content;
+      }
+      if (typeof fileText !== 'string') continue;
+
+      const sorted = [...edits].sort((a, b) => {
+        if (a.range.start.line !== b.range.start.line) {
+          return b.range.start.line - a.range.start.line;
+        }
+        return b.range.start.character - a.range.start.character;
+      });
+      let updated = fileText;
+      for (const ed of sorted) {
+        const sOff = lineColToOffset(updated, ed.range.start.line, ed.range.start.character);
+        const eOff = lineColToOffset(updated, ed.range.end.line, ed.range.end.character);
+        updated = updated.slice(0, sOff) + ed.newText + updated.slice(eOff);
+      }
+      await saveFile(rel, updated);
+      filesUpdated++;
+    }
+    setRenameOpen(false);
+    setRenameNewName('');
+    setLspPanel({
+      title: 'Rename Applied',
+      text: `Updated ${filesUpdated} file(s) across workspace.`,
+    });
+  };
+
+  const handleLoadSample = async (sampleId: string) => {
+    const sample = SAMPLE_PROGRAMS.find((s) => s.id === sampleId);
+    if (!sample) return;
+    const rel = `examples/${sample.id}.ak`;
+    await fetch('/api/file', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: rel, content: sample.code }),
+    });
+    await loadFilesTree();
+    await openFile(rel);
+  };
+
+  const insertAtCursor = (snippet: string) => {
     const el = textareaRef.current;
     if (!el) {
-      setSourceCode((prev) => `${prev}${word}`);
+      updateActiveContent(activeCode + snippet);
       return;
     }
     const start = el.selectionStart;
     const end = el.selectionEnd;
-    const updated = sourceCode.slice(0, start) + word + sourceCode.slice(end);
-    setSourceCode(updated);
+    const updated = activeCode.slice(0, start) + snippet + activeCode.slice(end);
+    updateActiveContent(updated);
     requestAnimationFrame(() => {
       el.focus();
-      const cursor = start + word.length;
-      el.setSelectionRange(cursor, cursor);
+      const nextPos = start + snippet.length;
+      el.setSelectionRange(nextPos, nextPos);
+      setCursorOffset(nextPos);
     });
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+  const jumpToEditorLine = (line0: number, col0 = 0) => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const off = lineColToOffset(activeCode, line0, col0);
+    el.focus();
+    el.setSelectionRange(off, off);
+    setCursorOffset(off);
+  };
+
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
-      handleCompile();
+      void saveFile();
+    } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      void handleRunNative();
     } else if (e.key === 'Tab') {
       e.preventDefault();
-      handleInsertKeyword('    ');
+      insertAtCursor('    ');
     }
   };
 
-  const handleCopyAssembly = async () => {
-    if (!compileResult.assembly) return;
-    await navigator.clipboard.writeText(compileResult.assembly);
-    setCopiedAsm(true);
-    setTimeout(() => setCopiedAsm(false), 1500);
-  };
-
   const lineNumbers = useMemo(() => {
-    const count = sourceCode.split('\n').length;
+    const count = Math.max(1, activeCode.split('\n').length);
     return Array.from({ length: count }, (_, i) => i + 1);
-  }, [sourceCode]);
+  }, [activeCode]);
+
+  const diagByLine = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const d of diagnostics) {
+      const ln = (d.range?.start?.line ?? 0) + 1;
+      const sev = d.severity ?? 1;
+      if (!map.has(ln) || sev < (map.get(ln) ?? 9)) {
+        map.set(ln, sev);
+      }
+    }
+    return map;
+  }, [diagnostics]);
 
   const visibleTokens = useMemo(
-    () => compileResult.tokens.filter((t) => t.type !== TokenType.EOF),
-    [compileResult.tokens],
+    () => browserAnalysis.tokens.filter((t) => t.type !== TokenType.EOF),
+    [browserAnalysis.tokens],
   );
 
-  const errors = compileResult.diagnostics.filter((d) => d.severity === 'error');
-  const warnings = compileResult.diagnostics.filter((d) => d.severity === 'warning');
+  const errorCount = diagnostics.filter((d) => (d.severity ?? 1) === 1).length;
+  const warnCount = diagnostics.filter((d) => (d.severity ?? 1) === 2).length;
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#0d1117] text-[#e6edf3]">
-      {/* Header */}
-      <header className="border-b border-[#30363d] bg-[#161b22] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400 font-bold text-lg">
-            አ
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-base font-semibold tracking-tight text-white">
-                አክሱም <span className="text-amber-400 font-mono text-sm">AKSUM</span>
-              </h1>
-              <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-[#21262d] text-slate-300 border border-[#30363d]">
-                v0.1.0
-              </span>
+    <div className="h-screen bg-[#0B0F19] text-slate-100 flex flex-col overflow-hidden">
+      {/* Top IDE Command Bar */}
+      <header className="h-12 shrink-0 border-b border-slate-800 bg-[#0F172A] px-3 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="w-7 h-7 rounded bg-amber-600 flex items-center justify-center font-bold text-slate-950 text-base">
+              አ
             </div>
-            <p className="text-xs text-slate-400">
-              Ge&apos;ez-script systems programming compiler &amp; IR workbench
-            </p>
+            <div>
+              <div className="text-xs font-semibold tracking-tight text-white leading-none">
+                AKSUM 2.2 Studio
+              </div>
+              <div className="text-[10px] font-mono text-slate-400 leading-tight">
+                {compilerAvailable ? 'Native C11 Compiler + LSP' : 'Compiler Binary Missing'}
+              </div>
+            </div>
           </div>
+
+          <div className="h-5 w-px bg-slate-800" />
+
+          <select
+            aria-label="Backend"
+            value={backend}
+            onChange={(e) => setBackend(e.target.value as 'native' | 'llvm')}
+            className="bg-[#111827] border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200 focus:outline-none focus:border-amber-500"
+          >
+            <option value="native">backend: native</option>
+            <option value="llvm">backend: llvm</option>
+          </select>
+
+          <select
+            aria-label="Target Architecture"
+            value={target}
+            onChange={(e) => setTarget(e.target.value as 'x86_64-linux-gnu' | 'aarch64-linux-gnu')}
+            className="bg-[#111827] border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200 focus:outline-none focus:border-amber-500"
+          >
+            <option value="x86_64-linux-gnu">x86_64-linux-gnu</option>
+            <option value="aarch64-linux-gnu">aarch64-linux-gnu</option>
+          </select>
+
+          <select
+            aria-label="Optimization Level"
+            value={optLevel}
+            onChange={(e) => setOptLevel(e.target.value as '-O0' | '-O1' | '-O2' | '-O3')}
+            className="bg-[#111827] border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200 focus:outline-none focus:border-amber-500"
+          >
+            <option value="-O0">-O0</option>
+            <option value="-O1">-O1</option>
+            <option value="-O2">-O2</option>
+            <option value="-O3">-O3</option>
+          </select>
+
+          <select
+            aria-label="Load Sample"
+            defaultValue=""
+            onChange={(e) => {
+              if (e.target.value) void handleLoadSample(e.target.value);
+              e.target.value = '';
+            }}
+            className="hidden xl:block bg-[#111827] border border-slate-700 rounded px-2 py-1 text-xs text-slate-300 focus:outline-none focus:border-amber-500"
+          >
+            <option value="" disabled>
+              Open Sample...
+            </option>
+            {SAMPLE_PROGRAMS.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.title}
+              </option>
+            ))}
+          </select>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Sample Picker */}
-          <div className="flex items-center gap-1.5 bg-[#0d1117] border border-[#30363d] rounded-md px-2.5 py-1.5">
-            <FileCode className="w-3.5 h-3.5 text-amber-400" />
-            <select
-              aria-label="Select sample program"
-              value={selectedSampleId}
-              onChange={(e) => {
-                const found = SAMPLE_PROGRAMS.find((s) => s.id === e.target.value);
-                if (found) handleSampleChange(found);
-              }}
-              className="bg-transparent text-xs text-slate-200 focus:outline-none cursor-pointer"
-            >
-              {SAMPLE_PROGRAMS.map((sample) => (
-                <option key={sample.id} value={sample.id} className="bg-[#161b22]">
-                  {sample.title}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* Target Architecture */}
-          <div className="flex items-center gap-1.5 bg-[#0d1117] border border-[#30363d] rounded-md px-2.5 py-1.5">
-            <Cpu className="w-3.5 h-3.5 text-sky-400" />
-            <select
-              aria-label="Target architecture"
-              value={arch}
-              onChange={(e) => setArch(e.target.value as TargetArch)}
-              className="bg-transparent text-xs font-mono text-slate-200 focus:outline-none cursor-pointer"
-            >
-              <option value="x86_64" className="bg-[#161b22]">
-                target: x86_64
-              </option>
-              <option value="arm64" className="bg-[#161b22]">
-                target: arm64
-              </option>
-              <option value="riscv64" className="bg-[#161b22]">
-                target: riscv64
-              </option>
-            </select>
-          </div>
-
-          {/* Optimization Toggles */}
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            onClick={() =>
-              setOptFlags((prev) => ({
-                ...prev,
-                constantFolding: !prev.constantFolding,
-              }))
-            }
-            className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-md border transition-colors cursor-pointer ${
-              optFlags.constantFolding
-                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                : 'bg-[#0d1117] border-[#30363d] text-slate-400 hover:text-slate-200'
-            }`}
-            title="Toggle IR Constant Folding pass"
+            onClick={() => void saveFile()}
+            disabled={!activePath || !dirtyPaths.has(activePath)}
+            className="flex items-center gap-1 px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700"
           >
-            <Zap className="w-3.5 h-3.5" />
-            Const Fold
+            <Save className="w-3.5 h-3.5" />
+            Save
           </button>
 
           <button
             type="button"
-            onClick={() => setShowKeywordBar((v) => !v)}
-            className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-md border transition-colors cursor-pointer ${
-              showKeywordBar
-                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                : 'bg-[#0d1117] border-[#30363d] text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <BookOpen className="w-3.5 h-3.5" />
-            Ge&apos;ez Keys
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSourceCode(selectedSample.code)}
-            className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-md border border-[#30363d] bg-[#0d1117] text-slate-300 hover:bg-[#21262d] cursor-pointer"
-            title="Reset editor to selected sample"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            Reset
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleCompile()}
-            className="flex items-center gap-1.5 text-xs font-medium px-3.5 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 transition-colors cursor-pointer"
+            onClick={() => void handleRunNative()}
+            disabled={!activePath || busyAction !== null}
+            className="flex items-center gap-1 px-3 py-1 rounded text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white"
           >
             <Play className="w-3.5 h-3.5 fill-current" />
-            Compile &amp; Run
+            {busyAction === 'run' ? 'Running...' : 'Run'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleBuildNative()}
+            disabled={!activePath || busyAction !== null}
+            className="flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white"
+          >
+            <Hammer className="w-3.5 h-3.5" />
+            {busyAction === 'build' ? 'Building...' : 'Build'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleTestNative()}
+            disabled={!activePath || busyAction !== null}
+            className="flex items-center gap-1 px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-cyan-300 border border-slate-700"
+          >
+            <FlaskConical className="w-3.5 h-3.5" />
+            Test
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleFormatNative()}
+            disabled={!activePath || busyAction !== null}
+            className="flex items-center gap-1 px-2 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700"
+          >
+            <Wand2 className="w-3.5 h-3.5" />
+            Fmt
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleLintNative()}
+            disabled={!activePath || busyAction !== null}
+            className="flex items-center gap-1 px-2 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            Lint
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowGeezBar((v) => !v)}
+            title="Toggle Ge'ez keyword palette"
+            className={`flex items-center gap-1 px-2 py-1 rounded text-xs border ${
+              showGeezBar
+                ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
+                : 'bg-slate-800 border-slate-700 text-slate-400'
+            }`}
+          >
+            <Keyboard className="w-3.5 h-3.5" />
+            ግዕዝ
           </button>
         </div>
       </header>
 
-      {/* Ge'ez Quick Insert Bar */}
-      {showKeywordBar && (
-        <div className="border-b border-[#30363d] bg-[#12171e] px-4 py-2 flex items-center gap-2 overflow-x-auto">
-          <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400 shrink-0 mr-1">
-            Ge&apos;ez Keywords:
-          </span>
-          {GEEZ_QUICK_KEYWORDS.map((item) => (
-            <button
-              key={item.geez}
-              type="button"
-              onClick={() => handleInsertKeyword(item.geez)}
-              className="shrink-0 inline-flex items-center gap-1.5 px-2 py-1 rounded bg-[#1c222b] hover:bg-[#272f3b] border border-[#30363d] text-xs transition-colors cursor-pointer"
-              title={`Insert ${item.geez} (${item.english})`}
-            >
-              <span className="text-amber-300 font-medium">{item.geez}</span>
-              <span className="text-[10px] font-mono text-slate-400">{item.english}</span>
-            </button>
-          ))}
-        </div>
-      )}
+      {/* Main Split Body */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        <WorkspaceSidebar
+          tree={tree}
+          activePath={activePath}
+          dirtyPaths={dirtyPaths}
+          symbols={symbols}
+          pkgInfo={pkgInfo}
+          onSelectFile={(p) => void openFile(p)}
+          onCreateFile={handleCreateFile}
+          onDeletePath={handleDeletePath}
+          onRefreshTree={() => void loadFilesTree()}
+          onJumpToLine={jumpToEditorLine}
+          onRefreshPkg={() => void refreshPkg()}
+        />
 
-      {/* Main Split Workspace */}
-      <main className="flex-1 grid grid-cols-1 lg:grid-cols-2 min-h-0">
-        {/* Left: Source Editor */}
-        <section className="flex flex-col border-b lg:border-b-0 lg:border-r border-[#30363d] min-h-[380px]">
-          <div className="flex items-center justify-between px-4 py-2 bg-[#161b22] border-b border-[#30363d]">
-            <div className="flex items-center gap-2">
-              <Code2 className="w-4 h-4 text-amber-400" />
-              <span className="text-xs font-mono text-slate-200">{selectedSample.filename}</span>
-              <span className="text-xs text-slate-500 hidden sm:inline">
-                — {selectedSample.subtitle}
+        {/* Center Editor + Bottom Output */}
+        <div className="flex-1 flex flex-col min-w-0 min-h-0">
+          {/* Open File Tabs */}
+          <div className="flex items-center bg-[#0F172A] border-b border-slate-800 overflow-x-auto shrink-0">
+            {tabs.map((tab) => {
+              const active = tab.path === activePath;
+              const dirty = tab.content !== tab.savedContent;
+              return (
+                <div
+                  key={tab.path}
+                  onClick={() => setActivePath(tab.path)}
+                  className={`flex items-center gap-2 px-3 py-1.5 text-xs font-mono border-r border-slate-800 border-b-2 cursor-pointer shrink-0 ${
+                    active
+                      ? 'bg-[#0B0F19] text-white border-b-amber-500'
+                      : 'text-slate-400 hover:bg-slate-800/50 border-b-transparent'
+                  }`}
+                >
+                  <span>{tab.path.split('/').pop()}</span>
+                  {dirty && <span className="text-amber-400 font-bold">*</span>}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeTab(tab.path);
+                    }}
+                    className="text-slate-500 hover:text-white"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              );
+            })}
+            <div className="ml-auto px-3 py-1 text-[11px] font-mono text-slate-400 shrink-0">
+              {activePath || 'No file open'}
+            </div>
+          </div>
+
+          {/* LSP Action Strip */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-[#111827] border-b border-slate-800 text-xs shrink-0">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleLspAction('hover')}
+                disabled={!activePath.endsWith('.ak')}
+                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-[11px]"
+              >
+                Hover
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLspAction('definition')}
+                disabled={!activePath.endsWith('.ak')}
+                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-[11px]"
+              >
+                Definition
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLspAction('references')}
+                disabled={!activePath.endsWith('.ak')}
+                className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-[11px]"
+              >
+                <Search className="w-3 h-3" />
+                Refs
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLspAction('signatureHelp')}
+                disabled={!activePath.endsWith('.ak')}
+                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-[11px]"
+              >
+                Signature
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLspAction('completion')}
+                disabled={!activePath.endsWith('.ak')}
+                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-[11px]"
+              >
+                Complete
+              </button>
+              <button
+                type="button"
+                onClick={() => setRenameOpen((v) => !v)}
+                disabled={!activePath.endsWith('.ak')}
+                className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-cyan-300 border border-slate-700 text-[11px]"
+              >
+                <Edit3 className="w-3 h-3" />
+                Rename
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3 font-mono text-[11px] text-slate-400">
+              <span>
+                Ln {cursorPos.line + 1}, Col {cursorPos.col + 1}
+              </span>
+              <span className={errorCount > 0 ? 'text-rose-400' : 'text-emerald-400'}>
+                {errorCount} err / {warnCount} warn
               </span>
             </div>
-            <span className="text-[11px] font-mono text-slate-500">Ctrl/Cmd + Enter</span>
           </div>
 
-          <div className="relative flex-1 flex bg-[#0d1117] overflow-auto">
-            <div
-              aria-hidden="true"
-              className="select-none py-4 px-3 text-right font-mono text-xs leading-6 text-slate-600 bg-[#0d1117] border-r border-[#21262d] min-w-[3rem]"
+          {renameOpen && (
+            <form
+              onSubmit={(e) => void handleLspRename(e)}
+              className="flex items-center gap-2 px-3 py-1.5 bg-slate-900 border-b border-slate-800 text-xs shrink-0"
             >
-              {lineNumbers.map((num) => (
-                <div key={num}>{num}</div>
+              <span className="text-slate-300">Rename symbol at cursor to:</span>
+              <input
+                type="text"
+                value={renameNewName}
+                onChange={(e) => setRenameNewName(e.target.value)}
+                placeholder="new_identifier"
+                className="px-2 py-0.5 font-mono bg-[#0B0F19] border border-slate-700 rounded text-white focus:outline-none focus:border-amber-500"
+              />
+              <button
+                type="submit"
+                className="px-2.5 py-0.5 bg-amber-600 hover:bg-amber-500 text-white rounded font-medium"
+              >
+                Apply Multi-File Rename
+              </button>
+              <button
+                type="button"
+                onClick={() => setRenameOpen(false)}
+                className="px-2 py-0.5 bg-slate-800 text-slate-300 rounded"
+              >
+                Cancel
+              </button>
+            </form>
+          )}
+
+          {showGeezBar && (
+            <div className="flex items-center gap-1 px-3 py-1 bg-[#0D1322] border-b border-slate-800 overflow-x-auto shrink-0">
+              {GEEZ_QUICK_KEYS.map((k) => (
+                <button
+                  key={k.label}
+                  type="button"
+                  onClick={() => insertAtCursor(k.insert)}
+                  className="px-1.5 py-0.5 rounded bg-slate-800/80 hover:bg-amber-600/25 border border-slate-700/80 hover:border-amber-500/60 text-[11px] font-mono text-amber-300 shrink-0"
+                >
+                  {k.label}
+                  <span className="text-slate-500 ml-1 text-[10px]">{k.hint}</span>
+                </button>
               ))}
             </div>
-            <textarea
-              ref={textareaRef}
-              value={sourceCode}
-              onChange={(e) => setSourceCode(e.target.value)}
-              onKeyDown={handleKeyDown}
-              spellCheck={false}
-              aria-label="AKSUM source code editor"
-              className="code-editor flex-1 w-full bg-transparent text-[#e6edf3] p-4 text-sm leading-6 resize-none focus:outline-none min-h-[340px]"
-            />
-          </div>
-        </section>
+          )}
 
-        {/* Right: Compiler Pipeline & Output */}
-        <section className="flex flex-col bg-[#0d1117] min-h-[420px]">
-          {/* Stage Tabs */}
-          <div className="flex items-center justify-between px-3 bg-[#161b22] border-b border-[#30363d] overflow-x-auto">
-            <div className="flex items-center">
-              {(
-                [
-                  { id: 'output', label: 'Console & Diagnostics', icon: Terminal },
-                  { id: 'tokens', label: `Tokens (${visibleTokens.length})`, icon: Layers },
-                  { id: 'ast', label: 'AST', icon: Code2 },
-                  { id: 'ir', label: 'IR', icon: Zap },
-                  { id: 'asm', label: `ASM (${arch})`, icon: Cpu },
-                ] as const
-              ).map((tab) => {
-                const Icon = tab.icon;
-                const active = activeTab === tab.id;
+          {/* Code Editor Surface */}
+          <div className="relative flex-1 flex min-h-0 bg-[#0B0F19]">
+            <div
+              ref={gutterRef}
+              aria-hidden="true"
+              className="w-12 py-3 px-1.5 text-right text-xs font-mono leading-6 select-none bg-[#0D1322] border-r border-slate-800/90 overflow-hidden shrink-0"
+            >
+              {lineNumbers.map((ln) => {
+                const sev = diagByLine.get(ln);
                 return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setActiveTab(tab.id)}
-                    className={`flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
-                      active
-                        ? 'border-amber-400 text-amber-300 bg-[#0d1117]/50'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                  <div
+                    key={ln}
+                    className={`flex items-center justify-end gap-1 ${
+                      sev === 1
+                        ? 'text-rose-400 font-semibold'
+                        : sev === 2
+                          ? 'text-amber-400'
+                          : 'text-slate-600'
                     }`}
                   >
-                    <Icon className="w-3.5 h-3.5" />
-                    {tab.label}
-                  </button>
+                    {sev && (
+                      <span
+                        className={`w-1.5 h-1.5 rounded-sm ${
+                          sev === 1 ? 'bg-rose-500' : 'bg-amber-400'
+                        }`}
+                      />
+                    )}
+                    <span>{ln}</span>
+                  </div>
                 );
               })}
             </div>
 
-            <div className="flex items-center gap-2 pl-2 shrink-0">
-              {compileResult.success ? (
-                <span className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-400">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  OK ({compileResult.durationMs} ms)
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 text-[11px] font-mono text-rose-400">
-                  <AlertCircle className="w-3.5 h-3.5" />
-                  {errors.length} error{errors.length === 1 ? '' : 's'}
-                </span>
-              )}
-            </div>
-          </div>
+            <textarea
+              ref={textareaRef}
+              value={activeCode}
+              onChange={(e) => {
+                updateActiveContent(e.target.value);
+                setCursorOffset(e.target.selectionStart);
+              }}
+              onClick={(e) => setCursorOffset(e.currentTarget.selectionStart)}
+              onKeyUp={(e) => setCursorOffset(e.currentTarget.selectionStart)}
+              onScroll={() => {
+                if (gutterRef.current && textareaRef.current) {
+                  gutterRef.current.scrollTop = textareaRef.current.scrollTop;
+                }
+              }}
+              onKeyDown={handleEditorKeyDown}
+              spellCheck={false}
+              disabled={!activePath}
+              placeholder="Select or create a workspace file..."
+              className="code-editor flex-1 w-full h-full py-3 px-4 bg-[#0B0F19] text-slate-100 text-xs font-mono leading-6 resize-none focus:outline-none overflow-auto"
+            />
 
-          {/* Tab Content */}
-          <div className="flex-1 overflow-auto p-4 space-y-4">
-            {activeTab === 'output' && (
-              <>
-                {/* Diagnostics */}
-                {compileResult.diagnostics.length > 0 && (
-                  <div className="space-y-2">
-                    <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                      Compiler Diagnostics
-                    </h2>
-                    <div className="space-y-1.5">
-                      {compileResult.diagnostics.map((d, idx) => (
-                        <div
-                          key={idx}
-                          className={`rounded-md border px-3 py-2 text-xs font-mono flex items-start gap-2 ${
-                            d.severity === 'error'
-                              ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
-                              : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
-                          }`}
-                        >
-                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                          <div>
-                            <span className="opacity-75 mr-2">
-                              [{d.stage} {d.line}:{d.column}]
-                            </span>
-                            <span>{d.message}</span>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* Execution Output */}
-                <div className="rounded-lg border border-[#30363d] bg-[#161b22] overflow-hidden">
-                  <div className="px-3 py-2 border-b border-[#30363d] flex items-center justify-between text-xs">
-                    <span className="font-mono text-slate-300">
-                      aksumc {selectedSample.filename} &amp;&amp; ./program
-                    </span>
-                    {compileResult.exitCode !== null && (
-                      <span className="font-mono px-2 py-0.5 rounded bg-[#0d1117] border border-[#30363d] text-amber-300">
-                        exit code: {compileResult.exitCode}
-                      </span>
-                    )}
-                  </div>
-                  <div className="p-3 font-mono text-xs space-y-1 min-h-[120px]">
-                    <div className="text-slate-400">
-                      AKSUM Compiler v0.1.0 — Building systems with Ge&apos;ez script
-                    </div>
-                    {compileResult.success ? (
-                      <>
-                        <div className="text-emerald-400">
-                          ✓ Lexing, Parsing, Semantic Analysis &amp; IR Generation complete
-                        </div>
-                        {compileResult.stdout.length > 0 ? (
-                          <div className="pt-2 mt-2 border-t border-[#21262d] space-y-1">
-                            {compileResult.stdout.map((line, i) => (
-                              <div key={i} className="text-white text-sm">
-                                {line}
-                              </div>
-                            ))}
-                          </div>
-                        ) : (
-                          <div className="pt-2 mt-2 border-t border-[#21262d] text-slate-500 italic">
-                            (no stdout output — program returned {compileResult.exitCode ?? 0})
-                          </div>
-                        )}
-                      </>
-                    ) : (
-                      <div className="text-rose-400 pt-1">
-                        ✗ Compilation aborted ({errors.length} error
-                        {errors.length === 1 ? '' : 's'}, {warnings.length} warning
-                        {warnings.length === 1 ? '' : 's'}).
-                      </div>
-                    )}
-                  </div>
+            {lspPanel && (
+              <div className="absolute right-4 top-3 w-96 max-h-64 bg-[#111827] border border-slate-700 rounded shadow-xl flex flex-col overflow-hidden z-20">
+                <div className="flex items-center justify-between px-3 py-1.5 bg-slate-900 border-b border-slate-800 text-xs font-medium text-amber-300">
+                  <span>{lspPanel.title}</span>
+                  <button
+                    type="button"
+                    onClick={() => setLspPanel(null)}
+                    className="text-slate-400 hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
                 </div>
-
-                {/* Symbol Table */}
-                <div className="rounded-lg border border-[#30363d] bg-[#161b22] overflow-hidden">
-                  <div className="px-3 py-2 border-b border-[#30363d] text-xs font-semibold text-slate-300">
-                    Symbol Table ({compileResult.symbols.length})
-                  </div>
-                  {compileResult.symbols.length === 0 ? (
-                    <div className="p-3 text-xs text-slate-500">No symbols declared.</div>
-                  ) : (
-                    <table className="w-full text-left text-xs font-mono">
-                      <thead className="bg-[#0d1117]/60 text-slate-400 border-b border-[#30363d]">
-                        <tr>
-                          <th className="px-3 py-1.5">Name</th>
-                          <th className="px-3 py-1.5">Type</th>
-                          <th className="px-3 py-1.5">Scope</th>
-                          <th className="px-3 py-1.5">Kind</th>
-                          <th className="px-3 py-1.5">Line</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#21262d]">
-                        {compileResult.symbols.map((sym, i) => (
-                          <tr key={i} className="hover:bg-white/5">
-                            <td className="px-3 py-1.5 text-amber-300">{sym.name}</td>
-                            <td className="px-3 py-1.5 text-purple-300">{sym.type}</td>
-                            <td className="px-3 py-1.5 text-slate-300">{sym.scope}</td>
-                            <td className="px-3 py-1.5 text-slate-400">
-                              {sym.isMutable ? 'mut var' : 'const / fn'}
-                            </td>
-                            <td className="px-3 py-1.5 text-slate-500">{sym.line}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                <div className="p-2.5 overflow-auto text-xs space-y-1.5">
+                  {lspPanel.text && (
+                    <pre className="font-mono text-slate-200 whitespace-pre-wrap">{lspPanel.text}</pre>
                   )}
-                </div>
-              </>
-            )}
-
-            {activeTab === 'tokens' && (
-              <div className="rounded-lg border border-[#30363d] bg-[#161b22] overflow-hidden">
-                <table className="w-full text-left text-xs font-mono">
-                  <thead className="bg-[#0d1117] text-slate-400 border-b border-[#30363d]">
-                    <tr>
-                      <th className="px-3 py-2">#</th>
-                      <th className="px-3 py-2">Token Type</th>
-                      <th className="px-3 py-2">Lexeme</th>
-                      <th className="px-3 py-2">Line:Col</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#21262d]">
-                    {visibleTokens.map((tok, i) => (
-                      <tr key={i} className="hover:bg-white/5">
-                        <td className="px-3 py-1.5 text-slate-500">{i}</td>
-                        <td className="px-3 py-1.5 text-sky-300">{tok.type}</td>
-                        <td className="px-3 py-1.5 text-amber-300">
-                          {tok.lexeme}
-                          {tok.isGeezKeyword && (
-                            <span className="ml-2 text-[10px] px-1 py-0.5 rounded bg-amber-500/15 text-amber-300">
-                              Ge&apos;ez
+                  {lspPanel.locations &&
+                    lspPanel.locations.map((loc, idx) => {
+                      const rel = uriToRelPath(loc.uri, workspaceRoot);
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => {
+                            void openFile(rel, loc.range.start);
+                            setLspPanel(null);
+                          }}
+                          className="w-full text-left px-2 py-1 rounded bg-slate-800/70 hover:bg-slate-800 font-mono text-[11px] text-cyan-300 block"
+                        >
+                          {rel}:{loc.range.start.line + 1}:{loc.range.start.character + 1}
+                        </button>
+                      );
+                    })}
+                  {lspPanel.completions && (
+                    <div className="grid grid-cols-1 gap-1">
+                      {lspPanel.completions.map((item, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => {
+                            insertAtCursor(item.label);
+                            setLspPanel(null);
+                          }}
+                          className="w-full text-left px-2 py-1 rounded bg-slate-800/70 hover:bg-slate-800 font-mono text-[11px] flex items-center justify-between"
+                        >
+                          <span className="text-emerald-300">{item.label}</span>
+                          {item.detail && (
+                            <span className="text-slate-400 text-[10px] truncate ml-2">
+                              {item.detail}
                             </span>
                           )}
-                        </td>
-                        <td className="px-3 py-1.5 text-slate-400">
-                          {tok.line}:{tok.column}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            {activeTab === 'ast' && (
-              <div className="rounded-lg border border-[#30363d] bg-[#161b22] p-3 overflow-auto">
-                {compileResult.ast ? (
-                  <ASTTree node={compileResult.ast} />
-                ) : (
-                  <div className="text-xs text-slate-500">No AST produced.</div>
-                )}
-              </div>
-            )}
-
-            {activeTab === 'ir' && (
-              <div className="space-y-3">
-                <div className="rounded-lg border border-[#30363d] bg-[#161b22] overflow-hidden">
-                  <div className="px-3 py-2 border-b border-[#30363d] text-xs font-semibold text-slate-300 flex items-center justify-between">
-                    <span>
-                      3-Address IR {optFlags.constantFolding ? '(Optimized)' : '(Unoptimized)'}
-                    </span>
-                    <span className="font-mono text-slate-400">
-                      {compileResult.optimizedIr?.instructions.length ?? 0} instructions
-                    </span>
-                  </div>
-                  <pre className="p-3 text-xs font-mono text-emerald-300 overflow-x-auto leading-relaxed">
-                    {compileResult.optimizedIrText || '// Fix compiler errors to emit IR'}
-                  </pre>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                {optFlags.constantFolding &&
-                  compileResult.irText &&
-                  compileResult.irText !== compileResult.optimizedIrText && (
-                    <div className="rounded-lg border border-[#30363d] bg-[#161b22] overflow-hidden">
-                      <div className="px-3 py-2 border-b border-[#30363d] text-xs font-semibold text-slate-400">
-                        Raw IR (Before Optimization)
+              </div>
+            )}
+          </div>
+
+          {/* Bottom Output Workbench */}
+          <div className="h-64 shrink-0 border-t border-slate-800 bg-[#111827] flex flex-col min-h-0">
+            <div className="flex items-center justify-between border-b border-slate-800 bg-[#0F172A] px-2">
+              <div className="flex items-center">
+                <button
+                  type="button"
+                  onClick={() => setBottomTab('terminal')}
+                  className={`flex items-center gap-1.5 px-3 py-2 text-xs border-b-2 transition ${
+                    bottomTab === 'terminal'
+                      ? 'border-amber-500 text-white font-medium'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Terminal className="w-3.5 h-3.5" />
+                  Output
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBottomTab('problems')}
+                  className={`flex items-center gap-1.5 px-3 py-2 text-xs border-b-2 transition ${
+                    bottomTab === 'problems'
+                      ? 'border-amber-500 text-white font-medium'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <AlertCircle className="w-3.5 h-3.5" />
+                  Problems ({diagnostics.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBottomTab('ir_llvm')}
+                  className={`flex items-center gap-1.5 px-3 py-2 text-xs border-b-2 transition ${
+                    bottomTab === 'ir_llvm'
+                      ? 'border-amber-500 text-white font-medium'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Cpu className="w-3.5 h-3.5" />
+                  IR & LLVM
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBottomTab('browser_ast')}
+                  className={`flex items-center gap-1.5 px-3 py-2 text-xs border-b-2 transition ${
+                    bottomTab === 'browser_ast'
+                      ? 'border-amber-500 text-white font-medium'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  AST & Tokens
+                </button>
+              </div>
+
+              {terminalOut.action !== 'ready' && (
+                <div className="flex items-center gap-2 text-[11px] font-mono pr-2">
+                  {terminalOut.ok ? (
+                    <span className="flex items-center gap-1 text-emerald-400">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {terminalOut.action}
+                    </span>
+                  ) : (
+                    <span className="flex items-center gap-1 text-rose-400">
+                      <AlertCircle className="w-3.5 h-3.5" />
+                      {terminalOut.action} (exit {terminalOut.exitCode ?? 1})
+                    </span>
+                  )}
+                  {typeof terminalOut.durationMs === 'number' && (
+                    <span className="text-slate-500">{terminalOut.durationMs}ms</span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex-1 overflow-auto p-3 text-xs font-mono">
+              {bottomTab === 'terminal' && (
+                <div className="space-y-3">
+                  {terminalOut.stdout && (
+                    <pre className="text-emerald-300 whitespace-pre-wrap">{terminalOut.stdout}</pre>
+                  )}
+                  {terminalOut.stderr && (
+                    <pre className="text-rose-300 bg-rose-950/30 border border-rose-900/50 rounded p-2 whitespace-pre-wrap">
+                      {terminalOut.stderr}
+                    </pre>
+                  )}
+                  {terminalOut.elfHeader && (
+                    <div>
+                      <div className="text-[11px] uppercase tracking-wider text-slate-400 mb-1">
+                        readelf -h (ELF64 Header)
                       </div>
-                      <pre className="p-3 text-xs font-mono text-slate-400 overflow-x-auto leading-relaxed">
-                        {compileResult.irText}
+                      <pre className="text-cyan-300 bg-[#0B0F19] border border-slate-800 rounded p-2 whitespace-pre-wrap">
+                        {terminalOut.elfHeader}
                       </pre>
                     </div>
                   )}
-              </div>
-            )}
-
-            {activeTab === 'asm' && (
-              <div className="rounded-lg border border-[#30363d] bg-[#161b22] overflow-hidden">
-                <div className="px-3 py-2 border-b border-[#30363d] flex items-center justify-between">
-                  <span className="text-xs font-mono text-slate-300">
-                    Generated {arch} Assembly
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleCopyAssembly}
-                    disabled={!compileResult.assembly}
-                    className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded bg-[#0d1117] border border-[#30363d] text-slate-300 hover:bg-[#21262d] disabled:opacity-40 cursor-pointer"
-                  >
-                    <Copy className="w-3 h-3" />
-                    {copiedAsm ? 'Copied' : 'Copy'}
-                  </button>
                 </div>
-                <pre className="p-3 text-xs font-mono text-sky-300 overflow-x-auto leading-relaxed">
-                  {compileResult.assembly || '// Fix compiler errors to emit assembly'}
-                </pre>
-              </div>
-            )}
+              )}
+
+              {bottomTab === 'problems' && (
+                <div className="space-y-1.5">
+                  {diagnostics.length === 0 ? (
+                    <div className="text-emerald-400">No LSP diagnostics in {activePath || 'buffer'}.</div>
+                  ) : (
+                    diagnostics.map((d, idx) => {
+                      const ln = d.range?.start?.line ?? 0;
+                      const ch = d.range?.start?.character ?? 0;
+                      const isErr = (d.severity ?? 1) === 1;
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => jumpToEditorLine(ln, ch)}
+                          className="w-full text-left px-2.5 py-1.5 rounded bg-[#0B0F19] border border-slate-800 hover:border-slate-700 flex items-start gap-2"
+                        >
+                          <span className={isErr ? 'text-rose-400' : 'text-amber-400'}>
+                            [{isErr ? 'ERR' : 'WARN'} {ln + 1}:{ch + 1}]
+                          </span>
+                          <span className="text-slate-200">{d.message}</span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+
+              {bottomTab === 'ir_llvm' && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 h-full">
+                  <div className="flex flex-col min-h-0">
+                    <div className="text-[11px] uppercase tracking-wider text-slate-400 mb-1">
+                      Verified Typed IR (--emit-ir)
+                    </div>
+                    <pre className="flex-1 overflow-auto bg-[#0B0F19] border border-slate-800 rounded p-2 text-slate-200 whitespace-pre">
+                      {irText || 'Click Build to inspect verified AKSUM IR.'}
+                    </pre>
+                  </div>
+                  <div className="flex flex-col min-h-0">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-[11px] uppercase tracking-wider text-slate-400">
+                        LLVM IR (--emit-llvm)
+                      </span>
+                      {llvmText && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await navigator.clipboard.writeText(llvmText);
+                            setCopiedIr(true);
+                            setTimeout(() => setCopiedIr(false), 1500);
+                          }}
+                          className="flex items-center gap-1 text-[11px] text-cyan-400 hover:text-cyan-300"
+                        >
+                          <Copy className="w-3 h-3" />
+                          {copiedIr ? 'Copied' : 'Copy LLVM'}
+                        </button>
+                      )}
+                    </div>
+                    <pre className="flex-1 overflow-auto bg-[#0B0F19] border border-slate-800 rounded p-2 text-cyan-200 whitespace-pre">
+                      {llvmText || 'Click Build to inspect generated LLVM IR.'}
+                    </pre>
+                  </div>
+                </div>
+              )}
+
+              {bottomTab === 'browser_ast' && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setBrowserViewMode('ast')}
+                        className={`px-2 py-0.5 rounded text-[11px] ${
+                          browserViewMode === 'ast'
+                            ? 'bg-amber-600 text-white'
+                            : 'bg-slate-800 text-slate-300'
+                        }`}
+                      >
+                        AST ({browserAnalysis.ast ? 'OK' : 'err'})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBrowserViewMode('tokens')}
+                        className={`px-2 py-0.5 rounded text-[11px] ${
+                          browserViewMode === 'tokens'
+                            ? 'bg-amber-600 text-white'
+                            : 'bg-slate-800 text-slate-300'
+                        }`}
+                      >
+                        Tokens ({visibleTokens.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBrowserViewMode('asm')}
+                        className={`px-2 py-0.5 rounded text-[11px] ${
+                          browserViewMode === 'asm'
+                            ? 'bg-amber-600 text-white'
+                            : 'bg-slate-800 text-slate-300'
+                        }`}
+                      >
+                        Browser ASM
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1 text-[11px] text-slate-400">
+                      <BookOpen className="w-3.5 h-3.5" />
+                      Client AST Visualizer
+                    </div>
+                  </div>
+
+                  {browserViewMode === 'ast' &&
+                    (browserAnalysis.ast ? (
+                      <AstInspector node={browserAnalysis.ast} />
+                    ) : (
+                      <div className="text-slate-400">
+                        Browser AST unavailable for current file syntax; use native Build/Run for full C11 module parsing.
+                      </div>
+                    ))}
+
+                  {browserViewMode === 'tokens' && (
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-1.5">
+                      {visibleTokens.slice(0, 120).map((tok, idx) => (
+                        <div
+                          key={idx}
+                          className="px-2 py-1 rounded bg-[#0B0F19] border border-slate-800 flex items-center justify-between gap-2"
+                        >
+                          <span className="text-cyan-300 truncate">{tok.type}</span>
+                          <span className="text-slate-200 truncate">{tok.lexeme}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {browserViewMode === 'asm' && (
+                    <pre className="bg-[#0B0F19] border border-slate-800 rounded p-2 text-slate-200 whitespace-pre">
+                      {browserAnalysis.assembly || '// No browser ASM emitted'}
+                    </pre>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
-        </section>
-      </main>
+        </div>
+      </div>
     </div>
   );
 }

@@ -1,13 +1,42 @@
 @import "tailwindcss";
 
 @layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: #0b0f19;
+    color: #f8fafc;
+  }
+
   body {
-    font-family: 'Inter', 'Noto Sans Ethiopic', system-ui, -apple-system, sans-serif;
+    font-family: 'Plus Jakarta Sans', 'Noto Sans Ethiopic', system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
   }
 
   code,
   pre,
-  textarea.code-editor {
+  textarea.code-editor,
+  .font-mono {
     font-family: 'JetBrains Mono', 'Noto Sans Ethiopic', ui-monospace, SFMono-Regular, Menlo, monospace;
   }
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #1e293b #0b0f19;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: #0b0f19;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: #1e293b;
+  border-radius: 4px;
 }

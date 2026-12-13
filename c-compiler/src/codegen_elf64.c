@@ -581,11 +581,46 @@ static bool emit_ir_module_code(const IRModule *mod, X64Buf *code, const uint32_
                 dbg_var_cap = dbg_var_cap == 0 ? 32 : dbg_var_cap * 2;
                 dbg_vars = (Elf64DbgVar *)ak_realloc(dbg_vars, dbg_var_cap * sizeof(Elf64DbgVar));
             }
+            bool is_param = false;
+            IRType vt = IR_TY_I64;
+            for (int p = 0; p < fn->param_count; p++) {
+                if (fn->param_slots && fn->param_slots[p] == l) {
+                    is_param = true;
+                    if (fn->param_types && fn->param_types[p] != IR_TY_VOID) {
+                        vt = fn->param_types[p];
+                    }
+                    break;
+                }
+            }
+            if (!is_param) {
+                bool found_ty = false;
+                for (size_t b = 0; b < fn->block_count && !found_ty; b++) {
+                    const IRBasicBlock *bb = &fn->blocks[b];
+                    for (size_t k = 0; k < bb->inst_count; k++) {
+                        const IRInst *ins = &bb->insts[k];
+                        if (ins->dest.kind == OP_VAR && ins->dest.as.var.slot_id == l &&
+                            ins->dest.type != IR_TY_VOID) {
+                            vt = ins->dest.type;
+                            found_ty = true;
+                            break;
+                        }
+                        if (ins->src1.kind == OP_VAR && ins->src1.as.var.slot_id == l &&
+                            ins->src1.type != IR_TY_VOID) {
+                            vt = ins->src1.type;
+                            found_ty = true;
+                            break;
+                        }
+                    }
+                }
+            }
             int preg = (plan.vreg_reg && l < plan.total_vregs) ? plan.vreg_reg[l] : -1;
             dbg_vars[dbg_var_count].name = (fn->local_names && fn->local_names[l]) ? fn->local_names[l] : "";
             dbg_vars[dbg_var_count].rbp_offset = -8 * (l + 1);
             dbg_vars[dbg_var_count].fn_index = (uint32_t)f;
-            dbg_vars[dbg_var_count].type_id = (preg >= 0) ? (0x100u | (uint32_t)preg) : 0u;
+            dbg_vars[dbg_var_count].ir_type = (uint8_t)vt;
+            dbg_vars[dbg_var_count].is_param = is_param;
+            dbg_vars[dbg_var_count].type_id =
+                (((uint32_t)vt & 0xFFu) << 16) | ((preg >= 0) ? (0x100u | (uint32_t)preg) : 0u);
             dbg_var_count++;
         }
 

@@ -1,0 +1,13 @@
+[package]
+name = "kvdb"
+version = "2.0.0"
+entry = "src/main.ak"
+description = "AKSUM 2.0 Persistent Compressed Key-Value Database CLI"
+license = "MIT"
+
+[build]
+opt_level = 2
+target = "x86_64-linux"
+
+[test]
+dir = "tests"

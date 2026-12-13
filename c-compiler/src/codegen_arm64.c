@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "arm64_enc.h"
 #include "backend.h"
+#include "elf_obj.h"
 #include "mem.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +49,66 @@ typedef struct {
     uint64_t sh_entsize;
 } A64Shdr;
 
+typedef struct {
+    uint64_t offset;
+    uint32_t type;
+    const char *sym_name;
+    int64_t addend;
+} A64PendingReloc;
+
+typedef struct {
+    A64PendingReloc *items;
+    size_t count;
+    size_t cap;
+} A64RelocList;
+
+typedef struct {
+    bool emit_obj;
+    const uint32_t *str_lbls;
+    const size_t *str_ro_offs;
+    A64RelocList *relocs;
+} A64CodegenCtx;
+
+typedef struct {
+    uint32_t lbl_write_all;
+    uint32_t lbl_alloc;
+    uint32_t lbl_print_str;
+    uint32_t lbl_print_nl;
+    uint32_t lbl_print_space;
+    uint32_t lbl_print_char;
+    uint32_t lbl_print_bool;
+    uint32_t lbl_print_u64;
+    uint32_t lbl_print_i64;
+    uint32_t lbl_print_f64;
+    uint32_t lbl_str_len;
+    uint32_t lbl_str_concat;
+    uint32_t lbl_array_new;
+    uint32_t lbl_array_push;
+    uint32_t lbl_array_get;
+    uint32_t lbl_array_set;
+    uint32_t lbl_struct_new;
+    uint32_t lbl_struct_get;
+    uint32_t lbl_struct_set;
+    uint32_t lbl_syscall6;
+    uint32_t lbl_str_true;
+    uint32_t lbl_str_false;
+    uint32_t lbl_str_null;
+} A64RtLabels;
+
+static void add_reloc(A64RelocList *rl, uint64_t offset, uint32_t type, const char *sym_name, int64_t addend) {
+    if (!rl) return;
+    if (rl->count == rl->cap) {
+        size_t nc = rl->cap == 0 ? 64 : rl->cap * 2;
+        rl->items = (A64PendingReloc *)ak_realloc(rl->items, nc * sizeof(A64PendingReloc));
+        rl->cap = nc;
+    }
+    rl->items[rl->count].offset = offset;
+    rl->items[rl->count].type = type;
+    rl->items[rl->count].sym_name = sym_name;
+    rl->items[rl->count].addend = addend;
+    rl->count++;
+}
+
 static int find_fn_idx(const IRModule *mod, const char *target) {
     if (!target) return -1;
     for (size_t i = 0; i < mod->function_count; i++) {
@@ -61,20 +122,56 @@ static int find_fn_idx(const IRModule *mod, const char *target) {
     return -1;
 }
 
-static uint16_t op_slot_offset(const IROperand *op, int local_count) {
-    if (op->kind == OP_VAR) return (uint16_t)(16 + op->as.var.slot_id * 8);
-    if (op->kind == OP_TEMP) return (uint16_t)(16 + (local_count + op->as.temp_id) * 8);
-    return 16;
+static uint64_t op_slot_offset(const IROperand *op, int local_count) {
+    if (op->kind == OP_VAR) return (uint64_t)op->as.var.slot_id * 8ULL;
+    if (op->kind == OP_TEMP) return (uint64_t)(local_count + op->as.temp_id) * 8ULL;
+    return 0ULL;
 }
 
-static void a64_load_op(A64Buf *b, A64Reg dst, const IROperand *op, int local_count, const uint32_t *str_lbls) {
+static void a64_load_fp_slot(A64Buf *b, A64Reg dst, uint64_t off) {
+    if (off / 8ULL <= 4095ULL) {
+        a64_ldr_x_uoff(b, dst, A64_FP, (uint16_t)(off / 8ULL));
+    } else {
+        a64_mov_imm64(b, A64_X16, off);
+        a64_ldr_x_rr(b, dst, A64_FP, A64_X16);
+    }
+}
+
+static void a64_store_fp_slot(A64Buf *b, A64Reg src, uint64_t off) {
+    if (off / 8ULL <= 4095ULL) {
+        a64_str_x_uoff(b, src, A64_FP, (uint16_t)(off / 8ULL));
+    } else {
+        a64_mov_imm64(b, A64_X16, off);
+        a64_str_x_rr(b, src, A64_FP, A64_X16);
+    }
+}
+
+static void a64_load_op(A64Buf *b, A64Reg dst, const IROperand *op, int local_count, const A64CodegenCtx *ctx) {
     if (op->kind == OP_IMM_I64) {
         a64_mov_imm64(b, dst, (uint64_t)op->as.imm_i64);
+    } else if (op->kind == OP_IMM_F64) {
+        if (op->type == IR_TY_F32) {
+            float fv = (float)op->as.imm_f64;
+            uint32_t bits32 = 0;
+            memcpy(&bits32, &fv, 4);
+            a64_mov_imm64(b, dst, (uint64_t)bits32);
+        } else {
+            uint64_t bits = 0;
+            memcpy(&bits, &op->as.imm_f64, 8);
+            a64_mov_imm64(b, dst, bits);
+        }
     } else if (op->kind == OP_IMM_STR) {
-        a64_adr_lbl(b, dst, str_lbls[op->as.str_id]);
+        if (ctx->emit_obj) {
+            int64_t addend = (int64_t)ctx->str_ro_offs[op->as.str_id];
+            add_reloc(ctx->relocs, b->len, AK_R_AARCH64_ADR_PREL_PG_HI21, ".rodata", addend);
+            a64_adrp_nop(b, dst);
+            add_reloc(ctx->relocs, b->len, AK_R_AARCH64_ADD_ABS_LO12_NC, ".rodata", addend);
+            a64_add_imm_lo12(b, dst, dst);
+        } else {
+            a64_adr_lbl(b, dst, ctx->str_lbls[op->as.str_id]);
+        }
     } else if (op->kind == OP_VAR || op->kind == OP_TEMP) {
-        uint16_t off = op_slot_offset(op, local_count);
-        a64_ldr_x_uoff(b, dst, A64_FP, (uint16_t)(off / 8));
+        a64_load_fp_slot(b, dst, op_slot_offset(op, local_count));
     } else {
         a64_mov_imm64(b, dst, 0);
     }
@@ -82,15 +179,1017 @@ static void a64_load_op(A64Buf *b, A64Reg dst, const IROperand *op, int local_co
 
 static void a64_store_op(A64Buf *b, A64Reg src, const IROperand *dest, int local_count) {
     if (dest->kind == OP_VAR || dest->kind == OP_TEMP) {
-        uint16_t off = op_slot_offset(dest, local_count);
-        a64_str_x_uoff(b, src, A64_FP, (uint16_t)(off / 8));
+        a64_store_fp_slot(b, src, op_slot_offset(dest, local_count));
     }
 }
 
-bool codegen_arm64_emit_elf64(const IRModule *mod, const char *out_path, DiagList *diags) {
+static bool ir_is_float_ty(IRType t) { return t == IR_TY_F32 || t == IR_TY_F64; }
+static bool ir_is_unsigned_ty(IRType t) {
+    return t == IR_TY_U8 || t == IR_TY_U16 || t == IR_TY_U32 || t == IR_TY_U64;
+}
+
+static void a64_load_fp_reg(A64Buf *b, A64FPReg dd, A64Reg scratch, const IROperand *op,
+                            bool is_f32, int local_count, const A64CodegenCtx *ctx) {
+    a64_load_op(b, scratch, op, local_count, ctx);
+    if (is_f32) a64_fmov_sx(b, dd, scratch);
+    else a64_fmov_dx(b, dd, scratch);
+}
+
+static void a64_store_fp_reg(A64Buf *b, A64FPReg dd, A64Reg scratch, const IROperand *dest,
+                             bool is_f32, int local_count) {
+    if (is_f32) {
+        a64_fmov_xs(b, scratch, dd);
+        a64_uxtw(b, scratch, scratch);
+    } else {
+        a64_fmov_xd(b, scratch, dd);
+    }
+    a64_store_op(b, scratch, dest, local_count);
+}
+
+static uint32_t rt_lookup_lbl(const A64RtLabels *rt, const char *name) {
+    if (!rt || !name) return UINT32_MAX;
+    if (strcmp(name, "aksum_rt_print_i64") == 0) return rt->lbl_print_i64;
+    if (strcmp(name, "aksum_rt_print_u64") == 0) return rt->lbl_print_u64;
+    if (strcmp(name, "aksum_rt_print_f64") == 0) return rt->lbl_print_f64;
+    if (strcmp(name, "aksum_rt_print_bool") == 0) return rt->lbl_print_bool;
+    if (strcmp(name, "aksum_rt_print_char") == 0) return rt->lbl_print_char;
+    if (strcmp(name, "aksum_rt_print_str") == 0) return rt->lbl_print_str;
+    if (strcmp(name, "aksum_rt_print_nl") == 0) return rt->lbl_print_nl;
+    if (strcmp(name, "aksum_rt_print_space") == 0) return rt->lbl_print_space;
+    if (strcmp(name, "aksum_rt_str_len") == 0) return rt->lbl_str_len;
+    if (strcmp(name, "aksum_rt_str_concat") == 0) return rt->lbl_str_concat;
+    if (strcmp(name, "aksum_rt_array_new") == 0) return rt->lbl_array_new;
+    if (strcmp(name, "aksum_rt_array_push") == 0) return rt->lbl_array_push;
+    if (strcmp(name, "aksum_rt_array_get") == 0) return rt->lbl_array_get;
+    if (strcmp(name, "aksum_rt_array_set") == 0) return rt->lbl_array_set;
+    if (strcmp(name, "aksum_rt_struct_new") == 0) return rt->lbl_struct_new;
+    if (strcmp(name, "aksum_rt_struct_get") == 0) return rt->lbl_struct_get;
+    if (strcmp(name, "aksum_rt_struct_set") == 0) return rt->lbl_struct_set;
+    if (strcmp(name, "aksum_rt_alloc") == 0 || strcmp(name, "__ak_alloc") == 0) return rt->lbl_alloc;
+    if (strcmp(name, "aksum_rt_syscall6") == 0) return rt->lbl_syscall6;
+    return UINT32_MAX;
+}
+
+static void emit_rt_call(A64Buf *b, const A64CodegenCtx *ctx, const A64RtLabels *rt,
+                         uint32_t rt_lbl, const char *sym_name) {
+    if (ctx->emit_obj) {
+        add_reloc(ctx->relocs, b->len, AK_R_AARCH64_CALL26, sym_name, 0);
+        a64_emit32(b, 0x94000000u); /* BL #0 */
+    } else if (rt && rt_lbl != UINT32_MAX) {
+        a64_bl_lbl(b, rt_lbl);
+    } else {
+        a64_mov_imm64(b, A64_X0, 0);
+    }
+}
+
+static void init_rt_labels(A64Buf *b, A64RtLabels *rt) {
+    rt->lbl_write_all = a64_new_label(b);
+    rt->lbl_alloc = a64_new_label(b);
+    rt->lbl_print_str = a64_new_label(b);
+    rt->lbl_print_nl = a64_new_label(b);
+    rt->lbl_print_space = a64_new_label(b);
+    rt->lbl_print_char = a64_new_label(b);
+    rt->lbl_print_bool = a64_new_label(b);
+    rt->lbl_print_u64 = a64_new_label(b);
+    rt->lbl_print_i64 = a64_new_label(b);
+    rt->lbl_print_f64 = a64_new_label(b);
+    rt->lbl_str_len = a64_new_label(b);
+    rt->lbl_str_concat = a64_new_label(b);
+    rt->lbl_array_new = a64_new_label(b);
+    rt->lbl_array_push = a64_new_label(b);
+    rt->lbl_array_get = a64_new_label(b);
+    rt->lbl_array_set = a64_new_label(b);
+    rt->lbl_struct_new = a64_new_label(b);
+    rt->lbl_struct_get = a64_new_label(b);
+    rt->lbl_struct_set = a64_new_label(b);
+    rt->lbl_syscall6 = a64_new_label(b);
+    rt->lbl_str_true = a64_new_label(b);
+    rt->lbl_str_false = a64_new_label(b);
+    rt->lbl_str_null = a64_new_label(b);
+}
+
+static void emit_embedded_arm64_runtime(A64Buf *b, const A64RtLabels *rt) {
+    /* rt_write_all(X0=buf, X1=len) -> sys_write(1, buf, len) */
+    a64_bind_label(b, rt->lbl_write_all);
+    a64_mov_rr(b, A64_X2, A64_X1);
+    a64_mov_rr(b, A64_X1, A64_X0);
+    a64_mov_imm64(b, A64_X0, 1);
+    a64_mov_imm64(b, A64_X8, 64);
+    a64_svc(b, 0);
+    a64_ret(b);
+
+    /* rt_alloc(X0=size) -> anonymous RW mmap (syscall 222) */
+    a64_bind_label(b, rt->lbl_alloc);
+    uint32_t alloc_nonempty = a64_new_label(b);
+    a64_cmp_imm(b, A64_X0, 0);
+    a64_b_cond_lbl(b, A64_CC_NE, alloc_nonempty);
+    a64_mov_imm64(b, A64_X0, 16);
+    a64_bind_label(b, alloc_nonempty);
+    a64_mov_imm64(b, A64_X9, 4095);
+    a64_add_rr(b, A64_X1, A64_X0, A64_X9);
+    a64_mvn_rr(b, A64_X9, A64_X9);
+    a64_and_rr(b, A64_X1, A64_X1, A64_X9);
+    a64_mov_imm64(b, A64_X0, 0);
+    a64_mov_imm64(b, A64_X2, 3);    /* PROT_READ | PROT_WRITE */
+    a64_mov_imm64(b, A64_X3, 0x22); /* MAP_PRIVATE | MAP_ANONYMOUS */
+    a64_mov_imm64(b, A64_X4, (uint64_t)-1);
+    a64_mov_imm64(b, A64_X5, 0);
+    a64_mov_imm64(b, A64_X8, 222);  /* sys_mmap */
+    a64_svc(b, 0);
+    a64_ret(b);
+
+    /* rt_str_len(X0=ptr) -> X0=len */
+    a64_bind_label(b, rt->lbl_str_len);
+    uint32_t sl_loop = a64_new_label(b), sl_done = a64_new_label(b);
+    a64_mov_imm64(b, A64_X9, 0);
+    a64_cmp_imm(b, A64_X0, 0);
+    a64_b_cond_lbl(b, A64_CC_EQ, sl_done);
+    a64_bind_label(b, sl_loop);
+    a64_ldrb_rr(b, A64_X10, A64_X0, A64_X9);
+    a64_cmp_imm(b, A64_X10, 0);
+    a64_b_cond_lbl(b, A64_CC_EQ, sl_done);
+    a64_add_imm(b, A64_X9, A64_X9, 1);
+    a64_b_lbl(b, sl_loop);
+    a64_bind_label(b, sl_done);
+    a64_mov_rr(b, A64_X0, A64_X9);
+    a64_ret(b);
+
+    /* rt_print_str(X0=ptr) */
+    a64_bind_label(b, rt->lbl_print_str);
+    a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -2);
+    a64_sub_imm(b, A64_SP, A64_SP, 16);
+    uint32_t ps_ok = a64_new_label(b);
+    a64_cmp_imm(b, A64_X0, 0);
+    a64_b_cond_lbl(b, A64_CC_NE, ps_ok);
+    a64_adr_lbl(b, A64_X0, rt->lbl_str_null);
+    a64_bind_label(b, ps_ok);
+    a64_str_x_uoff(b, A64_X0, A64_SP, 0);
+    a64_bl_lbl(b, rt->lbl_str_len);
+    a64_mov_rr(b, A64_X1, A64_X0);
+    a64_ldr_x_uoff(b, A64_X0, A64_SP, 0);
+    a64_bl_lbl(b, rt->lbl_write_all);
+    a64_add_imm(b, A64_SP, A64_SP, 16);
+    a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 2);
+    a64_ret(b);
+
+    /* rt_print_char(X0=ch) */
+    a64_bind_label(b, rt->lbl_print_char);
+    a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -2);
+    a64_sub_imm(b, A64_SP, A64_SP, 16);
+    a64_mov_imm64(b, A64_X9, 0);
+    a64_strb_rr(b, A64_X0, A64_SP, A64_X9);
+    a64_add_imm(b, A64_X0, A64_SP, 0);
+    a64_mov_imm64(b, A64_X1, 1);
+    a64_bl_lbl(b, rt->lbl_write_all);
+    a64_add_imm(b, A64_SP, A64_SP, 16);
+    a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 2);
+    a64_ret(b);
+
+    /* rt_print_nl */
+    a64_bind_label(b, rt->lbl_print_nl);
+    a64_mov_imm64(b, A64_X0, '\n');
+    a64_b_lbl(b, rt->lbl_print_char);
+
+    /* rt_print_space */
+    a64_bind_label(b, rt->lbl_print_space);
+    a64_mov_imm64(b, A64_X0, ' ');
+    a64_b_lbl(b, rt->lbl_print_char);
+
+    /* rt_print_bool(X0) */
+    a64_bind_label(b, rt->lbl_print_bool);
+    uint32_t pb_false = a64_new_label(b);
+    a64_cmp_imm(b, A64_X0, 0);
+    a64_b_cond_lbl(b, A64_CC_EQ, pb_false);
+    a64_adr_lbl(b, A64_X0, rt->lbl_str_true);
+    a64_b_lbl(b, rt->lbl_print_str);
+    a64_bind_label(b, pb_false);
+    a64_adr_lbl(b, A64_X0, rt->lbl_str_false);
+    a64_b_lbl(b, rt->lbl_print_str);
+
+    /* rt_print_u64(X0=val) */
+    a64_bind_label(b, rt->lbl_print_u64);
+    a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -2);
+    a64_sub_imm(b, A64_SP, A64_SP, 32);
+    a64_mov_imm64(b, A64_X9, 32);  /* idx */
+    a64_mov_imm64(b, A64_X10, 10);
+    uint32_t u_loop = a64_new_label(b);
+    a64_bind_label(b, u_loop);
+    a64_sub_imm(b, A64_X9, A64_X9, 1);
+    a64_udiv_rr(b, A64_X11, A64_X0, A64_X10);
+    a64_msub_rr(b, A64_X12, A64_X11, A64_X10, A64_X0);
+    a64_add_imm(b, A64_X12, A64_X12, '0');
+    a64_strb_rr(b, A64_X12, A64_SP, A64_X9);
+    a64_mov_rr(b, A64_X0, A64_X11);
+    a64_cmp_imm(b, A64_X0, 0);
+    a64_b_cond_lbl(b, A64_CC_NE, u_loop);
+    a64_add_imm(b, A64_X0, A64_SP, 0);
+    a64_add_rr(b, A64_X0, A64_X0, A64_X9);
+    a64_mov_imm64(b, A64_X11, 32);
+    a64_sub_rr(b, A64_X1, A64_X11, A64_X9);
+    a64_bl_lbl(b, rt->lbl_write_all);
+    a64_add_imm(b, A64_SP, A64_SP, 32);
+    a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 2);
+    a64_ret(b);
+
+    /* rt_print_i64(X0=val) */
+    a64_bind_label(b, rt->lbl_print_i64);
+    uint32_t i_pos = a64_new_label(b);
+    a64_cmp_imm(b, A64_X0, 0);
+    a64_b_cond_lbl(b, A64_CC_GE, i_pos);
+    a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -2);
+    a64_sub_imm(b, A64_SP, A64_SP, 16);
+    a64_neg_rr(b, A64_X0, A64_X0);
+    a64_str_x_uoff(b, A64_X0, A64_SP, 0);
+    a64_mov_imm64(b, A64_X0, '-');
+    a64_bl_lbl(b, rt->lbl_print_char);
+    a64_ldr_x_uoff(b, A64_X0, A64_SP, 0);
+    a64_bl_lbl(b, rt->lbl_print_u64);
+    a64_add_imm(b, A64_SP, A64_SP, 16);
+    a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 2);
+    a64_ret(b);
+    a64_bind_label(b, i_pos);
+    a64_b_lbl(b, rt->lbl_print_u64);
+
+    /* rt_print_f64(D0=val) -> truncate integer part and print via rt_print_i64 */
+    a64_bind_label(b, rt->lbl_print_f64);
+    a64_fcvtzs_xd(b, A64_X0, A64_D0, false);
+    a64_b_lbl(b, rt->lbl_print_i64);
+
+    /* rt_str_concat(X0=a, X1=b) */
+    a64_bind_label(b, rt->lbl_str_concat);
+    a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -2);
+    a64_sub_imm(b, A64_SP, A64_SP, 48);
+    a64_str_x_uoff(b, A64_X0, A64_SP, 0);  /* a */
+    a64_str_x_uoff(b, A64_X1, A64_SP, 1);  /* b */
+    a64_bl_lbl(b, rt->lbl_str_len);
+    a64_str_x_uoff(b, A64_X0, A64_SP, 2);  /* la */
+    a64_ldr_x_uoff(b, A64_X0, A64_SP, 1);
+    a64_bl_lbl(b, rt->lbl_str_len);
+    a64_str_x_uoff(b, A64_X0, A64_SP, 3);  /* lb */
+    a64_ldr_x_uoff(b, A64_X9, A64_SP, 2);
+    a64_add_rr(b, A64_X0, A64_X9, A64_X0);
+    a64_add_imm(b, A64_X0, A64_X0, 1);
+    a64_bl_lbl(b, rt->lbl_alloc);
+    a64_str_x_uoff(b, A64_X0, A64_SP, 4);  /* dst */
+    a64_ldr_x_uoff(b, A64_X10, A64_SP, 0); /* src a */
+    a64_ldr_x_uoff(b, A64_X11, A64_SP, 2); /* la */
+    a64_mov_imm64(b, A64_X9, 0);
+    uint32_t ca_loop = a64_new_label(b), ca_done = a64_new_label(b);
+    a64_bind_label(b, ca_loop);
+    a64_cmp_rr(b, A64_X9, A64_X11);
+    a64_b_cond_lbl(b, A64_CC_HS, ca_done);
+    a64_ldrb_rr(b, A64_X12, A64_X10, A64_X9);
+    a64_strb_rr(b, A64_X12, A64_X0, A64_X9);
+    a64_add_imm(b, A64_X9, A64_X9, 1);
+    a64_b_lbl(b, ca_loop);
+    a64_bind_label(b, ca_done);
+    a64_add_rr(b, A64_X13, A64_X0, A64_X11); /* dst + la */
+    a64_ldr_x_uoff(b, A64_X10, A64_SP, 1);   /* src b */
+    a64_ldr_x_uoff(b, A64_X11, A64_SP, 3);   /* lb */
+    a64_mov_imm64(b, A64_X9, 0);
+    uint32_t cb_loop = a64_new_label(b), cb_done = a64_new_label(b);
+    a64_bind_label(b, cb_loop);
+    a64_cmp_rr(b, A64_X9, A64_X11);
+    a64_b_cond_lbl(b, A64_CC_HS, cb_done);
+    a64_ldrb_rr(b, A64_X12, A64_X10, A64_X9);
+    a64_strb_rr(b, A64_X12, A64_X13, A64_X9);
+    a64_add_imm(b, A64_X9, A64_X9, 1);
+    a64_b_lbl(b, cb_loop);
+    a64_bind_label(b, cb_done);
+    a64_mov_imm64(b, A64_X12, 0);
+    a64_strb_rr(b, A64_X12, A64_X13, A64_X9);
+    a64_add_imm(b, A64_SP, A64_SP, 48);
+    a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 2);
+    a64_ret(b);
+
+    /* rt_array_new(X0=cap, X1=elem_sz) -> header [len=0, cap, elem_sz, data] */
+    a64_bind_label(b, rt->lbl_array_new);
+    a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -2);
+    a64_sub_imm(b, A64_SP, A64_SP, 32);
+    uint32_t an_ok = a64_new_label(b);
+    a64_cmp_imm(b, A64_X0, 16);
+    a64_b_cond_lbl(b, A64_CC_GE, an_ok);
+    a64_mov_imm64(b, A64_X0, 16);
+    a64_bind_label(b, an_ok);
+    a64_str_x_uoff(b, A64_X0, A64_SP, 0); /* cap */
+    a64_str_x_uoff(b, A64_X1, A64_SP, 1); /* elem_sz */
+    a64_mov_imm64(b, A64_X0, 32);
+    a64_bl_lbl(b, rt->lbl_alloc);
+    a64_str_x_uoff(b, A64_X0, A64_SP, 2); /* hdr */
+    a64_ldr_x_uoff(b, A64_X9, A64_SP, 0);
+    a64_mov_imm64(b, A64_X10, 8);
+    a64_mul_rr(b, A64_X0, A64_X9, A64_X10);
+    a64_bl_lbl(b, rt->lbl_alloc);       /* data */
+    a64_mov_rr(b, A64_X11, A64_X0);
+    a64_ldr_x_uoff(b, A64_X0, A64_SP, 2); /* hdr */
+    a64_mov_imm64(b, A64_X9, 0);
+    a64_str_x_uoff(b, A64_X9, A64_X0, 0);
+    a64_ldr_x_uoff(b, A64_X9, A64_SP, 0);
+    a64_str_x_uoff(b, A64_X9, A64_X0, 1);
+    a64_ldr_x_uoff(b, A64_X9, A64_SP, 1);
+    a64_str_x_uoff(b, A64_X9, A64_X0, 2);
+    a64_str_x_uoff(b, A64_X11, A64_X0, 3);
+    a64_add_imm(b, A64_SP, A64_SP, 32);
+    a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 2);
+    a64_ret(b);
+
+    /* rt_array_push(X0=arr, X1=val) */
+    a64_bind_label(b, rt->lbl_array_push);
+    a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -2);
+    a64_sub_imm(b, A64_SP, A64_SP, 32);
+    a64_str_x_uoff(b, A64_X0, A64_SP, 0);
+    a64_str_x_uoff(b, A64_X1, A64_SP, 1);
+    a64_ldr_x_uoff(b, A64_X9, A64_X0, 0);  /* len */
+    a64_ldr_x_uoff(b, A64_X10, A64_X0, 1); /* cap */
+    uint32_t ap_fit = a64_new_label(b);
+    a64_cmp_rr(b, A64_X9, A64_X10);
+    a64_b_cond_lbl(b, A64_CC_LO, ap_fit);
+    /* grow cap * 2 */
+    a64_add_rr(b, A64_X10, A64_X10, A64_X10);
+    a64_str_x_uoff(b, A64_X10, A64_X0, 1);
+    a64_mov_imm64(b, A64_X11, 8);
+    a64_mul_rr(b, A64_X0, A64_X10, A64_X11);
+    a64_bl_lbl(b, rt->lbl_alloc); /* X0 = new_data */
+    a64_ldr_x_uoff(b, A64_X9, A64_SP, 0);  /* hdr */
+    a64_ldr_x_uoff(b, A64_X10, A64_X9, 0); /* len */
+    a64_ldr_x_uoff(b, A64_X11, A64_X9, 3); /* old_data */
+    a64_mov_imm64(b, A64_X12, 0);
+    uint32_t cp_loop = a64_new_label(b), cp_done = a64_new_label(b);
+    a64_bind_label(b, cp_loop);
+    a64_cmp_rr(b, A64_X12, A64_X10);
+    a64_b_cond_lbl(b, A64_CC_HS, cp_done);
+    a64_mov_imm64(b, A64_X14, 8);
+    a64_mul_rr(b, A64_X13, A64_X12, A64_X14);
+    a64_ldr_x_rr(b, A64_X14, A64_X11, A64_X13);
+    a64_str_x_rr(b, A64_X14, A64_X0, A64_X13);
+    a64_add_imm(b, A64_X12, A64_X12, 1);
+    a64_b_lbl(b, cp_loop);
+    a64_bind_label(b, cp_done);
+    a64_str_x_uoff(b, A64_X0, A64_X9, 3);
+    a64_bind_label(b, ap_fit);
+    a64_ldr_x_uoff(b, A64_X0, A64_SP, 0);
+    a64_ldr_x_uoff(b, A64_X1, A64_SP, 1);
+    a64_ldr_x_uoff(b, A64_X9, A64_X0, 0);
+    a64_ldr_x_uoff(b, A64_X10, A64_X0, 3);
+    a64_mov_imm64(b, A64_X11, 8);
+    a64_mul_rr(b, A64_X12, A64_X9, A64_X11);
+    a64_str_x_rr(b, A64_X1, A64_X10, A64_X12);
+    a64_add_imm(b, A64_X9, A64_X9, 1);
+    a64_str_x_uoff(b, A64_X9, A64_X0, 0);
+    a64_add_imm(b, A64_SP, A64_SP, 32);
+    a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 2);
+    a64_ret(b);
+
+    /* rt_array_get(X0=arr, X1=idx) */
+    a64_bind_label(b, rt->lbl_array_get);
+    a64_ldr_x_uoff(b, A64_X9, A64_X0, 3);
+    a64_mov_imm64(b, A64_X10, 8);
+    a64_mul_rr(b, A64_X10, A64_X1, A64_X10);
+    a64_ldr_x_rr(b, A64_X0, A64_X9, A64_X10);
+    a64_ret(b);
+
+    /* rt_array_set(X0=arr, X1=idx, X2=val) */
+    a64_bind_label(b, rt->lbl_array_set);
+    a64_ldr_x_uoff(b, A64_X9, A64_X0, 3);
+    a64_mov_imm64(b, A64_X10, 8);
+    a64_mul_rr(b, A64_X10, A64_X1, A64_X10);
+    a64_str_x_rr(b, A64_X2, A64_X9, A64_X10);
+    a64_ret(b);
+
+    /* rt_struct_new(X0=size) */
+    a64_bind_label(b, rt->lbl_struct_new);
+    a64_b_lbl(b, rt->lbl_alloc);
+
+    /* rt_struct_get(X0=ptr, X1=off) */
+    a64_bind_label(b, rt->lbl_struct_get);
+    a64_ldr_x_rr(b, A64_X0, A64_X0, A64_X1);
+    a64_ret(b);
+
+    /* rt_struct_set(X0=ptr, X1=off, X2=val) */
+    a64_bind_label(b, rt->lbl_struct_set);
+    a64_str_x_rr(b, A64_X2, A64_X0, A64_X1);
+    a64_ret(b);
+
+    /* rt_syscall6(X0=nr, X1=a0..X6=a5) */
+    a64_bind_label(b, rt->lbl_syscall6);
+    a64_mov_rr(b, A64_X8, A64_X0);
+    a64_mov_rr(b, A64_X0, A64_X1);
+    a64_mov_rr(b, A64_X1, A64_X2);
+    a64_mov_rr(b, A64_X2, A64_X3);
+    a64_mov_rr(b, A64_X3, A64_X4);
+    a64_mov_rr(b, A64_X4, A64_X5);
+    a64_mov_rr(b, A64_X5, A64_X6);
+    a64_svc(b, 0);
+    a64_ret(b);
+}
+
+static bool lower_module_arm64(const IRModule *mod, A64Buf *b, uint32_t *fn_lbls,
+                               const A64CodegenCtx *ctx, const A64RtLabels *rt,
+                               bool freestanding, uint32_t lbl_start) {
+    if (!ctx->emit_obj) {
+        int main_idx = find_fn_idx(mod, "aksum_entry");
+        if (main_idx < 0) main_idx = find_fn_idx(mod, "main");
+        a64_bind_label(b, lbl_start);
+        if (main_idx >= 0) a64_bl_lbl(b, fn_lbls[main_idx]);
+        else a64_mov_imm64(b, A64_X0, 0);
+        a64_mov_imm64(b, A64_X8, 94); /* Linux AArch64 exit_group */
+        a64_svc(b, 0);
+
+        if (!freestanding && rt) {
+            emit_embedded_arm64_runtime(b, rt);
+        }
+    }
+
+    IROperand *pending_args = NULL;
+    int pending_count = 0, pending_cap = 0;
+
+    for (size_t f = 0; f < mod->function_count; f++) {
+        const IRFunction *fn = &mod->functions[f];
+        a64_bind_label(b, fn_lbls[f]);
+
+        int slots = fn->local_count + fn->temp_count + 4;
+        uint64_t frame_bytes = ((uint64_t)slots * 8ULL + 15ULL) & ~15ULL;
+
+        a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -2);
+        if (frame_bytes > 0) a64_sub_imm_any(b, A64_SP, A64_SP, frame_bytes);
+        a64_add_imm(b, A64_FP, A64_SP, 0);
+
+        for (int p = 0; p < fn->param_count; p++) {
+            uint64_t off = (uint64_t)fn->param_slots[p] * 8ULL;
+            if (p < 8) {
+                a64_store_fp_slot(b, (A64Reg)(A64_X0 + p), off);
+            } else {
+                uint64_t caller_off = frame_bytes + 16ULL + (uint64_t)(p - 8) * 8ULL;
+                a64_load_fp_slot(b, A64_X9, caller_off);
+                a64_store_fp_slot(b, A64_X9, off);
+            }
+        }
+
+        uint32_t *bb_lbls = (uint32_t *)ak_malloc(fn->block_count * sizeof(uint32_t));
+        for (size_t bi = 0; bi < fn->block_count; bi++) bb_lbls[bi] = a64_new_label(b);
+        pending_count = 0;
+
+        for (size_t bi = 0; bi < fn->block_count; bi++) {
+            const IRBasicBlock *bb = &fn->blocks[bi];
+            a64_bind_label(b, bb_lbls[bi]);
+            for (size_t k = 0; k < bb->inst_count; k++) {
+                const IRInst *ins = &bb->insts[k];
+                switch (ins->opcode) {
+                    case IR_MOV:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_ADD:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        a64_add_rr(b, A64_X9, A64_X9, A64_X10);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_SUB:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        a64_sub_rr(b, A64_X9, A64_X9, A64_X10);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_MUL:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        a64_mul_rr(b, A64_X9, A64_X9, A64_X10);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_DIV:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        a64_sdiv_rr(b, A64_X9, A64_X9, A64_X10);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_MOD:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        a64_sdiv_rr(b, A64_X11, A64_X9, A64_X10);
+                        a64_msub_rr(b, A64_X9, A64_X11, A64_X10, A64_X9);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_UDIV:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        a64_udiv_rr(b, A64_X9, A64_X9, A64_X10);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_UMOD:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        a64_udiv_rr(b, A64_X11, A64_X9, A64_X10);
+                        a64_msub_rr(b, A64_X9, A64_X11, A64_X10, A64_X9);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_BIT_AND:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        a64_and_rr(b, A64_X9, A64_X9, A64_X10);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_BIT_OR:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        a64_orr_rr(b, A64_X9, A64_X9, A64_X10);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_BIT_XOR:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        a64_eor_rr(b, A64_X9, A64_X9, A64_X10);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_SHL:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        a64_lslv_rr(b, A64_X9, A64_X9, A64_X10);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_SHR:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        a64_asrv_rr(b, A64_X9, A64_X9, A64_X10);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_USHR:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        a64_lsrv_rr(b, A64_X9, A64_X9, A64_X10);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_NEG:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_neg_rr(b, A64_X9, A64_X9);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_NOT:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_cmp_imm(b, A64_X9, 0);
+                        a64_cset(b, A64_X9, A64_CC_EQ);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_BIT_NOT:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_mvn_rr(b, A64_X9, A64_X9);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_EQ: case IR_NEQ: case IR_LT: case IR_LTE: case IR_GT: case IR_GTE:
+                    case IR_ULT: case IR_ULTE: case IR_UGT: case IR_UGTE: {
+                        A64Cond cc = ins->opcode == IR_EQ ? A64_CC_EQ :
+                                     ins->opcode == IR_NEQ ? A64_CC_NE :
+                                     ins->opcode == IR_LT ? A64_CC_LT :
+                                     ins->opcode == IR_LTE ? A64_CC_LE :
+                                     ins->opcode == IR_GT ? A64_CC_GT :
+                                     ins->opcode == IR_GTE ? A64_CC_GE :
+                                     ins->opcode == IR_ULT ? A64_CC_LO :
+                                     ins->opcode == IR_ULTE ? A64_CC_LS :
+                                     ins->opcode == IR_UGT ? A64_CC_HI : A64_CC_HS;
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        a64_cmp_rr(b, A64_X9, A64_X10);
+                        a64_cset(b, A64_X9, cc);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    }
+                    case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: {
+                        bool is_f32 = (ins->dest.type == IR_TY_F32 || ins->src1.type == IR_TY_F32);
+                        a64_load_fp_reg(b, A64_D0, A64_X9, &ins->src1, is_f32, fn->local_count, ctx);
+                        a64_load_fp_reg(b, A64_D1, A64_X10, &ins->src2, is_f32, fn->local_count, ctx);
+                        if (ins->opcode == IR_FADD) a64_fadd_dd(b, A64_D0, A64_D0, A64_D1, is_f32);
+                        else if (ins->opcode == IR_FSUB) a64_fsub_dd(b, A64_D0, A64_D0, A64_D1, is_f32);
+                        else if (ins->opcode == IR_FMUL) a64_fmul_dd(b, A64_D0, A64_D0, A64_D1, is_f32);
+                        else a64_fdiv_dd(b, A64_D0, A64_D0, A64_D1, is_f32);
+                        a64_store_fp_reg(b, A64_D0, A64_X9, &ins->dest, is_f32, fn->local_count);
+                        break;
+                    }
+                    case IR_FNEG: {
+                        bool is_f32 = (ins->dest.type == IR_TY_F32 || ins->src1.type == IR_TY_F32);
+                        a64_load_fp_reg(b, A64_D0, A64_X9, &ins->src1, is_f32, fn->local_count, ctx);
+                        a64_fneg_dd(b, A64_D0, A64_D0, is_f32);
+                        a64_store_fp_reg(b, A64_D0, A64_X9, &ins->dest, is_f32, fn->local_count);
+                        break;
+                    }
+                    case IR_FEQ: case IR_FNEQ: case IR_FLT: case IR_FLTE: case IR_FGT: case IR_FGTE: {
+                        bool is_f32 = (ins->src1.type == IR_TY_F32 || ins->src2.type == IR_TY_F32);
+                        A64Cond cc = ins->opcode == IR_FEQ ? A64_CC_EQ :
+                                     ins->opcode == IR_FNEQ ? A64_CC_NE :
+                                     ins->opcode == IR_FLT ? A64_CC_MI :
+                                     ins->opcode == IR_FLTE ? A64_CC_LS :
+                                     ins->opcode == IR_FGT ? A64_CC_GT : A64_CC_GE;
+                        a64_load_fp_reg(b, A64_D0, A64_X9, &ins->src1, is_f32, fn->local_count, ctx);
+                        a64_load_fp_reg(b, A64_D1, A64_X10, &ins->src2, is_f32, fn->local_count, ctx);
+                        a64_fcmp_dd(b, A64_D0, A64_D1, is_f32);
+                        a64_cset(b, A64_X9, cc);
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    }
+                    case IR_CAST: {
+                        IRType st = ins->src1.type;
+                        IRType dt = ins->dest.type;
+                        if (st == dt) {
+                            a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                            a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        } else if (dt == IR_TY_BOOL) {
+                            if (ir_is_float_ty(st)) {
+                                bool s32 = (st == IR_TY_F32);
+                                a64_load_fp_reg(b, A64_D0, A64_X9, &ins->src1, s32, fn->local_count, ctx);
+                                a64_fcmp_zero(b, A64_D0, s32);
+                                a64_cset(b, A64_X9, A64_CC_NE);
+                            } else {
+                                a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                                a64_cmp_imm(b, A64_X9, 0);
+                                a64_cset(b, A64_X9, A64_CC_NE);
+                            }
+                            a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        } else if (ir_is_float_ty(dt) && ir_is_float_ty(st)) {
+                            bool s32 = (st == IR_TY_F32);
+                            bool d32 = (dt == IR_TY_F32);
+                            a64_load_fp_reg(b, A64_D0, A64_X9, &ins->src1, s32, fn->local_count, ctx);
+                            if (s32 && !d32) a64_fcvt_ds(b, A64_D0, A64_D0);
+                            else if (!s32 && d32) a64_fcvt_sd(b, A64_D0, A64_D0);
+                            a64_store_fp_reg(b, A64_D0, A64_X9, &ins->dest, d32, fn->local_count);
+                        } else if (ir_is_float_ty(dt) && !ir_is_float_ty(st)) {
+                            bool d32 = (dt == IR_TY_F32);
+                            a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                            if (ir_is_unsigned_ty(st)) a64_ucvtf_dx(b, A64_D0, A64_X9, d32);
+                            else a64_scvtf_dx(b, A64_D0, A64_X9, d32);
+                            a64_store_fp_reg(b, A64_D0, A64_X9, &ins->dest, d32, fn->local_count);
+                        } else if (!ir_is_float_ty(dt) && ir_is_float_ty(st)) {
+                            bool s32 = (st == IR_TY_F32);
+                            a64_load_fp_reg(b, A64_D0, A64_X9, &ins->src1, s32, fn->local_count, ctx);
+                            if (ir_is_unsigned_ty(dt)) a64_fcvtzu_xd(b, A64_X9, A64_D0, s32);
+                            else a64_fcvtzs_xd(b, A64_X9, A64_D0, s32);
+                            a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        } else {
+                            a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                            if (dt == IR_TY_I8) a64_sxtb(b, A64_X9, A64_X9);
+                            else if (dt == IR_TY_U8) a64_uxtb(b, A64_X9, A64_X9);
+                            else if (dt == IR_TY_I16) a64_sxth(b, A64_X9, A64_X9);
+                            else if (dt == IR_TY_U16) a64_uxth(b, A64_X9, A64_X9);
+                            else if (dt == IR_TY_I32) a64_sxtw(b, A64_X9, A64_X9);
+                            else if (dt == IR_TY_U32 || dt == IR_TY_CHAR) a64_uxtw(b, A64_X9, A64_X9);
+                            a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        }
+                        break;
+                    }
+                    case IR_ADDR_OF:
+                        a64_add_imm_any(b, A64_X9, A64_FP, op_slot_offset(&ins->src1, fn->local_count));
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    case IR_LOAD: {
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        if (ins->src2.kind != OP_NONE) {
+                            a64_load_op(b, A64_X10, &ins->src2, fn->local_count, ctx);
+                        } else {
+                            a64_mov_imm64(b, A64_X10, 0);
+                        }
+                        IRType dt = ins->dest.type;
+                        if (dt == IR_TY_I8) {
+                            a64_ldrb_rr(b, A64_X9, A64_X9, A64_X10);
+                            a64_sxtb(b, A64_X9, A64_X9);
+                        } else if (dt == IR_TY_U8 || dt == IR_TY_BOOL) {
+                            a64_ldrb_rr(b, A64_X9, A64_X9, A64_X10);
+                        } else if (dt == IR_TY_I16) {
+                            a64_ldrh_rr(b, A64_X9, A64_X9, A64_X10);
+                            a64_sxth(b, A64_X9, A64_X9);
+                        } else if (dt == IR_TY_U16) {
+                            a64_ldrh_rr(b, A64_X9, A64_X9, A64_X10);
+                        } else if (dt == IR_TY_I32) {
+                            a64_ldr_w_rr(b, A64_X9, A64_X9, A64_X10);
+                            a64_sxtw(b, A64_X9, A64_X9);
+                        } else if (dt == IR_TY_U32 || dt == IR_TY_F32 || dt == IR_TY_CHAR) {
+                            a64_ldr_w_rr(b, A64_X9, A64_X9, A64_X10);
+                        } else {
+                            a64_ldr_x_rr(b, A64_X9, A64_X9, A64_X10);
+                        }
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    }
+                    case IR_STORE: {
+                        a64_load_op(b, A64_X9, &ins->dest, fn->local_count, ctx);
+                        if (ins->src1.kind != OP_NONE) {
+                            a64_load_op(b, A64_X10, &ins->src1, fn->local_count, ctx);
+                        } else {
+                            a64_mov_imm64(b, A64_X10, 0);
+                        }
+                        a64_load_op(b, A64_X11, &ins->src2, fn->local_count, ctx);
+                        IRType st = ins->src2.type;
+                        if (st == IR_TY_I8 || st == IR_TY_U8 || st == IR_TY_BOOL) {
+                            a64_strb_rr(b, A64_X11, A64_X9, A64_X10);
+                        } else if (st == IR_TY_I16 || st == IR_TY_U16) {
+                            a64_strh_rr(b, A64_X11, A64_X9, A64_X10);
+                        } else if (st == IR_TY_I32 || st == IR_TY_U32 || st == IR_TY_F32 || st == IR_TY_CHAR) {
+                            a64_str_w_rr(b, A64_X11, A64_X9, A64_X10);
+                        } else {
+                            a64_str_x_rr(b, A64_X11, A64_X9, A64_X10);
+                        }
+                        break;
+                    }
+                    case IR_FN_ADDR: {
+                        int callee = find_fn_idx(mod, ins->call_target);
+                        if (callee >= 0) {
+                            a64_adr_lbl(b, A64_X9, fn_lbls[callee]);
+                        } else if (ctx->emit_obj) {
+                            add_reloc(ctx->relocs, b->len, AK_R_AARCH64_ADR_PREL_PG_HI21, ins->call_target, 0);
+                            a64_adrp_nop(b, A64_X9);
+                            add_reloc(ctx->relocs, b->len, AK_R_AARCH64_ADD_ABS_LO12_NC, ins->call_target, 0);
+                            a64_add_imm_lo12(b, A64_X9, A64_X9);
+                        } else {
+                            uint32_t rl = rt_lookup_lbl(rt, ins->call_target);
+                            if (rl != UINT32_MAX) a64_adr_lbl(b, A64_X9, rl);
+                            else a64_mov_imm64(b, A64_X9, 0);
+                        }
+                        a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
+                        break;
+                    }
+                    case IR_ARG:
+                        if (pending_count == pending_cap) {
+                            pending_cap = pending_cap == 0 ? 16 : pending_cap * 2;
+                            pending_args = (IROperand *)ak_realloc(pending_args, (size_t)pending_cap * sizeof(IROperand));
+                        }
+                        pending_args[pending_count++] = ins->src1;
+                        break;
+                    case IR_CALL: {
+                        int use_argc = ins->call_argc < pending_count ? ins->call_argc : pending_count;
+                        int start = pending_count - use_argc;
+                        int stack_args = use_argc > 8 ? use_argc - 8 : 0;
+                        uint64_t stack_bytes = ((uint64_t)stack_args * 8ULL + 15ULL) & ~15ULL;
+                        if (stack_bytes > 0) {
+                            a64_sub_imm_any(b, A64_SP, A64_SP, stack_bytes);
+                            for (int sa = 0; sa < stack_args; sa++) {
+                                a64_load_op(b, A64_X9, &pending_args[start + 8 + sa], fn->local_count, ctx);
+                                if (sa <= 4095) a64_str_x_uoff(b, A64_X9, A64_SP, (uint16_t)sa);
+                                else {
+                                    a64_mov_imm64(b, A64_X16, (uint64_t)sa * 8ULL);
+                                    a64_str_x_rr(b, A64_X9, A64_SP, A64_X16);
+                                }
+                            }
+                        }
+                        int reg_args = use_argc < 8 ? use_argc : 8;
+                        for (int ra = 0; ra < reg_args; ra++) {
+                            a64_load_op(b, (A64Reg)(A64_X0 + ra), &pending_args[start + ra], fn->local_count, ctx);
+                        }
+                        int callee = find_fn_idx(mod, ins->call_target);
+                        if (callee >= 0) {
+                            a64_bl_lbl(b, fn_lbls[callee]);
+                        } else if (ctx->emit_obj) {
+                            add_reloc(ctx->relocs, b->len, AK_R_AARCH64_CALL26, ins->call_target, 0);
+                            a64_emit32(b, 0x94000000u);
+                        } else {
+                            uint32_t rl = rt_lookup_lbl(rt, ins->call_target);
+                            if (rl != UINT32_MAX) a64_bl_lbl(b, rl);
+                            else a64_mov_imm64(b, A64_X0, 0);
+                        }
+                        if (stack_bytes > 0) a64_add_imm_any(b, A64_SP, A64_SP, stack_bytes);
+                        if (ins->dest.kind != OP_NONE) a64_store_op(b, A64_X0, &ins->dest, fn->local_count);
+                        pending_count -= use_argc;
+                        break;
+                    }
+                    case IR_CALL_INDIRECT: {
+                        int use_argc = ins->call_argc < pending_count ? ins->call_argc : pending_count;
+                        int start = pending_count - use_argc;
+                        int stack_args = use_argc > 8 ? use_argc - 8 : 0;
+                        uint64_t stack_bytes = ((uint64_t)stack_args * 8ULL + 15ULL) & ~15ULL;
+                        if (stack_bytes > 0) {
+                            a64_sub_imm_any(b, A64_SP, A64_SP, stack_bytes);
+                            for (int sa = 0; sa < stack_args; sa++) {
+                                a64_load_op(b, A64_X9, &pending_args[start + 8 + sa], fn->local_count, ctx);
+                                if (sa <= 4095) a64_str_x_uoff(b, A64_X9, A64_SP, (uint16_t)sa);
+                                else {
+                                    a64_mov_imm64(b, A64_X16, (uint64_t)sa * 8ULL);
+                                    a64_str_x_rr(b, A64_X9, A64_SP, A64_X16);
+                                }
+                            }
+                        }
+                        a64_load_op(b, A64_X17, &ins->src1, fn->local_count, ctx);
+                        int reg_args = use_argc < 8 ? use_argc : 8;
+                        for (int ra = 0; ra < reg_args; ra++) {
+                            a64_load_op(b, (A64Reg)(A64_X0 + ra), &pending_args[start + ra], fn->local_count, ctx);
+                        }
+                        a64_blr(b, A64_X17);
+                        if (stack_bytes > 0) a64_add_imm_any(b, A64_SP, A64_SP, stack_bytes);
+                        if (ins->dest.kind != OP_NONE) a64_store_op(b, A64_X0, &ins->dest, fn->local_count);
+                        pending_count -= use_argc;
+                        break;
+                    }
+                    case IR_STR_CONCAT:
+                        a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X1, &ins->src2, fn->local_count, ctx);
+                        emit_rt_call(b, ctx, rt, rt ? rt->lbl_str_concat : UINT32_MAX, "aksum_rt_str_concat");
+                        a64_store_op(b, A64_X0, &ins->dest, fn->local_count);
+                        break;
+                    case IR_ARRAY_NEW:
+                        a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X1, &ins->src2, fn->local_count, ctx);
+                        emit_rt_call(b, ctx, rt, rt ? rt->lbl_array_new : UINT32_MAX, "aksum_rt_array_new");
+                        a64_store_op(b, A64_X0, &ins->dest, fn->local_count);
+                        break;
+                    case IR_ARRAY_PUSH:
+                        a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X1, &ins->src2, fn->local_count, ctx);
+                        emit_rt_call(b, ctx, rt, rt ? rt->lbl_array_push : UINT32_MAX, "aksum_rt_array_push");
+                        break;
+                    case IR_ARRAY_GET:
+                        a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X1, &ins->src2, fn->local_count, ctx);
+                        a64_mov_imm64(b, A64_X2, (uint64_t)ins->line);
+                        a64_mov_imm64(b, A64_X3, (uint64_t)ins->column);
+                        emit_rt_call(b, ctx, rt, rt ? rt->lbl_array_get : UINT32_MAX, "aksum_rt_array_get");
+                        a64_store_op(b, A64_X0, &ins->dest, fn->local_count);
+                        break;
+                    case IR_ARRAY_SET:
+                        a64_load_op(b, A64_X0, &ins->dest, fn->local_count, ctx);
+                        a64_load_op(b, A64_X1, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X2, &ins->src2, fn->local_count, ctx);
+                        a64_mov_imm64(b, A64_X3, (uint64_t)ins->line);
+                        a64_mov_imm64(b, A64_X4, (uint64_t)ins->column);
+                        emit_rt_call(b, ctx, rt, rt ? rt->lbl_array_set : UINT32_MAX, "aksum_rt_array_set");
+                        break;
+                    case IR_STRUCT_NEW:
+                        a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                        emit_rt_call(b, ctx, rt, rt ? rt->lbl_struct_new : UINT32_MAX, "aksum_rt_struct_new");
+                        a64_store_op(b, A64_X0, &ins->dest, fn->local_count);
+                        break;
+                    case IR_STRUCT_GET:
+                        a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X1, &ins->src2, fn->local_count, ctx);
+                        emit_rt_call(b, ctx, rt, rt ? rt->lbl_struct_get : UINT32_MAX, "aksum_rt_struct_get");
+                        a64_store_op(b, A64_X0, &ins->dest, fn->local_count);
+                        break;
+                    case IR_STRUCT_SET:
+                        a64_load_op(b, A64_X0, &ins->dest, fn->local_count, ctx);
+                        a64_load_op(b, A64_X1, &ins->src1, fn->local_count, ctx);
+                        a64_load_op(b, A64_X2, &ins->src2, fn->local_count, ctx);
+                        emit_rt_call(b, ctx, rt, rt ? rt->lbl_struct_set : UINT32_MAX, "aksum_rt_struct_set");
+                        break;
+                    case IR_PRINT_VAL:
+                        switch (ins->src1.type) {
+                            case IR_TY_F32:
+                                a64_load_fp_reg(b, A64_D0, A64_X9, &ins->src1, true, fn->local_count, ctx);
+                                a64_fcvt_ds(b, A64_D0, A64_D0);
+                                emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_f64 : UINT32_MAX, "aksum_rt_print_f64");
+                                break;
+                            case IR_TY_F64:
+                                a64_load_fp_reg(b, A64_D0, A64_X9, &ins->src1, false, fn->local_count, ctx);
+                                emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_f64 : UINT32_MAX, "aksum_rt_print_f64");
+                                break;
+                            case IR_TY_U64:
+                                a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                                emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_u64 : UINT32_MAX, "aksum_rt_print_u64");
+                                break;
+                            case IR_TY_BOOL:
+                                a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                                emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_bool : UINT32_MAX, "aksum_rt_print_bool");
+                                break;
+                            case IR_TY_STR:
+                                a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                                emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_str : UINT32_MAX, "aksum_rt_print_str");
+                                break;
+                            case IR_TY_CHAR:
+                                a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                                emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_char : UINT32_MAX, "aksum_rt_print_char");
+                                break;
+                            default:
+                                a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                                emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_i64 : UINT32_MAX, "aksum_rt_print_i64");
+                                break;
+                        }
+                        break;
+                    case IR_PRINT_SPACE:
+                        emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_space : UINT32_MAX, "aksum_rt_print_space");
+                        break;
+                    case IR_PRINT_NL:
+                        emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_nl : UINT32_MAX, "aksum_rt_print_nl");
+                        break;
+                    case IR_JMP:
+                        a64_b_lbl(b, bb_lbls[ins->target_bb]);
+                        break;
+                    case IR_BR:
+                        a64_load_op(b, A64_X9, &ins->src1, fn->local_count, ctx);
+                        a64_cmp_imm(b, A64_X9, 0);
+                        a64_b_cond_lbl(b, A64_CC_NE, bb_lbls[ins->target_bb]);
+                        a64_b_lbl(b, bb_lbls[ins->false_bb]);
+                        break;
+                    case IR_RET:
+                        if (ins->src1.kind != OP_NONE) {
+                            a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                        } else {
+                            a64_mov_imm64(b, A64_X0, 0);
+                        }
+                        if (frame_bytes > 0) a64_add_imm_any(b, A64_SP, A64_SP, frame_bytes);
+                        a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 2);
+                        a64_ret(b);
+                        break;
+                }
+            }
+        }
+        free(bb_lbls);
+    }
+
+    free(pending_args);
+    return true;
+}
+
+static bool build_arm64_relocatable_obj(const IRModule *mod, const char *out_path, DiagList *diags) {
+    A64Buf b;
+    a64_init(&b);
+
+    uint32_t *fn_lbls = (uint32_t *)ak_malloc((mod->function_count + 1) * sizeof(uint32_t));
+    for (size_t f = 0; f < mod->function_count; f++) fn_lbls[f] = a64_new_label(&b);
+
+    /* Concatenate .rodata strings */
+    size_t *str_offs = mod->string_count > 0 ? (size_t *)ak_malloc(mod->string_count * sizeof(size_t)) : NULL;
+    size_t ro_len = 0;
+    for (size_t s = 0; s < mod->string_count; s++) {
+        const char *st = mod->strings[s] ? mod->strings[s] : "";
+        str_offs[s] = ro_len;
+        ro_len += strlen(st) + 1;
+    }
+    uint8_t *ro_buf = ro_len > 0 ? (uint8_t *)ak_malloc(ro_len) : NULL;
+    for (size_t s = 0; s < mod->string_count; s++) {
+        const char *st = mod->strings[s] ? mod->strings[s] : "";
+        memcpy(ro_buf + str_offs[s], st, strlen(st) + 1);
+    }
+
+    A64RelocList relocs = {0};
+    A64CodegenCtx ctx = {.emit_obj = true, .str_lbls = NULL, .str_ro_offs = str_offs, .relocs = &relocs};
+
+    lower_module_arm64(mod, &b, fn_lbls, &ctx, NULL, false, 0);
+
+    if (!a64_resolve_fixups(&b)) {
+        free(fn_lbls); free(str_offs); free(ro_buf); free(relocs.items); a64_free(&b);
+        diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0, "Failed to resolve AArch64 internal object branches");
+        return false;
+    }
+
+    ElfObj obj;
+    elf_obj_init(&obj, out_path);
+    obj.machine = AK_EM_AARCH64;
+
+    uint16_t sec_text = elf_obj_add_section(&obj, ".text", AK_SHT_PROGBITS,
+                                            AK_SHF_ALLOC | AK_SHF_EXECINSTR, 16, b.code, b.len);
+    uint16_t sec_ro = 0;
+    if (ro_len > 0) {
+        sec_ro = elf_obj_add_section(&obj, ".rodata", AK_SHT_PROGBITS, AK_SHF_ALLOC, 8, ro_buf, ro_len);
+    } else {
+        uint8_t dummy = 0;
+        sec_ro = elf_obj_add_section(&obj, ".rodata", AK_SHT_PROGBITS, AK_SHF_ALLOC, 1, &dummy, 0);
+    }
+
+    uint32_t sym_ro = elf_obj_add_sym(&obj, ".rodata", AK_STB_LOCAL, AK_STT_SECTION, sec_ro, 0, 0);
+
+    for (size_t f = 0; f < mod->function_count; f++) {
+        const IRFunction *fn = &mod->functions[f];
+        const char *sname = fn->export_name ? fn->export_name : (fn->asm_name ? fn->asm_name : fn->name);
+        uint64_t foff = b.labels[fn_lbls[f]];
+        uint64_t fsize = (f + 1 < mod->function_count) ? (b.labels[fn_lbls[f + 1]] - foff) : (b.len - foff);
+        elf_obj_add_sym(&obj, sname, AK_STB_GLOBAL, AK_STT_FUNC, sec_text, foff, fsize);
+    }
+
+    for (size_t r = 0; r < relocs.count; r++) {
+        const A64PendingReloc *pr = &relocs.items[r];
+        uint32_t sym_idx = 0;
+        if (strcmp(pr->sym_name, ".rodata") == 0) {
+            sym_idx = sym_ro;
+        } else {
+            int found = elf_obj_find_sym(&obj, pr->sym_name);
+            if (found < 0) {
+                sym_idx = elf_obj_add_sym(&obj, pr->sym_name, AK_STB_GLOBAL, AK_STT_NOTYPE, AK_SHN_UNDEF, 0, 0);
+            } else {
+                sym_idx = (uint32_t)found;
+            }
+        }
+        elf_obj_add_rela(&obj, sec_text, pr->offset, sym_idx, pr->type, pr->addend);
+    }
+
+    bool ok = elf_obj_write_rel(out_path, &obj, diags);
+    elf_obj_free(&obj);
+    free(fn_lbls);
+    free(str_offs);
+    free(ro_buf);
+    free(relocs.items);
+    a64_free(&b);
+    return ok;
+}
+
+bool codegen_arm64_build_with_opts(const IRModule *mod, const char *out_path,
+                                   const CodegenBuildOpts *opts, DiagList *diags) {
     if (!mod || !out_path) return false;
     if (!ir_verify(mod, diags)) return false;
 
+    if (opts && (opts->emit_shared || opts->emit_static_lib)) {
+        diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0,
+                 "Native AArch64 ELF backend currently supports executables and -c relocatable objects (.o); use -c or --target x86_64-linux for shared/static libraries");
+        return false;
+    }
+
+    if (opts && opts->emit_obj) {
+        return build_arm64_relocatable_obj(mod, out_path, diags);
+    }
+
+    bool freestanding = opts ? opts->freestanding : false;
     A64Buf b;
     a64_init(&b);
 
@@ -100,128 +1199,11 @@ bool codegen_arm64_emit_elf64(const IRModule *mod, const char *out_path, DiagLis
     for (size_t s = 0; s < mod->string_count; s++) str_lbls[s] = a64_new_label(&b);
     uint32_t lbl_start = a64_new_label(&b);
 
-    /* _start stub calling user main and sys_exit_group (94) */
-    int main_idx = find_fn_idx(mod, "aksum_entry");
-    if (main_idx < 0) main_idx = find_fn_idx(mod, "main");
-    a64_bind_label(&b, lbl_start);
-    if (main_idx >= 0) a64_bl_lbl(&b, fn_lbls[main_idx]);
-    else a64_mov_imm64(&b, A64_X0, 0);
-    a64_mov_imm64(&b, A64_X8, 94); /* Linux AArch64 exit_group */
-    a64_svc(&b, 0);
+    A64RtLabels rt = {0};
+    if (!freestanding) init_rt_labels(&b, &rt);
 
-    /* Lower each function with frame slots anchored to X29 (FP) */
-    for (size_t f = 0; f < mod->function_count; f++) {
-        const IRFunction *fn = &mod->functions[f];
-        a64_bind_label(&b, fn_lbls[f]);
-
-        int slots = fn->local_count + fn->temp_count + 4;
-        uint32_t frame_bytes = (uint32_t)((16 + slots * 8 + 15) & ~15);
-        if (frame_bytes > 4000) frame_bytes = 4000;
-
-        a64_stp_pre(&b, A64_FP, A64_LR, A64_SP, -2); /* sp -= 16 */
-        a64_mov_rr(&b, A64_FP, A64_SP);
-        if (frame_bytes > 16) a64_sub_imm(&b, A64_SP, A64_SP, (uint16_t)frame_bytes);
-        /* Note: X29 is pushed at bottom, local slots live above current SP; rebase X29 to SP for positive uoff */
-        a64_mov_rr(&b, A64_FP, A64_SP);
-
-        for (int p = 0; p < fn->param_count && p < 8; p++) {
-            uint16_t off = (uint16_t)(16 + fn->param_slots[p] * 8);
-            a64_str_x_uoff(&b, (A64Reg)(A64_X0 + p), A64_FP, (uint16_t)(off / 8));
-        }
-
-        uint32_t *bb_lbls = (uint32_t *)ak_malloc(fn->block_count * sizeof(uint32_t));
-        for (size_t bi = 0; bi < fn->block_count; bi++) bb_lbls[bi] = a64_new_label(&b);
-
-        int arg_cnt = 0;
-
-        for (size_t bi = 0; bi < fn->block_count; bi++) {
-            const IRBasicBlock *bb = &fn->blocks[bi];
-            a64_bind_label(&b, bb_lbls[bi]);
-            for (size_t k = 0; k < bb->inst_count; k++) {
-                const IRInst *ins = &bb->insts[k];
-                switch (ins->opcode) {
-                    case IR_MOV:
-                        a64_load_op(&b, A64_X9, &ins->src1, fn->local_count, str_lbls);
-                        a64_store_op(&b, A64_X9, &ins->dest, fn->local_count);
-                        break;
-                    case IR_ADD:
-                        a64_load_op(&b, A64_X9, &ins->src1, fn->local_count, str_lbls);
-                        a64_load_op(&b, A64_X10, &ins->src2, fn->local_count, str_lbls);
-                        a64_add_rr(&b, A64_X9, A64_X9, A64_X10);
-                        a64_store_op(&b, A64_X9, &ins->dest, fn->local_count);
-                        break;
-                    case IR_SUB:
-                        a64_load_op(&b, A64_X9, &ins->src1, fn->local_count, str_lbls);
-                        a64_load_op(&b, A64_X10, &ins->src2, fn->local_count, str_lbls);
-                        a64_sub_rr(&b, A64_X9, A64_X9, A64_X10);
-                        a64_store_op(&b, A64_X9, &ins->dest, fn->local_count);
-                        break;
-                    case IR_MUL:
-                        a64_load_op(&b, A64_X9, &ins->src1, fn->local_count, str_lbls);
-                        a64_load_op(&b, A64_X10, &ins->src2, fn->local_count, str_lbls);
-                        a64_mul_rr(&b, A64_X9, A64_X9, A64_X10);
-                        a64_store_op(&b, A64_X9, &ins->dest, fn->local_count);
-                        break;
-                    case IR_DIV:
-                        a64_load_op(&b, A64_X9, &ins->src1, fn->local_count, str_lbls);
-                        a64_load_op(&b, A64_X10, &ins->src2, fn->local_count, str_lbls);
-                        a64_sdiv_rr(&b, A64_X9, A64_X9, A64_X10);
-                        a64_store_op(&b, A64_X9, &ins->dest, fn->local_count);
-                        break;
-                    case IR_EQ: case IR_NEQ: case IR_LT: case IR_LTE: case IR_GT: case IR_GTE: {
-                        A64Cond cc = ins->opcode == IR_EQ ? A64_CC_EQ :
-                                     ins->opcode == IR_NEQ ? A64_CC_NE :
-                                     ins->opcode == IR_LT ? A64_CC_LT :
-                                     ins->opcode == IR_LTE ? A64_CC_LE :
-                                     ins->opcode == IR_GT ? A64_CC_GT : A64_CC_GE;
-                        a64_load_op(&b, A64_X9, &ins->src1, fn->local_count, str_lbls);
-                        a64_load_op(&b, A64_X10, &ins->src2, fn->local_count, str_lbls);
-                        a64_cmp_rr(&b, A64_X9, A64_X10);
-                        a64_cset(&b, A64_X9, cc);
-                        a64_store_op(&b, A64_X9, &ins->dest, fn->local_count);
-                        break;
-                    }
-                    case IR_ARG:
-                        if (arg_cnt < 8) {
-                            a64_load_op(&b, (A64Reg)(A64_X0 + arg_cnt), &ins->src1, fn->local_count, str_lbls);
-                            arg_cnt++;
-                        }
-                        break;
-                    case IR_CALL: {
-                        int use_argc = ins->call_argc < arg_cnt ? ins->call_argc : arg_cnt;
-                        int callee = find_fn_idx(mod, ins->call_target);
-                        if (callee >= 0) a64_bl_lbl(&b, fn_lbls[callee]);
-                        else a64_mov_imm64(&b, A64_X0, 0);
-                        if (ins->dest.kind != OP_NONE) a64_store_op(&b, A64_X0, &ins->dest, fn->local_count);
-                        arg_cnt -= use_argc;
-                        break;
-                    }
-                    case IR_JMP:
-                        a64_b_lbl(&b, bb_lbls[ins->target_bb]);
-                        break;
-                    case IR_BR:
-                        a64_load_op(&b, A64_X9, &ins->src1, fn->local_count, str_lbls);
-                        a64_cmp_imm(&b, A64_X9, 0);
-                        a64_b_cond_lbl(&b, A64_CC_NE, bb_lbls[ins->target_bb]);
-                        a64_b_lbl(&b, bb_lbls[ins->false_bb]);
-                        break;
-                    case IR_RET:
-                        if (ins->src1.kind != OP_NONE) {
-                            a64_load_op(&b, A64_X0, &ins->src1, fn->local_count, str_lbls);
-                        } else {
-                            a64_mov_imm64(&b, A64_X0, 0);
-                        }
-                        if (frame_bytes > 16) a64_add_imm(&b, A64_SP, A64_SP, (uint16_t)frame_bytes);
-                        a64_ldp_post(&b, A64_FP, A64_LR, A64_SP, 2);
-                        a64_ret(&b);
-                        break;
-                    default:
-                        break;
-                }
-            }
-        }
-        free(bb_lbls);
-    }
+    A64CodegenCtx ctx = {.emit_obj = false, .str_lbls = str_lbls, .str_ro_offs = NULL, .relocs = NULL};
+    lower_module_arm64(mod, &b, fn_lbls, &ctx, freestanding ? NULL : &rt, freestanding, lbl_start);
 
     /* Assemble read-only string literal offsets inside the same PT_LOAD segment */
     uint64_t base_vaddr = 0x400000ULL;
@@ -232,6 +1214,14 @@ bool codegen_arm64_emit_elf64(const IRModule *mod, const char *out_path, DiagLis
         const char *str = mod->strings[s] ? mod->strings[s] : "";
         b.labels[str_lbls[s]] = (ro_off - text_off) + ro_len;
         ro_len += strlen(str) + 1;
+    }
+    const char *s_true = "true";
+    const char *s_false = "false";
+    const char *s_null = "(null)";
+    if (!freestanding) {
+        b.labels[rt.lbl_str_true] = (ro_off - text_off) + ro_len; ro_len += strlen(s_true) + 1;
+        b.labels[rt.lbl_str_false] = (ro_off - text_off) + ro_len; ro_len += strlen(s_false) + 1;
+        b.labels[rt.lbl_str_null] = (ro_off - text_off) + ro_len; ro_len += strlen(s_null) + 1;
     }
 
     if (!a64_resolve_fixups(&b)) {
@@ -250,8 +1240,8 @@ bool codegen_arm64_emit_elf64(const IRModule *mod, const char *out_path, DiagLis
     A64Ehdr eh = {0};
     eh.e_ident[0] = 0x7F; eh.e_ident[1] = 'E'; eh.e_ident[2] = 'L'; eh.e_ident[3] = 'F';
     eh.e_ident[4] = 2; eh.e_ident[5] = 1; eh.e_ident[6] = 1;
-    eh.e_type = 2; /* ET_EXEC */
-    eh.e_machine = 183; /* EM_AARCH64 */
+    eh.e_type = AK_ET_EXEC;
+    eh.e_machine = AK_EM_AARCH64;
     eh.e_version = 1;
     eh.e_entry = base_vaddr + text_off;
     eh.e_phoff = sizeof(A64Ehdr);
@@ -273,18 +1263,24 @@ bool codegen_arm64_emit_elf64(const IRModule *mod, const char *out_path, DiagLis
     if (b.len > 0) memcpy(img + text_off, b.code, b.len);
     size_t rpos = ro_off;
     for (size_t s = 0; s < mod->string_count; s++) {
-        size_t sl = strlen(mod->strings[s]) + 1;
-        memcpy(img + rpos, mod->strings[s], sl);
+        const char *str = mod->strings[s] ? mod->strings[s] : "";
+        size_t sl = strlen(str) + 1;
+        memcpy(img + rpos, str, sl);
         rpos += sl;
+    }
+    if (!freestanding) {
+        memcpy(img + rpos, s_true, strlen(s_true) + 1); rpos += strlen(s_true) + 1;
+        memcpy(img + rpos, s_false, strlen(s_false) + 1); rpos += strlen(s_false) + 1;
+        memcpy(img + rpos, s_null, strlen(s_null) + 1); rpos += strlen(s_null) + 1;
     }
     memcpy(img + shstr_off, shstr, sizeof(shstr));
 
     A64Shdr sh[4] = {0};
-    sh[1].sh_name = 1; sh[1].sh_type = 1; sh[1].sh_flags = 6;
+    sh[1].sh_name = 1; sh[1].sh_type = AK_SHT_PROGBITS; sh[1].sh_flags = AK_SHF_ALLOC | AK_SHF_EXECINSTR;
     sh[1].sh_addr = base_vaddr + text_off; sh[1].sh_offset = text_off; sh[1].sh_size = b.len; sh[1].sh_addralign = 4;
-    sh[2].sh_name = 7; sh[2].sh_type = 1; sh[2].sh_flags = 2;
+    sh[2].sh_name = 7; sh[2].sh_type = AK_SHT_PROGBITS; sh[2].sh_flags = AK_SHF_ALLOC;
     sh[2].sh_addr = base_vaddr + ro_off; sh[2].sh_offset = ro_off; sh[2].sh_size = ro_len; sh[2].sh_addralign = 1;
-    sh[3].sh_name = 15; sh[3].sh_type = 3;
+    sh[3].sh_name = 15; sh[3].sh_type = AK_SHT_STRTAB;
     sh[3].sh_offset = shstr_off; sh[3].sh_size = sizeof(shstr); sh[3].sh_addralign = 1;
     memcpy(img + shdr_off, sh, sizeof(sh));
 
@@ -301,4 +1297,8 @@ bool codegen_arm64_emit_elf64(const IRModule *mod, const char *out_path, DiagLis
     free(str_lbls);
     a64_free(&b);
     return ok;
+}
+
+bool codegen_arm64_emit_elf64(const IRModule *mod, const char *out_path, DiagList *diags) {
+    return codegen_arm64_build_with_opts(mod, out_path, NULL, diags);
 }

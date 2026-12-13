@@ -269,7 +269,7 @@ bool elf_obj_write_rel(const char *path, const ElfObj *obj, DiagList *diags) {
     eh.e_ident[0] = 0x7F; eh.e_ident[1] = 'E'; eh.e_ident[2] = 'L'; eh.e_ident[3] = 'F';
     eh.e_ident[4] = 2; eh.e_ident[5] = 1; eh.e_ident[6] = 1;
     eh.e_type = AK_ET_REL;
-    eh.e_machine = AK_EM_X86_64;
+    eh.e_machine = obj->machine ? obj->machine : AK_EM_X86_64;
     eh.e_version = 1;
     eh.e_ehsize = sizeof(RawEhdr64);
     eh.e_shentsize = sizeof(RawShdr64);
@@ -412,9 +412,9 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
                  "Object '%s' is not 64-bit little-endian ELF", orig_name);
         return false;
     }
-    if (eh.e_type != AK_ET_REL || eh.e_machine != AK_EM_X86_64) {
+    if (eh.e_type != AK_ET_REL || (eh.e_machine != AK_EM_X86_64 && eh.e_machine != AK_EM_AARCH64)) {
         diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
-                 "Object '%s' is not an x86-64 ET_REL relocatable object", orig_name);
+                 "Object '%s' is not an x86-64/AArch64 ET_REL relocatable object", orig_name);
         return false;
     }
     if (eh.e_ehsize < sizeof(RawEhdr64) || eh.e_shoff == 0 || eh.e_shnum == 0 ||
@@ -451,6 +451,7 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
     }
 
     elf_obj_init(out, origin);
+    out->machine = eh.e_machine;
     uint16_t *sec_map = (uint16_t *)ak_calloc(eh.e_shnum, sizeof(uint16_t));
 
     int symtab_sh = -1;

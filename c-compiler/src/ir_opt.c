@@ -306,6 +306,7 @@ static void fold_constants_and_copies_in_fn(IRFunction *fn, bool algebraic_and_c
     bool *var_has_const = (bool *)ak_calloc((size_t)lc, sizeof(bool));
     int64_t *var_consts = (int64_t *)ak_calloc((size_t)lc, sizeof(int64_t));
     int *var_temp = (int *)ak_malloc((size_t)lc * sizeof(int));
+    bool cfg_changed = false;
 
     for (size_t b = 0; b < fn->block_count; b++) {
         IRBasicBlock *bb = &fn->blocks[b];
@@ -449,6 +450,7 @@ static void fold_constants_and_copies_in_fn(IRFunction *fn, bool algebraic_and_c
                 ins->src1.kind = OP_NONE;
                 ins->target_bb = taken;
                 ins->false_bb = 0;
+                cfg_changed = true;
                 continue;
             }
 
@@ -623,6 +625,18 @@ static void fold_constants_and_copies_in_fn(IRFunction *fn, bool algebraic_and_c
     free(var_has_const);
     free(var_consts);
     free(var_temp);
+    if (cfg_changed) {
+        ir_rebuild_cfg(fn);
+    }
+}
+
+static bool inst_writes_dest_temp(const IRInst *ins, int tid) {
+    if (ins->opcode == IR_STORE || ins->opcode == IR_ARRAY_SET || ins->opcode == IR_STRUCT_SET ||
+        ins->opcode == IR_ARG || ins->opcode == IR_PRINT_VAL || ins->opcode == IR_PRINT_SPACE ||
+        ins->opcode == IR_PRINT_NL || ins->opcode == IR_JMP || ins->opcode == IR_BR || ins->opcode == IR_RET) {
+        return false;
+    }
+    return ins->dest.kind == OP_TEMP && ins->dest.as.temp_id == tid;
 }
 
 static void local_cse_in_fn(IRFunction *fn) {
@@ -645,8 +659,17 @@ static void local_cse_in_fn(IRFunction *fn) {
                     operand_same_pure(&prev->src2, &cur->src2)) {
                     bool redefined = false;
                     for (size_t m = j + 1; m < k; m++) {
-                        if (bb->insts[m].dest.kind == OP_TEMP &&
-                            bb->insts[m].dest.as.temp_id == prev->dest.as.temp_id) {
+                        if (inst_writes_dest_temp(&bb->insts[m], prev->dest.as.temp_id)) {
+                            redefined = true;
+                            break;
+                        }
+                        if (prev->src1.kind == OP_TEMP &&
+                            inst_writes_dest_temp(&bb->insts[m], prev->src1.as.temp_id)) {
+                            redefined = true;
+                            break;
+                        }
+                        if (prev->src2.kind == OP_TEMP &&
+                            inst_writes_dest_temp(&bb->insts[m], prev->src2.as.temp_id)) {
                             redefined = true;
                             break;
                         }
@@ -726,6 +749,7 @@ static void prune_unreachable_blocks_in_fn(IRFunction *fn) {
             fn->blocks[w++] = *bb;
         }
         fn->block_count = w;
+        ir_rebuild_cfg(fn);
     }
 
     free(remap);
@@ -749,22 +773,32 @@ static void simplify_cfg_in_fn(IRFunction *fn) {
     if (fn->block_count <= 1) return;
 
     /* 1. Thread jumps & fold identical-target IR_BR */
+    bool cfg_changed = false;
     for (size_t b = 0; b < fn->block_count; b++) {
         IRBasicBlock *bb = &fn->blocks[b];
         if (bb->inst_count == 0) continue;
         IRInst *last = &bb->insts[bb->inst_count - 1];
         if (last->opcode == IR_BR) {
-            last->target_bb = resolve_jump_trampoline(fn, last->target_bb);
-            last->false_bb = resolve_jump_trampoline(fn, last->false_bb);
+            size_t nt = resolve_jump_trampoline(fn, last->target_bb);
+            size_t nf = resolve_jump_trampoline(fn, last->false_bb);
+            if (nt != last->target_bb || nf != last->false_bb) cfg_changed = true;
+            last->target_bb = nt;
+            last->false_bb = nf;
             if (last->target_bb == last->false_bb) {
                 last->opcode = IR_JMP;
                 free_operand_var(&last->src1);
                 last->src1.kind = OP_NONE;
                 last->false_bb = 0;
+                cfg_changed = true;
             }
         } else if (last->opcode == IR_JMP) {
-            last->target_bb = resolve_jump_trampoline(fn, last->target_bb);
+            size_t nt = resolve_jump_trampoline(fn, last->target_bb);
+            if (nt != last->target_bb) cfg_changed = true;
+            last->target_bb = nt;
         }
+    }
+    if (cfg_changed) {
+        ir_rebuild_cfg(fn);
     }
     prune_unreachable_blocks_in_fn(fn);
 
@@ -816,6 +850,7 @@ static void simplify_cfg_in_fn(IRFunction *fn) {
         }
         free(pred_count);
         if (merged) {
+            ir_rebuild_cfg(fn);
             prune_unreachable_blocks_in_fn(fn);
         }
     }
@@ -891,6 +926,7 @@ static void eliminate_dead_temps_and_locals_in_fn(IRFunction *fn) {
 /* Tail-Call Optimization for self-recursive tail calls */
 static void tco_in_fn(IRFunction *fn) {
     if (!fn->asm_name || strcmp(fn->name, "_start") == 0) return;
+    bool cfg_changed = false;
 
     for (size_t b = 0; b < fn->block_count; b++) {
         IRBasicBlock *bb = &fn->blocks[b];
@@ -993,6 +1029,11 @@ static void tco_in_fn(IRFunction *fn) {
         jmp.target_bb = 0;
         bb->insts[w++] = jmp;
         bb->inst_count = w;
+        cfg_changed = true;
+    }
+
+    if (cfg_changed) {
+        ir_rebuild_cfg(fn);
     }
 }
 
@@ -1249,12 +1290,23 @@ static void licm_in_fn(IRFunction *fn) {
     free(addr_taken);
 }
 
+static IROperand clone_operand_with_tmap(const IROperand *o, const int *temp_map, int temp_map_len) {
+    IROperand r = *o;
+    if (r.kind == OP_VAR) {
+        r.as.var.name = r.as.var.name ? ak_strdup(r.as.var.name) : NULL;
+    } else if (r.kind == OP_TEMP && r.as.temp_id >= 0 && r.as.temp_id < temp_map_len) {
+        r.as.temp_id = temp_map[r.as.temp_id];
+    }
+    return r;
+}
+
 /* Small constant-trip-count loop unrolling for -O3 (disabled for -Os/-Oz) */
 static void unroll_small_loops_in_fn(IRFunction *fn) {
     if (fn->block_count < 3) return;
     int lc = fn->local_count > 0 ? fn->local_count : 1;
     bool *addr_taken = (bool *)ak_calloc((size_t)lc, sizeof(bool));
     mark_addr_taken_locals(fn, addr_taken);
+    bool cfg_changed = false;
 
     for (size_t h = 1; h < fn->block_count; h++) {
         size_t pre = SIZE_MAX, body = SIZE_MAX;
@@ -1316,7 +1368,6 @@ static void unroll_small_loops_in_fn(IRFunction *fn) {
             const IRInst *bi = &b_bb->insts[k];
             if (bi->dest.kind == OP_VAR && bi->dest.as.var.slot_id == iv_slot) {
                 iv_writes++;
-                /* Expect preceding t_inc = IR_ADD(iv, 1) and IR_MOV iv, t_inc */
                 if (k >= 1 && bi->opcode == IR_MOV && bi->src1.kind == OP_TEMP &&
                     b_bb->insts[k - 1].opcode == IR_ADD &&
                     b_bb->insts[k - 1].dest.kind == OP_TEMP &&
@@ -1337,22 +1388,87 @@ static void unroll_small_loops_in_fn(IRFunction *fn) {
         int64_t trips = (end_limit - start_val + step_val - 1) / step_val;
         if (trips <= 0 || trips > 8) continue;
 
+        /* Identify temps defined inside b_bb and ensure:
+           1) no body temp is read outside b_bb
+           2) every body-defined temp read in b_bb is defined earlier in b_bb
+           Temps defined outside b_bb (e.g. hoisted by LICM) stay un-remapped. */
+        int orig_tc = fn->temp_count > 0 ? fn->temp_count : 1;
+        bool *def_in_body = (bool *)ak_calloc((size_t)orig_tc, sizeof(bool));
+        bool *seen_in_body = (bool *)ak_calloc((size_t)orig_tc, sizeof(bool));
+        size_t body_len = b_bb->inst_count - 1;
+        bool temps_safe = true;
+        for (size_t ci = 0; ci < body_len; ci++) {
+            const IRInst *bi = &b_bb->insts[ci];
+            if (bi->dest.kind == OP_TEMP && bi->dest.as.temp_id >= 0 && bi->dest.as.temp_id < orig_tc &&
+                bi->opcode != IR_STORE && bi->opcode != IR_ARRAY_SET && bi->opcode != IR_STRUCT_SET &&
+                bi->opcode != IR_ARG && bi->opcode != IR_PRINT_VAL) {
+                def_in_body[bi->dest.as.temp_id] = true;
+            }
+        }
+        for (size_t ci = 0; ci < body_len && temps_safe; ci++) {
+            const IRInst *bi = &b_bb->insts[ci];
+            const IROperand *reads[3] = {
+                &bi->src1,
+                &bi->src2,
+                (bi->opcode == IR_STORE || bi->opcode == IR_ARRAY_SET || bi->opcode == IR_STRUCT_SET) ? &bi->dest : NULL
+            };
+            for (int r = 0; r < 3; r++) {
+                if (reads[r] && reads[r]->kind == OP_TEMP &&
+                    reads[r]->as.temp_id >= 0 && reads[r]->as.temp_id < orig_tc) {
+                    int tid = reads[r]->as.temp_id;
+                    if (def_in_body[tid] && !seen_in_body[tid]) {
+                        temps_safe = false;
+                        break;
+                    }
+                }
+            }
+            if (bi->dest.kind == OP_TEMP && bi->dest.as.temp_id >= 0 && bi->dest.as.temp_id < orig_tc &&
+                bi->opcode != IR_STORE && bi->opcode != IR_ARRAY_SET && bi->opcode != IR_STRUCT_SET &&
+                bi->opcode != IR_ARG && bi->opcode != IR_PRINT_VAL) {
+                seen_in_body[bi->dest.as.temp_id] = true;
+            }
+        }
+        for (size_t ob = 0; ob < fn->block_count && temps_safe; ob++) {
+            if (ob == body) continue;
+            const IRBasicBlock *obb = &fn->blocks[ob];
+            for (size_t oi = 0; oi < obb->inst_count; oi++) {
+                const IRInst *ins = &obb->insts[oi];
+                if ((ins->src1.kind == OP_TEMP && ins->src1.as.temp_id >= 0 && ins->src1.as.temp_id < orig_tc && def_in_body[ins->src1.as.temp_id]) ||
+                    (ins->src2.kind == OP_TEMP && ins->src2.as.temp_id >= 0 && ins->src2.as.temp_id < orig_tc && def_in_body[ins->src2.as.temp_id])) {
+                    temps_safe = false;
+                    break;
+                }
+                if ((ins->opcode == IR_STORE || ins->opcode == IR_ARRAY_SET || ins->opcode == IR_STRUCT_SET) &&
+                    ins->dest.kind == OP_TEMP && ins->dest.as.temp_id >= 0 && ins->dest.as.temp_id < orig_tc &&
+                    def_in_body[ins->dest.as.temp_id]) {
+                    temps_safe = false;
+                    break;
+                }
+            }
+        }
+
+        if (!temps_safe) {
+            free(seen_in_body);
+            free(def_in_body);
+            continue;
+        }
+
         /* Unroll `trips` copies directly into h_bb and jump to br->false_bb */
         size_t exit_bb = br->false_bb;
-        size_t body_len = b_bb->inst_count - 1;
-        int base_temp = fn->temp_count;
-        fn->temp_count += (int)trips * fn->temp_count;
+        int *temp_map = (int *)ak_malloc((size_t)orig_tc * sizeof(int));
 
         size_t total_insts = (size_t)trips * body_len + 1;
         IRInst *unrolled = (IRInst *)ak_calloc(total_insts, sizeof(IRInst));
         size_t w = 0;
         for (int64_t t = 0; t < trips; t++) {
-            int t_off = (int)((t + 1) * base_temp);
+            for (int i = 0; i < orig_tc; i++) {
+                temp_map[i] = def_in_body[i] ? fn->temp_count++ : i;
+            }
             for (size_t ci = 0; ci < body_len; ci++) {
                 IRInst ni = b_bb->insts[ci];
-                ni.dest = clone_operand_remap(&b_bb->insts[ci].dest, 0, t_off);
-                ni.src1 = clone_operand_remap(&b_bb->insts[ci].src1, 0, t_off);
-                ni.src2 = clone_operand_remap(&b_bb->insts[ci].src2, 0, t_off);
+                ni.dest = clone_operand_with_tmap(&b_bb->insts[ci].dest, temp_map, orig_tc);
+                ni.src1 = clone_operand_with_tmap(&b_bb->insts[ci].src1, temp_map, orig_tc);
+                ni.src2 = clone_operand_with_tmap(&b_bb->insts[ci].src2, temp_map, orig_tc);
                 ni.call_target = b_bb->insts[ci].call_target ? ak_strdup(b_bb->insts[ci].call_target) : NULL;
                 unrolled[w++] = ni;
             }
@@ -1367,6 +1483,16 @@ static void unroll_small_loops_in_fn(IRFunction *fn) {
         h_bb->insts = unrolled;
         h_bb->inst_count = w;
         h_bb->inst_cap = total_insts;
+        cfg_changed = true;
+
+        free(temp_map);
+        free(seen_in_body);
+        free(def_in_body);
+    }
+
+    if (cfg_changed) {
+        ir_rebuild_cfg(fn);
+        prune_unreachable_blocks_in_fn(fn);
     }
 
     free(addr_taken);
@@ -1385,9 +1511,9 @@ static void opt_verify_guard(const IRModule *mod, const char *stage) {
 
 void ir_optimize_level(IRModule *mod, int opt_level, bool opt_size) {
     if (!mod) return;
+    opt_verify_guard(mod, "ir_opt_pre");
     mod->opt_level = opt_level;
     mod->opt_size = opt_size;
-    opt_verify_guard(mod, "ir_opt_pre");
     if (opt_level <= 0) return;
 
     if (opt_level == 1) {
@@ -1402,6 +1528,9 @@ void ir_optimize_level(IRModule *mod, int opt_level, bool opt_size) {
     }
 
     /* -O2 / -O3 / -Os / -Oz */
+    for (size_t f = 0; f < mod->function_count; f++) {
+        prune_unreachable_blocks_in_fn(&mod->functions[f]);
+    }
     size_t inline_thresh = opt_size ? 4 : (opt_level >= 3 ? 28 : 14);
     inline_small_functions(mod, inline_thresh);
     opt_verify_guard(mod, "ir_opt_inline");
@@ -1436,8 +1565,10 @@ void ir_optimize(IRModule *mod, bool constant_folding, bool dce) {
     mod->opt_level = 1;
     mod->opt_size = false;
     for (size_t f = 0; f < mod->function_count; f++) {
-        if (constant_folding) fold_constants_and_copies_in_fn(&mod->functions[f], false);
-        if (dce) eliminate_dead_temps_and_locals_in_fn(&mod->functions[f]);
+        IRFunction *fn = &mod->functions[f];
+        if (constant_folding) fold_constants_and_copies_in_fn(fn, false);
+        if (dce) eliminate_dead_temps_and_locals_in_fn(fn);
+        prune_unreachable_blocks_in_fn(fn);
     }
     opt_verify_guard(mod, "ir_opt_legacy_post");
 }

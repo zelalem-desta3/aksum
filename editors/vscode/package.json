@@ -1,0 +1,145 @@
+{
+  "name": "aksum-vscode",
+  "displayName": "AKSUM Language Support",
+  "description": "Official LSP language intelligence, TextMate syntax highlighting, and native DAP debugging for AKSUM 2.2",
+  "version": "2.2.0",
+  "publisher": "aksum-lang",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Debuggers",
+    "Linters",
+    "Formatters"
+  ],
+  "activationEvents": [
+    "onLanguage:aksum",
+    "onDebugResolve:aksum"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "aksum",
+        "aliases": ["AKSUM", "aksum"],
+        "extensions": [".ak", ".aksum", ".አክ"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "aksum",
+        "scopeName": "source.aksum",
+        "path": "./syntaxes/aksum.tmLanguage.json"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "aksum",
+        "label": "AKSUM Native Debug (DAP)",
+        "languages": ["aksum"],
+        "configurationAttributes": {
+          "launch": {
+            "required": ["program"],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Path to compiled AKSUM ELF64 executable",
+                "default": "${workspaceFolder}/target/debug/app"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Automatically pause after launch",
+                "default": false
+              },
+              "args": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Program command-line arguments",
+                "default": []
+              }
+            }
+          },
+          "attach": {
+            "required": ["pid"],
+            "properties": {
+              "pid": {
+                "type": "number",
+                "description": "Process ID of running AKSUM binary"
+              },
+              "program": {
+                "type": "string",
+                "description": "Optional path to ELF64 executable for symbol loading"
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "aksum",
+            "request": "launch",
+            "name": "Debug AKSUM Executable",
+            "program": "${workspaceFolder}/target/debug/${workspaceFolderBasename}",
+            "stopOnEntry": false
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "command": "aksum.restartLsp",
+        "title": "AKSUM: Restart Language Server"
+      },
+      {
+        "command": "aksum.buildProject",
+        "title": "AKSUM: Build Project"
+      },
+      {
+        "command": "aksum.testProject",
+        "title": "AKSUM: Run Tests"
+      }
+    ],
+    "configuration": {
+      "title": "AKSUM",
+      "properties": {
+        "aksum.executablePath": {
+          "type": "string",
+          "default": "aksum",
+          "description": "Path to the AKSUM compiler binary"
+        },
+        "aksum.backend": {
+          "type": "string",
+          "enum": ["native", "llvm"],
+          "default": "native",
+          "description": "Default code generation backend"
+        },
+        "aksum.target": {
+          "type": "string",
+          "enum": ["x86_64-linux-gnu", "aarch64-linux-gnu"],
+          "default": "x86_64-linux-gnu",
+          "description": "Target triple for native compilation"
+        },
+        "aksum.trace.server": {
+          "type": "string",
+          "enum": ["off", "messages", "verbose"],
+          "default": "off",
+          "description": "Trace LSP communication between VS Code and aksum lsp"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

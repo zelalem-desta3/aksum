@@ -1937,11 +1937,87 @@ static void test_v21_ir_verify_negative_and_diff_opt(void) {
         }
         ir_module_free(m4);
 
+        /* Case E: mismatched CFG succs/preds rejected */
+        IRModule *m5 = ir_lower(prog, &sctx, &diags);
+        IRBasicBlock *b5 = &m5->functions[0].blocks[0];
+        b5->succs = (size_t *)ak_realloc(b5->succs, sizeof(size_t));
+        b5->succs[0] = 0;
+        b5->succ_count = 1;
+        DiagList vd5; diag_list_init(&vd5);
+        assert(!ir_verify(m5, &vd5) && diag_has_errors(&vd5));
+        diag_list_free(&vd5);
+        ir_module_free(m5);
+
+        /* Case F: use of undefined temp rejected */
+        IRModule *m6 = ir_lower(prog, &sctx, &diags);
+        m6->functions[0].temp_count += 1;
+        int dead_t = m6->functions[0].temp_count - 1;
+        if (m6->functions[0].blocks[0].inst_count >= 2) {
+            IRInst *ins0 = &m6->functions[0].blocks[0].insts[0];
+            if (ins0->src1.kind == OP_VAR) free(ins0->src1.as.var.name);
+            memset(&ins0->src1, 0, sizeof(IROperand));
+            ins0->src1.kind = OP_TEMP;
+            ins0->src1.type = IR_TY_I64;
+            ins0->src1.as.temp_id = dead_t;
+            DiagList vd6; diag_list_init(&vd6);
+            assert(!ir_verify(m6, &vd6) && diag_has_errors(&vd6));
+            diag_list_free(&vd6);
+        }
+        ir_module_free(m6);
+
         semantic_context_free(&sctx);
         ast_free(prog);
         token_list_free(&toks);
         free(nbuf);
         diag_list_free(&diags);
+    }
+
+    /* 1b. Differential parity for -O3 unrolling with LICM-hoisted temp and diamond CFG */
+    {
+        const char *u_src =
+            "func main() -> i32 {\n"
+            "  var a: i64 = 5;\n"
+            "  var b: i64 = 9;\n"
+            "  var acc: i64 = 0;\n"
+            "  var i: i64 = 0;\n"
+            "  while i < 6 {\n"
+            "    var inv = (a * 3 + b) * 2;\n"
+            "    if i % 2 == 0 { acc += inv + i; } else { acc += inv - i; }\n"
+            "    i += 1;\n"
+            "  }\n"
+            "  println(acc);\n"
+            "  return (acc % 200) as i32;\n"
+            "}\n";
+        int ref_code = -1;
+        const int lvls[4] = {0, 1, 2, 3};
+        for (int m = 0; m < 4; m++) {
+            DiagList dl; diag_list_init(&dl);
+            TokenList tl = {0}; char *nb = NULL;
+            assert(lexer_tokenize(u_src, strlen(u_src), &tl, &dl, &nb));
+            ASTNode *pr = parser_parse(&tl, &dl);
+            SemanticContext sc = {0};
+            assert(semantic_analyze(pr, &sc, &dl));
+            IRModule *ir = ir_lower(pr, &sc, &dl);
+            ir_optimize_level(ir, lvls[m], false);
+            assert(ir_verify(ir, &dl));
+            char td[256] = {0}, bp[512];
+            assert(toolchain_make_temp_dir(td, sizeof(td), &dl));
+            snprintf(bp, sizeof(bp), "%s/unr", td);
+            assert(codegen_elf64_build_executable(ir, bp, &dl));
+            int code = 0;
+            assert(toolchain_run_binary(bp, &code, &dl));
+            if (m == 0) ref_code = code;
+            else assert(code == ref_code);
+            const char *cl[] = {bp};
+            toolchain_cleanup_temp_dir(td, cl, 1);
+            ir_module_free(ir);
+            semantic_context_free(&sc);
+            ast_free(pr);
+            token_list_free(&tl);
+            free(nb);
+            diag_list_free(&dl);
+        }
+        assert(ref_code == 85); /* 6*48 + (0-1+2-3+4-5) = 288 - 3 = 285 -> 285 % 200 = 85 */
     }
 
     /* 2. PRNG property-based differential optimization across -O0, -O1, -O2, -O3, -Os, -Oz */
@@ -2751,6 +2827,79 @@ static void test_v22_backend_llvm_and_arm64_enc(void) {
     snprintf(cmd, sizeof(cmd), "readelf -h -S -l %s | grep -q AArch64", arm_path);
     assert(system(cmd) == 0);
 
+    /* 3. Target resolution & backend abstraction + AArch64 LLVM IR & ET_REL (.o) with relocations */
+    AksumTargetInfo ti = {0};
+    assert(aksum_resolve_target("x86_64-linux", &ti) && ti.arch == AK_TARGET_X86_64_LINUX && ti.native_supported);
+    assert(aksum_resolve_target("aarch64-linux-gnu", &ti) && ti.arch == AK_TARGET_AARCH64_LINUX && ti.native_supported);
+    assert(aksum_resolve_target("arm64-linux", &ti) && ti.arch == AK_TARGET_AARCH64_LINUX);
+    assert(!aksum_resolve_target("riscv64-linux", &ti));
+
+    const char *rich_src =
+        "struct Pair {\n  a: i64\n  b: f64\n}\n"
+        "func apply(f: fn(i64) -> i64, v: i64) -> i64 { return f(v); }\n"
+        "func inc(x: i64) -> i64 { return x + 1; }\n"
+        "func main() -> i32 {\n"
+        "  var arr = [10, 20];\n"
+        "  push(arr, 30);\n"
+        "  var p = Pair { a: 7, b: 2.5 };\n"
+        "  var f: f64 = (p.a as f64) * p.b + 1.5;\n"
+        "  var cmp: bool = f > 10.0;\n"
+        "  var r: i64 = apply(inc, (f as i64) + arr[1]);\n"
+        "  var msg = \"a64-\" + \"ok\";\n"
+        "  println(msg, r, cmp);\n"
+        "  return (r % 100) as i32;\n"
+        "}\n";
+    TokenList rtoks = {0};
+    char *rnb = NULL;
+    assert(lexer_tokenize(rich_src, strlen(rich_src), &rtoks, &diags, &rnb));
+    ASTNode *rprog = parser_parse(&rtoks, &diags);
+    assert(rprog && !diag_has_errors(&diags));
+    SemanticContext rsctx = {0};
+    assert(semantic_analyze(rprog, &rsctx, &diags) && !diag_has_errors(&diags));
+    IRModule *rmod = ir_lower(rprog, &rsctx, &diags);
+    assert(rmod && !diag_has_errors(&diags));
+
+    char *ll_arm_txt = NULL;
+    size_t ll_arm_len = 0;
+    assert(codegen_llvm_emit_string_for_target(rmod, AK_TARGET_AARCH64_LINUX, &ll_arm_txt, &ll_arm_len, &diags));
+    assert(ll_arm_txt != NULL && strstr(ll_arm_txt, "target triple = \"aarch64-unknown-linux-gnu\"") != NULL);
+    assert(strstr(ll_arm_txt, "fmul double") != NULL || strstr(ll_arm_txt, "fadd double") != NULL);
+    assert(strstr(ll_arm_txt, "fcmp ogt double") != NULL);
+    assert(strstr(ll_arm_txt, "sitofp i64") != NULL);
+    assert(strstr(ll_arm_txt, "fptosi double") != NULL);
+    assert(strstr(ll_arm_txt, "aksum_rt_struct_new") != NULL);
+    assert(strstr(ll_arm_txt, "aksum_rt_array_push") != NULL);
+    assert(strstr(ll_arm_txt, "ptrtoint ptr @") != NULL);
+    assert(strstr(ll_arm_txt, "call i64 %") != NULL);
+    free(ll_arm_txt);
+
+    char arm_obj[512], arm_rich_exe[512];
+    snprintf(arm_obj, sizeof(arm_obj), "%s/rich_arm64.o", tmp_dir);
+    snprintf(arm_rich_exe, sizeof(arm_rich_exe), "%s/rich_arm64", tmp_dir);
+    CodegenBuildOpts obj_opts = {.emit_obj = true};
+    assert(codegen_arm64_build_with_opts(rmod, arm_obj, &obj_opts, &diags));
+    assert(codegen_arm64_build_with_opts(rmod, arm_rich_exe, NULL, &diags));
+
+    ElfObj parsed_obj;
+    assert(elf_obj_read_rel_file(arm_obj, &parsed_obj, &diags));
+    assert(parsed_obj.machine == AK_EM_AARCH64);
+    elf_obj_free(&parsed_obj);
+
+    char rcmd[4096];
+    snprintf(rcmd, sizeof(rcmd),
+             "readelf -h -r %s | grep -q 'AArch64' && "
+             "readelf -W -r %s | grep -q 'R_AARCH64_CALL26' && "
+             "readelf -W -r %s | grep -q 'R_AARCH64_ADR_PREL_PG_HI21' && "
+             "readelf -h %s | grep -q 'EXEC'",
+             arm_obj, arm_obj, arm_obj, arm_rich_exe);
+    assert(system(rcmd) == 0);
+
+    ir_module_free(rmod);
+    semantic_context_free(&rsctx);
+    ast_free(rprog);
+    token_list_free(&rtoks);
+    free(rnb);
+
     ir_module_free(mod);
     semantic_context_free(&sctx);
     ast_free(program);
@@ -2766,28 +2915,40 @@ static void test_v22_dwarf_dap_and_workspace_lsp(void) {
     char tmp_dir[256] = {0};
     assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
 
-    /* 1. DWARF-4 verification via readelf --debug-dump */
+    /* 1. DWARF-4 verification via readelf --debug-dump (types + DW_TAG_formal_parameter) */
     const char *src =
         "func compute(a: int, b: int): int {\n"
         "    var total = a + b;\n"
         "    return total * 2;\n"
         "}\n"
+        "func mix(flag: bool, ratio: f64, label: str): f64 {\n"
+        "    var out: f64 = ratio;\n"
+        "    if flag { return out + 1.0; }\n"
+        "    return out;\n"
+        "}\n"
         "func main(): int {\n"
-        "    return compute(5, 7);\n"
+        "    var m: f64 = mix(true, 1.5, \"ok\");\n"
+        "    var x: int = compute(5, 7);\n"
+        "    var y: int = compute(10, 4);\n"
+        "    if m > 0.0 { return x + y; }\n"
+        "    return 0;\n"
         "}\n";
     char exe[512];
     snprintf(exe, sizeof(exe), "%s/dwarf_prog", tmp_dir);
     assert(compile_str_to_exe(src, exe, false, &diags));
 
-    char dcmd[2048];
+    char dcmd[4096];
     snprintf(dcmd, sizeof(dcmd),
              "readelf --debug-dump=info,abbrev,line,str %s | grep -q 'DW_TAG_subprogram' && "
+             "readelf --debug-dump=info %s | grep -q 'DW_TAG_formal_parameter' && "
+             "readelf --debug-dump=info %s | grep -q 'f64' && "
+             "readelf --debug-dump=info %s | grep -q 'bool' && "
              "readelf --debug-dump=info %s | grep -q 'aksum_fn_compute' && "
              "readelf --debug-dump=line %s | grep -q 'aksum_program.ak'",
-             exe, exe, exe);
+             exe, exe, exe, exe, exe, exe);
     assert(system(dcmd) == 0);
 
-    /* 2. DAP server E2E over stdio pipes */
+    /* 2. DAP server E2E over stdio pipes (line BP + conditional BP + function BP + stepOut) */
     {
         int in_pipe[2], out_pipe[2];
         assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
@@ -2812,15 +2973,20 @@ static void test_v22_dwarf_dap_and_workspace_lsp(void) {
                  exe);
         lsp_write_msg(wf, "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{\"adapterID\":\"aksum\"}}");
         lsp_write_msg(wf, launch_msg);
-        lsp_write_msg(wf, "{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"program.ak\"},\"breakpoints\":[{\"line\":2}]}}");
-        lsp_write_msg(wf, "{\"seq\":4,\"type\":\"request\",\"command\":\"configurationDone\"}");
-        lsp_write_msg(wf, "{\"seq\":5,\"type\":\"request\",\"command\":\"threads\"}");
-        lsp_write_msg(wf, "{\"seq\":6,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}");
-        lsp_write_msg(wf, "{\"seq\":7,\"type\":\"request\",\"command\":\"scopes\",\"arguments\":{\"frameId\":0}}");
-        lsp_write_msg(wf, "{\"seq\":8,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":1000}}");
-        lsp_write_msg(wf, "{\"seq\":9,\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"expression\":\"a\",\"frameId\":0}}");
-        lsp_write_msg(wf, "{\"seq\":10,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}");
-        lsp_write_msg(wf, "{\"seq\":11,\"type\":\"request\",\"command\":\"disconnect\"}");
+        /* Conditional line BP on compute body: skips compute(5,7), hits compute(10,4) */
+        lsp_write_msg(wf, "{\"seq\":3,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"source\":{\"path\":\"program.ak\"},\"breakpoints\":[{\"line\":2,\"condition\":\"a == 10\"}]}}");
+        lsp_write_msg(wf, "{\"seq\":4,\"type\":\"request\",\"command\":\"setExceptionBreakpoints\",\"arguments\":{\"filters\":[\"uncaught\"]}}");
+        lsp_write_msg(wf, "{\"seq\":5,\"type\":\"request\",\"command\":\"configurationDone\"}");
+        lsp_write_msg(wf, "{\"seq\":6,\"type\":\"request\",\"command\":\"threads\"}");
+        lsp_write_msg(wf, "{\"seq\":7,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}");
+        lsp_write_msg(wf, "{\"seq\":8,\"type\":\"request\",\"command\":\"scopes\",\"arguments\":{\"frameId\":0}}");
+        lsp_write_msg(wf, "{\"seq\":9,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":1000}}");
+        lsp_write_msg(wf, "{\"seq\":10,\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"expression\":\"a\",\"frameId\":0}}");
+        lsp_write_msg(wf, "{\"seq\":11,\"type\":\"request\",\"command\":\"stepOut\",\"arguments\":{\"threadId\":1}}");
+        lsp_write_msg(wf, "{\"seq\":12,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}");
+        lsp_write_msg(wf, "{\"seq\":13,\"type\":\"request\",\"command\":\"setFunctionBreakpoints\",\"arguments\":{\"breakpoints\":[{\"name\":\"compute\"}]}}");
+        lsp_write_msg(wf, "{\"seq\":14,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}");
+        lsp_write_msg(wf, "{\"seq\":15,\"type\":\"request\",\"command\":\"disconnect\"}");
         fclose(wf);
 
         char *dbuf = (char *)ak_malloc(131072);
@@ -2836,29 +3002,33 @@ static void test_v22_dwarf_dap_and_workspace_lsp(void) {
         while (waitpid(p, &st, 0) < 0 && errno == EINTR) {}
         assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
         assert(strstr(dbuf, "\"event\":\"initialized\"") != NULL);
+        assert(strstr(dbuf, "\"supportsConditionalBreakpoints\":true") != NULL);
+        assert(strstr(dbuf, "\"supportsFunctionBreakpoints\":true") != NULL);
         assert(strstr(dbuf, "\"verified\":true") != NULL);
         assert(strstr(dbuf, "\"reason\":\"breakpoint\"") != NULL);
+        assert(strstr(dbuf, "\"reason\":\"step\"") != NULL);
         assert(strstr(dbuf, "aksum_fn_compute") != NULL);
-        assert(strstr(dbuf, "\"name\":\"a\",\"value\":\"5\"") != NULL);
-        assert(strstr(dbuf, "\"result\":\"5\"") != NULL);
-        assert(strstr(dbuf, "\"exitCode\":24") != NULL);
+        assert(strstr(dbuf, "\"name\":\"a\",\"value\":\"10\"") != NULL);
+        assert(strstr(dbuf, "\"result\":\"10\"") != NULL);
+        assert(strstr(dbuf, "\"exitCode\":52") != NULL);
         free(dbuf);
     }
 
-    /* 3. Workspace-aware multi-file LSP E2E */
+    /* 3. Workspace-aware multi-file LSP E2E + UTF-16 Ge'ez + incremental didChange + signatureHelp + folding + -32601 */
     {
-        char ws_dir[320], file_a[384], file_b[384];
+        char ws_dir[320], file_a[384], file_b[384], file_geez[384];
         snprintf(ws_dir, sizeof(ws_dir), "%s/ws", tmp_dir);
         assert(project_mkdir_p(ws_dir));
         snprintf(file_a, sizeof(file_a), "%s/a.ak", ws_dir);
         snprintf(file_b, sizeof(file_b), "%s/b.ak", ws_dir);
+        snprintf(file_geez, sizeof(file_geez), "%s/geez.ak", ws_dir);
         FILE *fa = fopen(file_a, "wb");
         assert(fa != NULL);
-        fputs("func ws_helper(x: int): int {\n    return x + 10;\n}\n", fa);
+        fputs("func ws_helper(x: int, y: int): int {\n    return x + y;\n}\n", fa);
         fclose(fa);
         FILE *fb = fopen(file_b, "wb");
         assert(fb != NULL);
-        fputs("func caller(): int {\n    return ws_helper(5);\n}\n", fb);
+        fputs("func caller(): int {\n    return ws_helper(5, 7);\n}\n", fb);
         fclose(fb);
 
         int in_pipe[2], out_pipe[2];
@@ -2877,17 +3047,22 @@ static void test_v22_dwarf_dap_and_workspace_lsp(void) {
         FILE *wf = fdopen(in_pipe[1], "wb");
         assert(wf != NULL);
 
-        char init_msg[1024], open_b[1024], def_b[1024], ref_b[1024], ren_b[1024], ca_msg[1024];
+        char init_msg[1024], open_b[1024], def_b[1024], decl_b[1024], ref_b[1024], ren_b[1024], sig_b[1024], fold_b[1024], chg_b[1024], ca_msg[1024];
+        char open_g[1024], def_g[1024];
         snprintf(init_msg, sizeof(init_msg),
                  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file://%s\"}}",
                  ws_dir);
         snprintf(open_b, sizeof(open_b),
                  "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":"
                  "{\"uri\":\"file://%s\",\"languageId\":\"aksum\",\"version\":1,"
-                 "\"text\":\"func caller(): int {\\n    return ws_helper(5);\\n}\\n\"}}}",
+                 "\"text\":\"func caller(): int {\\n    return ws_helper(5, 7);\\n}\\n\"}}}",
                  file_b);
         snprintf(def_b, sizeof(def_b),
                  "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/definition\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file://%s\"},\"position\":{\"line\":1,\"character\":13}}}",
+                 file_b);
+        snprintf(decl_b, sizeof(decl_b),
+                 "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"textDocument/declaration\",\"params\":{"
                  "\"textDocument\":{\"uri\":\"file://%s\"},\"position\":{\"line\":1,\"character\":13}}}",
                  file_b);
         snprintf(ref_b, sizeof(ref_b),
@@ -2898,17 +3073,49 @@ static void test_v22_dwarf_dap_and_workspace_lsp(void) {
                  "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/rename\",\"params\":{"
                  "\"textDocument\":{\"uri\":\"file://%s\"},\"position\":{\"line\":1,\"character\":13},\"newName\":\"ws_helper2\"}}",
                  file_b);
+        snprintf(sig_b, sizeof(sig_b),
+                 "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"textDocument/signatureHelp\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file://%s\"},\"position\":{\"line\":1,\"character\":24}}}",
+                 file_b);
+        snprintf(fold_b, sizeof(fold_b),
+                 "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"textDocument/foldingRange\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file://%s\"}}}",
+                 file_b);
+        /* Incremental edit: change "5" at line 1 char 21..22 to "99" */
+        snprintf(chg_b, sizeof(chg_b),
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file://%s\",\"version\":2},"
+                 "\"contentChanges\":[{\"range\":{\"start\":{\"line\":1,\"character\":21},\"end\":{\"line\":1,\"character\":22}},\"text\":\"99\"}]}}",
+                 file_b);
+        snprintf(open_g, sizeof(open_g),
+                 "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":"
+                 "{\"uri\":\"file://%s\",\"languageId\":\"aksum\",\"version\":1,"
+                 "\"text\":\"ተግባር ድምር(ሀ: int): int {\\n    ተመለስ ሀ;\\n}\\n\"}}}",
+                 file_geez);
+        /* Hover/definition at line 0 character 6 (ድምር starts at UTF-16 index 5: "ተግባር " is 5 UTF-16 units) */
+        snprintf(def_g, sizeof(def_g),
+                 "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"textDocument/definition\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file://%s\"},\"position\":{\"line\":0,\"character\":6}}}",
+                 file_geez);
         snprintf(ca_msg, sizeof(ca_msg),
                  "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"file:///bad_semi.ak\"}}}");
 
         lsp_write_msg(wf, init_msg);
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
         lsp_write_msg(wf, open_b);
         lsp_write_msg(wf, def_b);
+        lsp_write_msg(wf, decl_b);
         lsp_write_msg(wf, ref_b);
         lsp_write_msg(wf, ren_b);
+        lsp_write_msg(wf, sig_b);
+        lsp_write_msg(wf, fold_b);
+        lsp_write_msg(wf, chg_b);
+        lsp_write_msg(wf, open_g);
+        lsp_write_msg(wf, def_g);
         lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"ws_helper\"}}");
         lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///bad_semi.ak\",\"languageId\":\"aksum\",\"version\":1,\"text\":\"func f(): int { for var i = 0 i < 3; i += 1 {} return 0; }\"}}}");
         lsp_write_msg(wf, ca_msg);
+        lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"aksum/nonexistent\",\"params\":{}}");
         lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\"}");
         lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
         fclose(wf);
@@ -2926,11 +3133,18 @@ static void test_v22_dwarf_dap_and_workspace_lsp(void) {
         while (waitpid(p, &st, 0) < 0 && errno == EINTR) {}
         assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
         assert(strstr(lbuf, "\"workspaceSymbolProvider\":true") != NULL);
+        assert(strstr(lbuf, "\"positionEncoding\":\"utf-16\"") != NULL);
+        assert(strstr(lbuf, "\"signatureHelpProvider\"") != NULL);
+        assert(strstr(lbuf, "\"foldingRangeProvider\":true") != NULL);
         assert(strstr(lbuf, "a.ak") != NULL);
         assert(strstr(lbuf, "b.ak") != NULL);
         assert(strstr(lbuf, "ws_helper2") != NULL);
+        assert(strstr(lbuf, "\"activeParameter\":1") != NULL);
+        assert(strstr(lbuf, "\"startLine\":0,\"endLine\":2") != NULL);
+        assert(strstr(lbuf, "\"id\":23,\"result\":{\"uri\":") != NULL);
         assert(strstr(lbuf, "\"id\":5,\"result\":[{\"name\":\"ws_helper\"") != NULL);
         assert(strstr(lbuf, "Insert missing ';'") != NULL);
+        assert(strstr(lbuf, "\"code\":-32601") != NULL);
         free(lbuf);
     }
 

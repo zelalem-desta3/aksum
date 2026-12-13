@@ -28,6 +28,8 @@ typedef struct {
     int32_t rbp_offset;
     uint32_t fn_index;
     uint32_t type_id;
+    uint8_t ir_type;
+    bool is_param;
 } Elf64DbgVar;
 
 typedef struct {
