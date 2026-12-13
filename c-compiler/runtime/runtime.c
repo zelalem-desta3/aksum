@@ -21,6 +21,15 @@ static int64_t g_live_bytes = 0;
 static int64_t g_peak_bytes = 0;
 static int64_t g_alloc_count = 0;
 static int64_t g_free_count = 0;
+static volatile int g_alloc_lock = 0;
+
+static void rt_alloc_lock(void) {
+    while (__atomic_exchange_n(&g_alloc_lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+}
+
+static void rt_alloc_unlock(void) {
+    __atomic_store_n(&g_alloc_lock, 0, __ATOMIC_RELEASE);
+}
 
 static void aksum_rt_print_backtrace(void) {
     void *rbp = __builtin_frame_address(0);
@@ -45,6 +54,7 @@ void aksum_rt_init(void) {
 void aksum_rt_shutdown(void) {
     fflush(stdout);
     fflush(stderr);
+    rt_alloc_lock();
     const char *dbg = getenv("AKSUM_MEM_DEBUG");
     if (dbg && strcmp(dbg, "1") == 0 && g_live_bytes > 0) {
         fprintf(stderr,
@@ -61,6 +71,7 @@ void aksum_rt_shutdown(void) {
     }
     g_alloc_head = NULL;
     g_live_bytes = 0;
+    rt_alloc_unlock();
 }
 
 void *aksum_alloc(size_t size) {
@@ -81,6 +92,7 @@ void *aksum_alloc(size_t size) {
     hdr->size = actual;
     hdr->magic = AK_ALLOC_MAGIC;
     hdr->prev = NULL;
+    rt_alloc_lock();
     hdr->next = g_alloc_head;
     if (g_alloc_head) {
         g_alloc_head->prev = hdr;
@@ -91,19 +103,23 @@ void *aksum_alloc(size_t size) {
     if (g_live_bytes > g_peak_bytes) {
         g_peak_bytes = g_live_bytes;
     }
+    rt_alloc_unlock();
     return (void *)(hdr + 1);
 }
 
 void aksum_free(void *ptr) {
     if (!ptr) return;
     AksumAllocHeader *hdr = ((AksumAllocHeader *)ptr) - 1;
+    rt_alloc_lock();
     if (hdr->magic == AK_FREED_MAGIC) {
+        rt_alloc_unlock();
         fprintf(stderr, "aksum runtime error: double free detected at %p\n", ptr);
         aksum_rt_print_backtrace();
         aksum_rt_shutdown();
         exit(1);
     }
     if (hdr->magic != AK_ALLOC_MAGIC) {
+        rt_alloc_unlock();
         return;
     }
     if (hdr->prev) hdr->prev->next = hdr->next;
@@ -113,13 +129,34 @@ void aksum_free(void *ptr) {
     g_live_bytes -= (int64_t)hdr->size;
     if (g_live_bytes < 0) g_live_bytes = 0;
     hdr->magic = AK_FREED_MAGIC;
+    rt_alloc_unlock();
     free(hdr);
 }
 
-int64_t aksum_rt_mem_live_bytes(void) { return g_live_bytes; }
-int64_t aksum_rt_mem_peak_bytes(void) { return g_peak_bytes; }
-int64_t aksum_rt_mem_alloc_count(void) { return g_alloc_count; }
-int64_t aksum_rt_mem_free_count(void) { return g_free_count; }
+int64_t aksum_rt_mem_live_bytes(void) {
+    rt_alloc_lock();
+    int64_t v = g_live_bytes;
+    rt_alloc_unlock();
+    return v;
+}
+int64_t aksum_rt_mem_peak_bytes(void) {
+    rt_alloc_lock();
+    int64_t v = g_peak_bytes;
+    rt_alloc_unlock();
+    return v;
+}
+int64_t aksum_rt_mem_alloc_count(void) {
+    rt_alloc_lock();
+    int64_t v = g_alloc_count;
+    rt_alloc_unlock();
+    return v;
+}
+int64_t aksum_rt_mem_free_count(void) {
+    rt_alloc_lock();
+    int64_t v = g_free_count;
+    rt_alloc_unlock();
+    return v;
+}
 
 void *aksum_rt_alloc(int64_t size) {
     if (size <= 0) return aksum_alloc(1);
@@ -309,6 +346,9 @@ const char *aksum_rt_str_char_at(const char *s, int64_t idx) {
 
 AksumArray *aksum_rt_array_new(int64_t initial_cap, int64_t elem_kind) {
     int64_t cap = initial_cap > 4 ? initial_cap : 4;
+    if ((uint64_t)cap > SIZE_MAX / sizeof(int64_t)) {
+        rt_panic("የድርድር ስህተት: array capacity overflow");
+    }
     AksumArray *arr = (AksumArray *)aksum_alloc(sizeof(AksumArray));
     arr->items = (int64_t *)aksum_alloc((size_t)cap * sizeof(int64_t));
     arr->len = 0;
@@ -320,6 +360,9 @@ AksumArray *aksum_rt_array_new(int64_t initial_cap, int64_t elem_kind) {
 void aksum_rt_array_push(AksumArray *arr, int64_t val) {
     if (!arr) rt_panic("የድርድር ስህተት: null array");
     if (arr->len >= arr->cap) {
+        if (arr->cap > (int64_t)(SIZE_MAX / (2u * sizeof(int64_t)))) {
+            rt_panic("የድርድር ስህተት: array growth overflow");
+        }
         int64_t new_cap = arr->cap > 0 ? arr->cap * 2 : 4;
         int64_t *new_items = (int64_t *)aksum_alloc((size_t)new_cap * sizeof(int64_t));
         if (arr->items && arr->len > 0) {
@@ -358,6 +401,9 @@ int64_t aksum_rt_array_len(const AksumArray *arr) {
 
 AksumStruct *aksum_rt_struct_new(int64_t field_count) {
     int64_t cnt = field_count > 0 ? field_count : 1;
+    if ((uint64_t)cnt > SIZE_MAX / sizeof(int64_t)) {
+        rt_panic("የመዋቅር ስህተት: struct field count overflow");
+    }
     AksumStruct *st = (AksumStruct *)aksum_alloc(sizeof(AksumStruct));
     st->fields = (int64_t *)aksum_alloc((size_t)cnt * sizeof(int64_t));
     st->field_count = cnt;

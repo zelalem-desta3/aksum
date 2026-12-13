@@ -29,6 +29,19 @@ static bool inst_reads_dest(IROpcode op) {
     return op == IR_STORE || op == IR_ARRAY_SET || op == IR_STRUCT_SET;
 }
 
+static bool is_int_or_cmp_ir_op(IROpcode op) {
+    switch (op) {
+        case IR_DIV: case IR_MOD: case IR_UDIV: case IR_UMOD:
+        case IR_BIT_AND: case IR_BIT_OR: case IR_BIT_XOR:
+        case IR_SHL: case IR_SHR: case IR_USHR:
+        case IR_LT: case IR_LTE: case IR_GT: case IR_GTE:
+        case IR_ULT: case IR_ULTE: case IR_UGT: case IR_UGTE:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool is_float_ir_op(IROpcode op) {
     switch (op) {
         case IR_FADD:
@@ -191,6 +204,12 @@ static void bitset_set(uint64_t *bits, size_t idx) {
 static bool verify_dominance_and_def_use(const IRFunction *fn, const bool *visited,
                                          DiagList *diags) {
     size_t n = fn->block_count;
+    if (fn->in_ssa && n > 0 && fn->blocks[0].pred_count > 0) {
+        diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                 "IR verification failed: SSA entry block 0 has %zu predecessors in '%s'",
+                 fn->blocks[0].pred_count, fn->name);
+        return false;
+    }
     size_t words = (n + 63u) / 64u;
     if (words == 0) words = 1;
 
@@ -258,11 +277,49 @@ static bool verify_dominance_and_def_use(const IRFunction *fn, const bool *visit
             }
         }
 
+        if (fn->in_ssa) {
+            for (size_t tid = 0; tid < tc; tid++) {
+                if (def_count[tid] > 1) {
+                    diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                             "IR verification failed: SSA temp t%zu defined %d times in '%s'",
+                             tid, def_count[tid], fn->name);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
         for (size_t b = 0; b < n && ok; b++) {
             if (!visited[b]) continue;
             const IRBasicBlock *bb = &fn->blocks[b];
             for (size_t k = 0; k < bb->inst_count && ok; k++) {
                 const IRInst *ins = &bb->insts[k];
+                if (ins->opcode == IR_PHI) {
+                    for (size_t pi = 0; pi < ins->phi_count && ok; pi++) {
+                        const IROperand *pv = &ins->phi_args[pi].value;
+                        size_t pbb = ins->phi_args[pi].pred_bb;
+                        if (pv->kind != OP_TEMP) continue;
+                        int tid = pv->as.temp_id;
+                        if (def_count[tid] == 0) {
+                            diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                                     "IR verification failed: IR_PHI uses undefined temp t%d in '%s:%s'",
+                                     tid, fn->name, bb->label ? bb->label : "<anon>");
+                            ok = false;
+                            break;
+                        }
+                        if ((fn->in_ssa || def_count[tid] == 1) && pbb < n && visited[pbb]) {
+                            size_t dbb = def_bb[tid];
+                            if (!bitset_test(&dom[pbb * words], dbb)) {
+                                diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                                         "IR verification failed: phi arg t%d def in block %zu does not dominate pred block %zu in '%s'",
+                                         tid, dbb, pbb, fn->name);
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 const IROperand *reads[3] = {
                     &ins->src1,
                     &ins->src2,
@@ -278,7 +335,7 @@ static bool verify_dominance_and_def_use(const IRFunction *fn, const bool *visit
                         ok = false;
                         break;
                     }
-                    if (def_count[tid] == 1) {
+                    if (fn->in_ssa || def_count[tid] == 1) {
                         size_t dbb = def_bb[tid];
                         if (dbb == b) {
                             if (k <= def_idx[tid]) {
@@ -361,8 +418,74 @@ bool ir_verify(const IRModule *mod, DiagList *diags) {
                 return false;
             }
 
+            bool seen_non_phi = false;
             for (size_t k = 0; k < bb->inst_count; k++) {
                 const IRInst *ins = &bb->insts[k];
+                if (ins->opcode != IR_PHI && fn->in_ssa) {
+                    seen_non_phi = true;
+                }
+                if (ins->opcode == IR_PHI) {
+                    if (seen_non_phi) {
+                        diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                                 "IR verification failed: IR_PHI after non-phi instruction in '%s:%s'",
+                                 fn->name, bb->label ? bb->label : "<anon>");
+                        return false;
+                    }
+                    if (ins->dest.kind != OP_TEMP) {
+                        diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                                 "IR verification failed: IR_PHI dest must be OP_TEMP in '%s:%s'",
+                                 fn->name, bb->label ? bb->label : "<anon>");
+                        return false;
+                    }
+                    if (ins->phi_count != bb->pred_count) {
+                        diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                                 "IR verification failed: IR_PHI incoming count %zu != pred_count %zu in '%s:%s'",
+                                 ins->phi_count, bb->pred_count, fn->name, bb->label ? bb->label : "<anon>");
+                        return false;
+                    }
+                    bool *pred_matched = bb->pred_count > 0 ? (bool *)ak_calloc(bb->pred_count, sizeof(bool)) : NULL;
+                    for (size_t pi = 0; pi < ins->phi_count; pi++) {
+                        size_t pbb = ins->phi_args[pi].pred_bb;
+                        if (pbb >= fn->block_count ||
+                            !verify_operand(mod, fn, bb, &ins->phi_args[pi].value, "phi_arg", diags) ||
+                            ins->phi_args[pi].value.kind == OP_NONE) {
+                            free(pred_matched);
+                            diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                                     "IR verification failed: malformed IR_PHI incoming operand in '%s:%s'",
+                                     fn->name, bb->label ? bb->label : "<anon>");
+                            return false;
+                        }
+                        if (ins->phi_args[pi].value.type != ins->dest.type) {
+                            free(pred_matched);
+                            diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                                     "IR verification failed: IR_PHI incoming type mismatch in '%s:%s'",
+                                     fn->name, bb->label ? bb->label : "<anon>");
+                            return false;
+                        }
+                        bool found_p = false;
+                        for (size_t pk = 0; pk < bb->pred_count; pk++) {
+                            if (!pred_matched[pk] && bb->preds[pk] == pbb) {
+                                pred_matched[pk] = true;
+                                found_p = true;
+                                break;
+                            }
+                        }
+                        if (!found_p) {
+                            free(pred_matched);
+                            diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                                     "IR verification failed: IR_PHI pred bb_%zu does not match CFG predecessors in '%s:%s'",
+                                     pbb, fn->name, bb->label ? bb->label : "<anon>");
+                            return false;
+                        }
+                    }
+                    free(pred_matched);
+                } else if (ins->phi_count > 0) {
+                    diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                             "IR verification failed: non-phi instruction has phi_args in '%s:%s'",
+                             fn->name, bb->label ? bb->label : "<anon>");
+                    return false;
+                }
+                if (ins->opcode != IR_PHI && seen_non_phi == false) seen_non_phi = true;
                 bool is_last = (k + 1 == bb->inst_count);
                 if (is_terminator(ins->opcode)) {
                     if (!is_last) {
@@ -448,6 +571,23 @@ bool ir_verify(const IRModule *mod, DiagList *diags) {
                     diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
                              "IR verification failed: malformed IR_STORE in '%s:%s'",
                              fn->name, bb->label ? bb->label : "<anon>");
+                    return false;
+                }
+                if ((ins->opcode == IR_ADD || ins->opcode == IR_SUB || ins->opcode == IR_MUL ||
+                     is_int_or_cmp_ir_op(ins->opcode)) &&
+                    (ins->src1.kind == OP_NONE || ins->src2.kind == OP_NONE ||
+                     (ins->dest.kind != OP_TEMP && ins->dest.kind != OP_VAR))) {
+                    diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                             "IR verification failed: malformed binary op %d in '%s:%s'",
+                             (int)ins->opcode, fn->name, bb->label ? bb->label : "<anon>");
+                    return false;
+                }
+                if (is_int_or_cmp_ir_op(ins->opcode) &&
+                    (ins->src1.type == IR_TY_F32 || ins->src1.type == IR_TY_F64 ||
+                     ins->src2.type == IR_TY_F32 || ins->src2.type == IR_TY_F64)) {
+                    diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                             "IR verification failed: integer op %d given float operand in '%s:%s'",
+                             (int)ins->opcode, fn->name, bb->label ? bb->label : "<anon>");
                     return false;
                 }
                 if (is_float_ir_op(ins->opcode)) {

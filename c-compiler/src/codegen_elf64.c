@@ -88,6 +88,7 @@ static void build_regalloc_plan(const IRFunction *fn, bool enable_regalloc, RegA
     int *start = (int *)ak_malloc((size_t)plan->total_vregs * sizeof(int));
     int *end = (int *)ak_malloc((size_t)plan->total_vregs * sizeof(int));
     int *uses = (int *)ak_calloc((size_t)plan->total_vregs, sizeof(int));
+    int *defs = (int *)ak_calloc((size_t)plan->total_vregs, sizeof(int));
     for (int i = 0; i < plan->total_vregs; i++) {
         start[i] = INT32_MAX;
         end[i] = -1;
@@ -98,6 +99,7 @@ static void build_regalloc_plan(const IRFunction *fn, bool enable_regalloc, RegA
         if (s >= 0 && s < fn->local_count) {
             start[s] = 0;
             end[s] = 0;
+            defs[s]++;
         }
     }
 
@@ -112,6 +114,12 @@ static void build_regalloc_plan(const IRFunction *fn, bool enable_regalloc, RegA
             if (ins->opcode == IR_ADDR_OF) {
                 int av = vreg_index_of(fn, &ins->src1);
                 if (av >= 0 && av < plan->total_vregs) addr_taken[av] = true;
+            }
+            if (ins->opcode != IR_STORE && ins->opcode != IR_ARRAY_SET && ins->opcode != IR_STRUCT_SET &&
+                ins->opcode != IR_ARG && ins->opcode != IR_PRINT_VAL && ins->opcode != IR_PRINT_SPACE &&
+                ins->opcode != IR_PRINT_NL && ins->opcode != IR_JMP && ins->opcode != IR_BR && ins->opcode != IR_RET) {
+                int dv = vreg_index_of(fn, &ins->dest);
+                if (dv >= 0 && dv < plan->total_vregs) defs[dv]++;
             }
             const IROperand *ops[3] = {&ins->dest, &ins->src1, &ins->src2};
             for (int oi = 0; oi < 3; oi++) {
@@ -153,8 +161,8 @@ static void build_regalloc_plan(const IRFunction *fn, bool enable_regalloc, RegA
                         if (start[v] < lstart && end[v] < lend) {
                             end[v] = lend;
                             changed = true;
-                        } else if (v < fn->local_count && (start[v] > lstart || end[v] < lend)) {
-                            /* Conservatively cover loop body for mutable local variables */
+                        } else if ((v < fn->local_count || defs[v] > 1) && (start[v] > lstart || end[v] < lend)) {
+                            /* Conservatively cover loop body for mutable locals & multi-def phi targets */
                             if (start[v] > lstart) { start[v] = lstart; changed = true; }
                             if (end[v] < lend) { end[v] = lend; changed = true; }
                         }
@@ -239,6 +247,7 @@ static void build_regalloc_plan(const IRFunction *fn, bool enable_regalloc, RegA
     free(start);
     free(end);
     free(uses);
+    free(defs);
 }
 
 static void emit_load_p(X64Buf *b, const IRFunction *fn, const RegAllocPlan *plan,
@@ -1311,6 +1320,9 @@ static bool emit_ir_module_code(const IRModule *mod, X64Buf *code, const uint32_
                         }
                         x64_jmp_lbl(code, lbl_ret);
                         break;
+
+                    case IR_PHI:
+                        break;
                 }
             }
         }
@@ -1674,6 +1686,7 @@ static bool codegen_build_direct_static_exe(const IRModule *mod, const char *exe
     spec.dbg_line_count = raw_line_count;
     spec.dbg_vars = dbg_vars;
     spec.dbg_var_count = dbg_var_count;
+    spec.source_file = mod->source_file;
 
     ok = elf64_write_executable(exe_path, &spec, diags);
     free(dbg_lines);

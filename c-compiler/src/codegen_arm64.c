@@ -2,7 +2,9 @@
 #include "arm64_enc.h"
 #include "backend.h"
 #include "elf_obj.h"
+#include "linker.h"
 #include "mem.h"
+#include "toolchain.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,10 +84,12 @@ typedef struct {
     uint32_t lbl_print_f64;
     uint32_t lbl_str_len;
     uint32_t lbl_str_concat;
+    uint32_t lbl_str_eq;
     uint32_t lbl_array_new;
     uint32_t lbl_array_push;
     uint32_t lbl_array_get;
     uint32_t lbl_array_set;
+    uint32_t lbl_print_array;
     uint32_t lbl_struct_new;
     uint32_t lbl_struct_get;
     uint32_t lbl_struct_set;
@@ -218,10 +222,12 @@ static uint32_t rt_lookup_lbl(const A64RtLabels *rt, const char *name) {
     if (strcmp(name, "aksum_rt_print_space") == 0) return rt->lbl_print_space;
     if (strcmp(name, "aksum_rt_str_len") == 0) return rt->lbl_str_len;
     if (strcmp(name, "aksum_rt_str_concat") == 0) return rt->lbl_str_concat;
+    if (strcmp(name, "aksum_rt_str_eq") == 0) return rt->lbl_str_eq;
     if (strcmp(name, "aksum_rt_array_new") == 0) return rt->lbl_array_new;
     if (strcmp(name, "aksum_rt_array_push") == 0) return rt->lbl_array_push;
     if (strcmp(name, "aksum_rt_array_get") == 0) return rt->lbl_array_get;
     if (strcmp(name, "aksum_rt_array_set") == 0) return rt->lbl_array_set;
+    if (strcmp(name, "aksum_rt_print_array") == 0) return rt->lbl_print_array;
     if (strcmp(name, "aksum_rt_struct_new") == 0) return rt->lbl_struct_new;
     if (strcmp(name, "aksum_rt_struct_get") == 0) return rt->lbl_struct_get;
     if (strcmp(name, "aksum_rt_struct_set") == 0) return rt->lbl_struct_set;
@@ -255,10 +261,12 @@ static void init_rt_labels(A64Buf *b, A64RtLabels *rt) {
     rt->lbl_print_f64 = a64_new_label(b);
     rt->lbl_str_len = a64_new_label(b);
     rt->lbl_str_concat = a64_new_label(b);
+    rt->lbl_str_eq = a64_new_label(b);
     rt->lbl_array_new = a64_new_label(b);
     rt->lbl_array_push = a64_new_label(b);
     rt->lbl_array_get = a64_new_label(b);
     rt->lbl_array_set = a64_new_label(b);
+    rt->lbl_print_array = a64_new_label(b);
     rt->lbl_struct_new = a64_new_label(b);
     rt->lbl_struct_get = a64_new_label(b);
     rt->lbl_struct_set = a64_new_label(b);
@@ -268,7 +276,21 @@ static void init_rt_labels(A64Buf *b, A64RtLabels *rt) {
     rt->lbl_str_null = a64_new_label(b);
 }
 
-static void emit_embedded_arm64_runtime(A64Buf *b, const A64RtLabels *rt) {
+static void emit_rt_ro_str(A64Buf *b, A64Reg dst, uint32_t lbl, size_t ro_off,
+                           bool emit_obj, A64RelocList *relocs) {
+    if (emit_obj) {
+        add_reloc(relocs, b->len, AK_R_AARCH64_ADR_PREL_PG_HI21, ".rodata", (int64_t)ro_off);
+        a64_adrp_nop(b, dst);
+        add_reloc(relocs, b->len, AK_R_AARCH64_ADD_ABS_LO12_NC, ".rodata", (int64_t)ro_off);
+        a64_add_imm_lo12(b, dst, dst);
+    } else {
+        a64_adr_lbl(b, dst, lbl);
+    }
+}
+
+static void emit_embedded_arm64_runtime(A64Buf *b, const A64RtLabels *rt,
+                                        bool emit_obj, A64RelocList *relocs,
+                                        size_t off_true, size_t off_false, size_t off_null) {
     /* rt_write_all(X0=buf, X1=len) -> sys_write(1, buf, len) */
     a64_bind_label(b, rt->lbl_write_all);
     a64_mov_rr(b, A64_X2, A64_X1);
@@ -321,7 +343,7 @@ static void emit_embedded_arm64_runtime(A64Buf *b, const A64RtLabels *rt) {
     uint32_t ps_ok = a64_new_label(b);
     a64_cmp_imm(b, A64_X0, 0);
     a64_b_cond_lbl(b, A64_CC_NE, ps_ok);
-    a64_adr_lbl(b, A64_X0, rt->lbl_str_null);
+    emit_rt_ro_str(b, A64_X0, rt->lbl_str_null, off_null, emit_obj, relocs);
     a64_bind_label(b, ps_ok);
     a64_str_x_uoff(b, A64_X0, A64_SP, 0);
     a64_bl_lbl(b, rt->lbl_str_len);
@@ -360,10 +382,10 @@ static void emit_embedded_arm64_runtime(A64Buf *b, const A64RtLabels *rt) {
     uint32_t pb_false = a64_new_label(b);
     a64_cmp_imm(b, A64_X0, 0);
     a64_b_cond_lbl(b, A64_CC_EQ, pb_false);
-    a64_adr_lbl(b, A64_X0, rt->lbl_str_true);
+    emit_rt_ro_str(b, A64_X0, rt->lbl_str_true, off_true, emit_obj, relocs);
     a64_b_lbl(b, rt->lbl_print_str);
     a64_bind_label(b, pb_false);
-    a64_adr_lbl(b, A64_X0, rt->lbl_str_false);
+    emit_rt_ro_str(b, A64_X0, rt->lbl_str_false, off_false, emit_obj, relocs);
     a64_b_lbl(b, rt->lbl_print_str);
 
     /* rt_print_u64(X0=val) */
@@ -570,6 +592,79 @@ static void emit_embedded_arm64_runtime(A64Buf *b, const A64RtLabels *rt) {
     a64_str_x_rr(b, A64_X2, A64_X0, A64_X1);
     a64_ret(b);
 
+    /* rt_str_eq(X0=a, X1=b) -> 1 or 0 */
+    a64_bind_label(b, rt->lbl_str_eq);
+    uint32_t se_same = a64_new_label(b), se_false = a64_new_label(b);
+    uint32_t se_loop = a64_new_label(b), se_diff = a64_new_label(b);
+    a64_cmp_rr(b, A64_X0, A64_X1);
+    a64_b_cond_lbl(b, A64_CC_EQ, se_same);
+    a64_cmp_imm(b, A64_X0, 0);
+    a64_b_cond_lbl(b, A64_CC_EQ, se_false);
+    a64_cmp_imm(b, A64_X1, 0);
+    a64_b_cond_lbl(b, A64_CC_EQ, se_false);
+    a64_mov_imm64(b, A64_X9, 0);
+    a64_bind_label(b, se_loop);
+    a64_ldrb_rr(b, A64_X10, A64_X0, A64_X9);
+    a64_ldrb_rr(b, A64_X11, A64_X1, A64_X9);
+    a64_cmp_rr(b, A64_X10, A64_X11);
+    a64_b_cond_lbl(b, A64_CC_NE, se_diff);
+    a64_cmp_imm(b, A64_X10, 0);
+    a64_b_cond_lbl(b, A64_CC_EQ, se_same);
+    a64_add_imm(b, A64_X9, A64_X9, 1);
+    a64_b_lbl(b, se_loop);
+    a64_bind_label(b, se_diff);
+    a64_bind_label(b, se_false);
+    a64_mov_imm64(b, A64_X0, 0);
+    a64_ret(b);
+    a64_bind_label(b, se_same);
+    a64_mov_imm64(b, A64_X0, 1);
+    a64_ret(b);
+
+    /* rt_print_array(X0=arr) */
+    a64_bind_label(b, rt->lbl_print_array);
+    a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -2);
+    a64_sub_imm(b, A64_SP, A64_SP, 32);
+    a64_str_x_uoff(b, A64_X0, A64_SP, 0); /* hdr */
+    a64_mov_imm64(b, A64_X0, '[');
+    a64_bl_lbl(b, rt->lbl_print_char);
+    a64_ldr_x_uoff(b, A64_X9, A64_SP, 0);
+    uint32_t pa_done = a64_new_label(b), pa_loop = a64_new_label(b), pa_nosep = a64_new_label(b);
+    a64_cmp_imm(b, A64_X9, 0);
+    a64_b_cond_lbl(b, A64_CC_EQ, pa_done);
+    a64_ldr_x_uoff(b, A64_X10, A64_X9, 0); /* len */
+    a64_str_x_uoff(b, A64_X10, A64_SP, 1);
+    a64_mov_imm64(b, A64_X11, 0);
+    a64_str_x_uoff(b, A64_X11, A64_SP, 2); /* i */
+    a64_bind_label(b, pa_loop);
+    a64_ldr_x_uoff(b, A64_X11, A64_SP, 2);
+    a64_ldr_x_uoff(b, A64_X10, A64_SP, 1);
+    a64_cmp_rr(b, A64_X11, A64_X10);
+    a64_b_cond_lbl(b, A64_CC_HS, pa_done);
+    a64_cmp_imm(b, A64_X11, 0);
+    a64_b_cond_lbl(b, A64_CC_EQ, pa_nosep);
+    a64_mov_imm64(b, A64_X0, ',');
+    a64_bl_lbl(b, rt->lbl_print_char);
+    a64_mov_imm64(b, A64_X0, ' ');
+    a64_bl_lbl(b, rt->lbl_print_char);
+    a64_bind_label(b, pa_nosep);
+    a64_ldr_x_uoff(b, A64_X9, A64_SP, 0);
+    a64_ldr_x_uoff(b, A64_X12, A64_X9, 3); /* data */
+    a64_ldr_x_uoff(b, A64_X11, A64_SP, 2);
+    a64_mov_imm64(b, A64_X13, 8);
+    a64_mul_rr(b, A64_X13, A64_X11, A64_X13);
+    a64_ldr_x_rr(b, A64_X0, A64_X12, A64_X13);
+    a64_bl_lbl(b, rt->lbl_print_i64);
+    a64_ldr_x_uoff(b, A64_X11, A64_SP, 2);
+    a64_add_imm(b, A64_X11, A64_X11, 1);
+    a64_str_x_uoff(b, A64_X11, A64_SP, 2);
+    a64_b_lbl(b, pa_loop);
+    a64_bind_label(b, pa_done);
+    a64_mov_imm64(b, A64_X0, ']');
+    a64_bl_lbl(b, rt->lbl_print_char);
+    a64_add_imm(b, A64_SP, A64_SP, 32);
+    a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 2);
+    a64_ret(b);
+
     /* rt_syscall6(X0=nr, X1=a0..X6=a5) */
     a64_bind_label(b, rt->lbl_syscall6);
     a64_mov_rr(b, A64_X8, A64_X0);
@@ -596,7 +691,7 @@ static bool lower_module_arm64(const IRModule *mod, A64Buf *b, uint32_t *fn_lbls
         a64_svc(b, 0);
 
         if (!freestanding && rt) {
-            emit_embedded_arm64_runtime(b, rt);
+            emit_embedded_arm64_runtime(b, rt, false, NULL, 0, 0, 0);
         }
     }
 
@@ -737,6 +832,18 @@ static bool lower_module_arm64(const IRModule *mod, A64Buf *b, uint32_t *fn_lbls
                         break;
                     case IR_EQ: case IR_NEQ: case IR_LT: case IR_LTE: case IR_GT: case IR_GTE:
                     case IR_ULT: case IR_ULTE: case IR_UGT: case IR_UGTE: {
+                        if ((ins->opcode == IR_EQ || ins->opcode == IR_NEQ) &&
+                            (ins->src1.type == IR_TY_STR || ins->src2.type == IR_TY_STR)) {
+                            a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                            a64_load_op(b, A64_X1, &ins->src2, fn->local_count, ctx);
+                            emit_rt_call(b, ctx, rt, rt ? rt->lbl_str_eq : UINT32_MAX, "aksum_rt_str_eq");
+                            if (ins->opcode == IR_NEQ) {
+                                a64_mov_imm64(b, A64_X10, 1);
+                                a64_eor_rr(b, A64_X0, A64_X0, A64_X10);
+                            }
+                            a64_store_op(b, A64_X0, &ins->dest, fn->local_count);
+                            break;
+                        }
                         A64Cond cc = ins->opcode == IR_EQ ? A64_CC_EQ :
                                      ins->opcode == IR_NEQ ? A64_CC_NE :
                                      ins->opcode == IR_LT ? A64_CC_LT :
@@ -829,7 +936,7 @@ static bool lower_module_arm64(const IRModule *mod, A64Buf *b, uint32_t *fn_lbls
                             else if (dt == IR_TY_I16) a64_sxth(b, A64_X9, A64_X9);
                             else if (dt == IR_TY_U16) a64_uxth(b, A64_X9, A64_X9);
                             else if (dt == IR_TY_I32) a64_sxtw(b, A64_X9, A64_X9);
-                            else if (dt == IR_TY_U32 || dt == IR_TY_CHAR) a64_uxtw(b, A64_X9, A64_X9);
+                            else if (dt == IR_TY_U32) a64_uxtw(b, A64_X9, A64_X9);
                             a64_store_op(b, A64_X9, &ins->dest, fn->local_count);
                         }
                         break;
@@ -859,7 +966,7 @@ static bool lower_module_arm64(const IRModule *mod, A64Buf *b, uint32_t *fn_lbls
                         } else if (dt == IR_TY_I32) {
                             a64_ldr_w_rr(b, A64_X9, A64_X9, A64_X10);
                             a64_sxtw(b, A64_X9, A64_X9);
-                        } else if (dt == IR_TY_U32 || dt == IR_TY_F32 || dt == IR_TY_CHAR) {
+                        } else if (dt == IR_TY_U32 || dt == IR_TY_F32) {
                             a64_ldr_w_rr(b, A64_X9, A64_X9, A64_X10);
                         } else {
                             a64_ldr_x_rr(b, A64_X9, A64_X9, A64_X10);
@@ -880,7 +987,7 @@ static bool lower_module_arm64(const IRModule *mod, A64Buf *b, uint32_t *fn_lbls
                             a64_strb_rr(b, A64_X11, A64_X9, A64_X10);
                         } else if (st == IR_TY_I16 || st == IR_TY_U16) {
                             a64_strh_rr(b, A64_X11, A64_X9, A64_X10);
-                        } else if (st == IR_TY_I32 || st == IR_TY_U32 || st == IR_TY_F32 || st == IR_TY_CHAR) {
+                        } else if (st == IR_TY_I32 || st == IR_TY_U32 || st == IR_TY_F32) {
                             a64_str_w_rr(b, A64_X11, A64_X9, A64_X10);
                         } else {
                             a64_str_x_rr(b, A64_X11, A64_X9, A64_X10);
@@ -1035,6 +1142,21 @@ static bool lower_module_arm64(const IRModule *mod, A64Buf *b, uint32_t *fn_lbls
                                 a64_load_fp_reg(b, A64_D0, A64_X9, &ins->src1, false, fn->local_count, ctx);
                                 emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_f64 : UINT32_MAX, "aksum_rt_print_f64");
                                 break;
+                            case IR_TY_U8:
+                                a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                                a64_uxtb(b, A64_X0, A64_X0);
+                                emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_u64 : UINT32_MAX, "aksum_rt_print_u64");
+                                break;
+                            case IR_TY_U16:
+                                a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                                a64_uxth(b, A64_X0, A64_X0);
+                                emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_u64 : UINT32_MAX, "aksum_rt_print_u64");
+                                break;
+                            case IR_TY_U32:
+                                a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                                a64_uxtw(b, A64_X0, A64_X0);
+                                emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_u64 : UINT32_MAX, "aksum_rt_print_u64");
+                                break;
                             case IR_TY_U64:
                                 a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
                                 emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_u64 : UINT32_MAX, "aksum_rt_print_u64");
@@ -1050,6 +1172,10 @@ static bool lower_module_arm64(const IRModule *mod, A64Buf *b, uint32_t *fn_lbls
                             case IR_TY_CHAR:
                                 a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
                                 emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_char : UINT32_MAX, "aksum_rt_print_char");
+                                break;
+                            case IR_TY_ARRAY:
+                                a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
+                                emit_rt_call(b, ctx, rt, rt ? rt->lbl_print_array : UINT32_MAX, "aksum_rt_print_array");
                                 break;
                             default:
                                 a64_load_op(b, A64_X0, &ins->src1, fn->local_count, ctx);
@@ -1082,6 +1208,8 @@ static bool lower_module_arm64(const IRModule *mod, A64Buf *b, uint32_t *fn_lbls
                         a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 2);
                         a64_ret(b);
                         break;
+                    case IR_PHI:
+                        break;
                 }
             }
         }
@@ -1092,7 +1220,24 @@ static bool lower_module_arm64(const IRModule *mod, A64Buf *b, uint32_t *fn_lbls
     return true;
 }
 
-static bool build_arm64_relocatable_obj(const IRModule *mod, const char *out_path, DiagList *diags) {
+static bool a64_obj_defines_sym(const ElfObj *obj, const char *name) {
+    for (size_t i = 1; i < obj->sym_count; i++) {
+        if (obj->syms[i].sec_index != AK_SHN_UNDEF && strcmp(obj->syms[i].name, name) == 0) return true;
+    }
+    return false;
+}
+
+static bool a64_obj_has_undef_prefix(const ElfObj *obj, const char *pfx) {
+    size_t pl = strlen(pfx);
+    for (size_t i = 1; i < obj->sym_count; i++) {
+        if (obj->syms[i].sec_index == AK_SHN_UNDEF && strncmp(obj->syms[i].name, pfx, pl) == 0) return true;
+    }
+    return false;
+}
+
+bool codegen_arm64_build_module_obj(const IRModule *mod, ElfObj *out_obj, bool freestanding, DiagList *diags) {
+    (void)freestanding;
+    if (!mod || !out_obj) return false;
     A64Buf b;
     a64_init(&b);
 
@@ -1124,28 +1269,27 @@ static bool build_arm64_relocatable_obj(const IRModule *mod, const char *out_pat
         return false;
     }
 
-    ElfObj obj;
-    elf_obj_init(&obj, out_path);
-    obj.machine = AK_EM_AARCH64;
+    elf_obj_init(out_obj, mod->source_file ? mod->source_file : "aksum_arm64_module.o");
+    out_obj->machine = AK_EM_AARCH64;
 
-    uint16_t sec_text = elf_obj_add_section(&obj, ".text", AK_SHT_PROGBITS,
+    uint16_t sec_text = elf_obj_add_section(out_obj, ".text", AK_SHT_PROGBITS,
                                             AK_SHF_ALLOC | AK_SHF_EXECINSTR, 16, b.code, b.len);
     uint16_t sec_ro = 0;
     if (ro_len > 0) {
-        sec_ro = elf_obj_add_section(&obj, ".rodata", AK_SHT_PROGBITS, AK_SHF_ALLOC, 8, ro_buf, ro_len);
+        sec_ro = elf_obj_add_section(out_obj, ".rodata", AK_SHT_PROGBITS, AK_SHF_ALLOC, 8, ro_buf, ro_len);
     } else {
         uint8_t dummy = 0;
-        sec_ro = elf_obj_add_section(&obj, ".rodata", AK_SHT_PROGBITS, AK_SHF_ALLOC, 1, &dummy, 0);
+        sec_ro = elf_obj_add_section(out_obj, ".rodata", AK_SHT_PROGBITS, AK_SHF_ALLOC, 1, &dummy, 0);
     }
 
-    uint32_t sym_ro = elf_obj_add_sym(&obj, ".rodata", AK_STB_LOCAL, AK_STT_SECTION, sec_ro, 0, 0);
+    uint32_t sym_ro = elf_obj_add_sym(out_obj, ".rodata", AK_STB_LOCAL, AK_STT_SECTION, sec_ro, 0, 0);
 
     for (size_t f = 0; f < mod->function_count; f++) {
         const IRFunction *fn = &mod->functions[f];
         const char *sname = fn->export_name ? fn->export_name : (fn->asm_name ? fn->asm_name : fn->name);
         uint64_t foff = b.labels[fn_lbls[f]];
         uint64_t fsize = (f + 1 < mod->function_count) ? (b.labels[fn_lbls[f + 1]] - foff) : (b.len - foff);
-        elf_obj_add_sym(&obj, sname, AK_STB_GLOBAL, AK_STT_FUNC, sec_text, foff, fsize);
+        elf_obj_add_sym(out_obj, sname, AK_STB_GLOBAL, AK_STT_FUNC, sec_text, foff, fsize);
     }
 
     for (size_t r = 0; r < relocs.count; r++) {
@@ -1154,24 +1298,123 @@ static bool build_arm64_relocatable_obj(const IRModule *mod, const char *out_pat
         if (strcmp(pr->sym_name, ".rodata") == 0) {
             sym_idx = sym_ro;
         } else {
-            int found = elf_obj_find_sym(&obj, pr->sym_name);
+            int found = elf_obj_find_sym(out_obj, pr->sym_name);
             if (found < 0) {
-                sym_idx = elf_obj_add_sym(&obj, pr->sym_name, AK_STB_GLOBAL, AK_STT_NOTYPE, AK_SHN_UNDEF, 0, 0);
+                sym_idx = elf_obj_add_sym(out_obj, pr->sym_name, AK_STB_GLOBAL, AK_STT_NOTYPE, AK_SHN_UNDEF, 0, 0);
             } else {
                 sym_idx = (uint32_t)found;
             }
         }
-        elf_obj_add_rela(&obj, sec_text, pr->offset, sym_idx, pr->type, pr->addend);
+        elf_obj_add_rela(out_obj, sec_text, pr->offset, sym_idx, pr->type, pr->addend);
     }
 
-    bool ok = elf_obj_write_rel(out_path, &obj, diags);
-    elf_obj_free(&obj);
     free(fn_lbls);
     free(str_offs);
     free(ro_buf);
     free(relocs.items);
     a64_free(&b);
-    return ok;
+    return true;
+}
+
+bool codegen_arm64_build_runtime_obj(ElfObj *out_obj, bool emit_start, DiagList *diags) {
+    if (!out_obj) return false;
+    A64Buf b;
+    a64_init(&b);
+
+    A64RtLabels rt = {0};
+    init_rt_labels(&b, &rt);
+    uint32_t lbl_start = a64_new_label(&b);
+    A64RelocList relocs = {0};
+
+    if (emit_start) {
+        a64_bind_label(&b, lbl_start);
+        add_reloc(&relocs, b.len, AK_R_AARCH64_CALL26, "aksum_entry", 0);
+        a64_emit32(&b, 0x94000000u); /* BL aksum_entry */
+        a64_mov_imm64(&b, A64_X8, 94); /* sys_exit_group */
+        a64_svc(&b, 0);
+    }
+
+    const char *s_true = "true";
+    const char *s_false = "false";
+    const char *s_null = "(null)";
+    size_t off_true = 0;
+    size_t off_false = strlen(s_true) + 1;
+    size_t off_null = off_false + strlen(s_false) + 1;
+    size_t ro_len = off_null + strlen(s_null) + 1;
+    uint8_t *ro_buf = (uint8_t *)ak_malloc(ro_len);
+    memcpy(ro_buf + off_true, s_true, strlen(s_true) + 1);
+    memcpy(ro_buf + off_false, s_false, strlen(s_false) + 1);
+    memcpy(ro_buf + off_null, s_null, strlen(s_null) + 1);
+
+    emit_embedded_arm64_runtime(&b, &rt, true, &relocs, off_true, off_false, off_null);
+
+    if (!a64_resolve_fixups(&b)) {
+        free(ro_buf); free(relocs.items); a64_free(&b);
+        diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0, "Failed to resolve AArch64 runtime relocations");
+        return false;
+    }
+
+    elf_obj_init(out_obj, "aksum_arm64_rt.o");
+    out_obj->machine = AK_EM_AARCH64;
+    uint16_t sec_text = elf_obj_add_section(out_obj, ".text", AK_SHT_PROGBITS,
+                                            AK_SHF_ALLOC | AK_SHF_EXECINSTR, 16, b.code, b.len);
+    uint16_t sec_ro = elf_obj_add_section(out_obj, ".rodata", AK_SHT_PROGBITS,
+                                          AK_SHF_ALLOC, 8, ro_buf, ro_len);
+    uint32_t sym_ro = elf_obj_add_sym(out_obj, ".rodata", AK_STB_LOCAL, AK_STT_SECTION, sec_ro, 0, 0);
+
+    if (emit_start) {
+        elf_obj_add_sym(out_obj, "_start", AK_STB_GLOBAL, AK_STT_FUNC, sec_text, b.labels[lbl_start], 16);
+    }
+
+    const struct { const char *name; uint32_t lbl; } rt_syms[] = {
+        {"aksum_rt_alloc", rt.lbl_alloc},
+        {"__ak_alloc", rt.lbl_alloc},
+        {"aksum_rt_print_str", rt.lbl_print_str},
+        {"aksum_rt_print_nl", rt.lbl_print_nl},
+        {"aksum_rt_print_space", rt.lbl_print_space},
+        {"aksum_rt_print_char", rt.lbl_print_char},
+        {"aksum_rt_print_bool", rt.lbl_print_bool},
+        {"aksum_rt_print_u64", rt.lbl_print_u64},
+        {"aksum_rt_print_i64", rt.lbl_print_i64},
+        {"aksum_rt_print_f64", rt.lbl_print_f64},
+        {"aksum_rt_str_len", rt.lbl_str_len},
+        {"aksum_rt_str_concat", rt.lbl_str_concat},
+        {"aksum_rt_str_eq", rt.lbl_str_eq},
+        {"aksum_rt_array_new", rt.lbl_array_new},
+        {"aksum_rt_array_push", rt.lbl_array_push},
+        {"aksum_rt_array_get", rt.lbl_array_get},
+        {"aksum_rt_array_set", rt.lbl_array_set},
+        {"aksum_rt_print_array", rt.lbl_print_array},
+        {"aksum_rt_struct_new", rt.lbl_struct_new},
+        {"aksum_rt_struct_get", rt.lbl_struct_get},
+        {"aksum_rt_struct_set", rt.lbl_struct_set},
+        {"aksum_rt_syscall6", rt.lbl_syscall6}
+    };
+    for (size_t i = 0; i < sizeof(rt_syms) / sizeof(rt_syms[0]); i++) {
+        elf_obj_add_sym(out_obj, rt_syms[i].name, AK_STB_GLOBAL, AK_STT_FUNC, sec_text,
+                        b.labels[rt_syms[i].lbl], 8);
+    }
+
+    for (size_t r = 0; r < relocs.count; r++) {
+        const A64PendingReloc *pr = &relocs.items[r];
+        uint32_t sym_idx = 0;
+        if (strcmp(pr->sym_name, ".rodata") == 0) {
+            sym_idx = sym_ro;
+        } else {
+            int found = elf_obj_find_sym(out_obj, pr->sym_name);
+            if (found < 0) {
+                sym_idx = elf_obj_add_sym(out_obj, pr->sym_name, AK_STB_GLOBAL, AK_STT_NOTYPE, AK_SHN_UNDEF, 0, 0);
+            } else {
+                sym_idx = (uint32_t)found;
+            }
+        }
+        elf_obj_add_rela(out_obj, sec_text, pr->offset, sym_idx, pr->type, pr->addend);
+    }
+
+    free(ro_buf);
+    free(relocs.items);
+    a64_free(&b);
+    return true;
 }
 
 bool codegen_arm64_build_with_opts(const IRModule *mod, const char *out_path,
@@ -1179,17 +1422,107 @@ bool codegen_arm64_build_with_opts(const IRModule *mod, const char *out_path,
     if (!mod || !out_path) return false;
     if (!ir_verify(mod, diags)) return false;
 
-    if (opts && (opts->emit_shared || opts->emit_static_lib)) {
-        diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0,
-                 "Native AArch64 ELF backend currently supports executables and -c relocatable objects (.o); use -c or --target x86_64-linux for shared/static libraries");
-        return false;
+    CodegenBuildOpts dflt = {0};
+    if (!opts) opts = &dflt;
+
+    if (opts->emit_obj || opts->emit_static_lib || opts->emit_shared ||
+        opts->extra_input_count > 0 || opts->shared_lib_count > 0 ||
+        mod->extern_fn_count > 0 || opts->freestanding) {
+        ElfObj mod_obj;
+        if (!codegen_arm64_build_module_obj(mod, &mod_obj, opts->freestanding, diags)) {
+            return false;
+        }
+        if (opts->emit_obj) {
+            bool ok = elf_obj_write_rel(out_path, &mod_obj, diags);
+            elf_obj_free(&mod_obj);
+            return ok;
+        }
+        if (opts->emit_static_lib) {
+            char tmp_dir[256] = {0};
+            if (!toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), diags)) {
+                elf_obj_free(&mod_obj);
+                return false;
+            }
+            char tmp_o[300];
+            snprintf(tmp_o, sizeof(tmp_o), "%s/module.o", tmp_dir);
+            bool ok = elf_obj_write_rel(tmp_o, &mod_obj, diags);
+            if (ok) {
+                const char *paths[1] = {tmp_o};
+                ok = elf_ar_write(out_path, paths, 1, diags);
+            }
+            const char *cleanup[1] = {tmp_o};
+            toolchain_cleanup_temp_dir(tmp_dir, cleanup, 1);
+            elf_obj_free(&mod_obj);
+            return ok;
+        }
+
+        bool need_rt = false;
+        bool include_start = false;
+        if (!opts->freestanding) {
+            if (opts->emit_shared) {
+                need_rt = a64_obj_has_undef_prefix(&mod_obj, "aksum_rt_");
+                include_start = false;
+            } else {
+                include_start = !a64_obj_defines_sym(&mod_obj, "_start");
+                need_rt = include_start || a64_obj_has_undef_prefix(&mod_obj, "aksum_rt_");
+            }
+        } else {
+            need_rt = a64_obj_has_undef_prefix(&mod_obj, "aksum_rt_");
+            include_start = false;
+        }
+
+        ElfObj rt_obj;
+        bool has_rt = false;
+        if (need_rt) {
+            if (!codegen_arm64_build_runtime_obj(&rt_obj, include_start, diags)) {
+                elf_obj_free(&mod_obj);
+                return false;
+            }
+            has_rt = true;
+        }
+
+        const ElfObj *mem_objs[2];
+        size_t mem_cnt = 0;
+        mem_objs[mem_cnt++] = &mod_obj;
+        if (has_rt) mem_objs[mem_cnt++] = &rt_obj;
+
+        const char *auto_libs[4];
+        size_t auto_lib_cnt = 0;
+        const char *const *libs = opts->shared_libs;
+        size_t lib_cnt = opts->shared_lib_count;
+        bool auto_dyn_c = (mod->extern_fn_count > 0 && opts->extra_input_count == 0 &&
+                           opts->shared_lib_count == 0 && !opts->freestanding);
+        bool use_dynamic = (opts->shared_lib_count > 0 || auto_dyn_c);
+        if (auto_dyn_c) {
+            auto_libs[auto_lib_cnt++] = "c";
+            auto_libs[auto_lib_cnt++] = "m";
+            libs = auto_libs;
+            lib_cnt = auto_lib_cnt;
+        }
+
+        LinkConfig lcfg = {0};
+        lcfg.mem_objs = mem_objs;
+        lcfg.mem_obj_count = mem_cnt;
+        lcfg.input_paths = opts->extra_inputs;
+        lcfg.input_path_count = opts->extra_input_count;
+        lcfg.shared_libs = libs;
+        lcfg.shared_lib_count = lib_cnt;
+        lcfg.lib_dirs = opts->lib_dirs;
+        lcfg.lib_dir_count = opts->lib_dir_count;
+        lcfg.output_path = out_path;
+        lcfg.entry_symbol = "_start";
+        lcfg.soname = opts->soname;
+        lcfg.machine = AK_EM_AARCH64;
+        lcfg.kind = opts->emit_shared ? LINK_SHARED_LIB
+                    : (use_dynamic ? LINK_EXEC_DYNAMIC : LINK_EXEC_STATIC);
+
+        bool ok = aksum_link(&lcfg, diags);
+        if (has_rt) elf_obj_free(&rt_obj);
+        elf_obj_free(&mod_obj);
+        return ok;
     }
 
-    if (opts && opts->emit_obj) {
-        return build_arm64_relocatable_obj(mod, out_path, diags);
-    }
-
-    bool freestanding = opts ? opts->freestanding : false;
+    bool freestanding = false;
     A64Buf b;
     a64_init(&b);
 

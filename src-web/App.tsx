@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowDownToLine,
+  ArrowUpFromLine,
   BookOpen,
+  Bug,
   CheckCircle2,
   Code2,
   Copy,
@@ -14,6 +17,8 @@ import {
   Save,
   Search,
   Sparkles,
+  Square,
+  StepForward,
   Terminal,
   Wand2,
   X,
@@ -24,6 +29,7 @@ import { TargetArch, TokenType } from './compiler/types';
 import { AstInspector } from './components/AstInspector';
 import { WorkspaceSidebar } from './components/WorkspaceSidebar';
 import {
+  DapSessionState,
   LspCompletionItem,
   LspDiagnostic,
   LspLocation,
@@ -31,10 +37,11 @@ import {
   OpenTab,
   PkgInfo,
   RunBuildResponse,
+  TerminalEntry,
   TreeNode,
 } from './types/ide';
 
-type BottomTab = 'terminal' | 'problems' | 'ir_llvm' | 'browser_ast';
+type BottomTab = 'terminal' | 'problems' | 'debug' | 'shell' | 'ir_llvm' | 'browser_ast';
 
 const GEEZ_QUICK_KEYS = [
   { label: 'ተግባር', hint: 'func', insert: 'ተግባር ' },
@@ -142,6 +149,16 @@ export default function App() {
   const [renameOpen, setRenameOpen] = useState<boolean>(false);
   const [renameNewName, setRenameNewName] = useState<string>('');
   const [browserViewMode, setBrowserViewMode] = useState<'ast' | 'tokens' | 'asm'>('ast');
+
+  const [breakpointsByFile, setBreakpointsByFile] = useState<Record<string, number[]>>({});
+  const [debugSessionId, setDebugSessionId] = useState<string | null>(null);
+  const [debugState, setDebugState] = useState<DapSessionState | null>(null);
+  const [debugError, setDebugError] = useState<string>('');
+  const [evalExpr, setEvalExpr] = useState<string>('');
+  const [evalOut, setEvalOut] = useState<string>('');
+
+  const [shellInput, setShellInput] = useState<string>('aksum version');
+  const [shellHistory, setShellHistory] = useState<TerminalEntry[]>([]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
@@ -415,6 +432,176 @@ export default function App() {
         stderr: data.stderr || data.error || '',
       });
       setBottomTab('terminal');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const activeBreakpoints = useMemo(
+    () => (activePath ? breakpointsByFile[activePath] ?? [] : []),
+    [breakpointsByFile, activePath],
+  );
+
+  const toggleBreakpoint = async (line1: number) => {
+    if (!activePath) return;
+    const prev = breakpointsByFile[activePath] ?? [];
+    const next = prev.includes(line1)
+      ? prev.filter((l) => l !== line1)
+      : [...prev, line1].sort((a, b) => a - b);
+    setBreakpointsByFile((m) => ({ ...m, [activePath]: next }));
+    if (debugSessionId) {
+      await fetch('/api/debug/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: debugSessionId,
+          action: 'setBreakpoints',
+          breakpoints: next,
+        }),
+      });
+    }
+  };
+
+  const handleDebugStart = async () => {
+    if (!activePath || !activePath.endsWith('.ak')) return;
+    setBusyAction('debug');
+    setDebugError('');
+    setEvalOut('');
+    try {
+      await saveDirtyTabs();
+      if (debugSessionId) {
+        await fetch('/api/debug/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: debugSessionId, action: 'stop' }),
+        });
+      }
+      const res = await fetch('/api/debug/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: activePath,
+          breakpoints: activeBreakpoints,
+          stopOnEntry: activeBreakpoints.length === 0,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok: boolean;
+        sessionId?: string;
+        state?: DapSessionState;
+        error?: string;
+      };
+      if (!data.ok || !data.sessionId || !data.state) {
+        setDebugError(data.error || 'Failed to launch debugger');
+        setDebugSessionId(null);
+        setDebugState(null);
+      } else {
+        setDebugSessionId(data.sessionId);
+        setDebugState(data.state);
+      }
+      setBottomTab('debug');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDebugCommand = async (action: 'continue' | 'next' | 'stepIn' | 'stepOut' | 'stop') => {
+    if (!debugSessionId) return;
+    setBusyAction('debug_step');
+    setDebugError('');
+    try {
+      const res = await fetch('/api/debug/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: debugSessionId, action }),
+      });
+      const data = (await res.json()) as {
+        ok: boolean;
+        state?: DapSessionState;
+        stopped?: boolean;
+        error?: string;
+      };
+      if (action === 'stop') {
+        setDebugSessionId(null);
+        setDebugState(null);
+        return;
+      }
+      if (!data.ok || !data.state) {
+        setDebugError(data.error || 'Debug command failed');
+      } else {
+        setDebugState(data.state);
+        if (data.state.status === 'terminated') {
+          setDebugSessionId(null);
+        }
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDebugEvaluate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!debugSessionId || !evalExpr.trim()) return;
+    const res = await fetch('/api/debug/command', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: debugSessionId,
+        action: 'evaluate',
+        expression: evalExpr.trim(),
+      }),
+    });
+    const data = (await res.json()) as {
+      ok: boolean;
+      evalResult?: { result: string; type?: string };
+      error?: string;
+    };
+    if (data.ok && data.evalResult) {
+      setEvalOut(`${evalExpr.trim()} => ${data.evalResult.result}`);
+    } else {
+      setEvalOut(`Error: ${data.error || 'Expression could not be evaluated'}`);
+    }
+  };
+
+  const handlePkgAction = async (payload: {
+    action: 'install' | 'add';
+    name?: string;
+    version?: string;
+    localPath?: string;
+  }): Promise<string> => {
+    const res = await fetch('/api/pkg/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: activePath, ...payload }),
+    });
+    const data = (await res.json()) as RunBuildResponse;
+    return (data.stdout || data.stderr || data.error || (data.ok ? 'Done' : 'Failed')).trim();
+  };
+
+  const handleRunShell = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cmd = shellInput.trim();
+    if (!cmd) return;
+    setBusyAction('shell');
+    try {
+      const res = await fetch('/api/terminal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: cmd, path: activePath || undefined }),
+      });
+      const data = (await res.json()) as RunBuildResponse;
+      setShellHistory((prev) => [
+        ...prev.slice(-24),
+        {
+          id: Date.now(),
+          command: cmd,
+          ok: data.ok,
+          stdout: data.stdout ?? '',
+          stderr: data.stderr || data.error || '',
+          durationMs: data.durationMs,
+        },
+      ]);
+      setShellInput('');
     } finally {
       setBusyAction(null);
     }
@@ -870,7 +1057,7 @@ export default function App() {
             type="button"
             onClick={() => void handleRunNative()}
             disabled={!activePath || busyAction !== null}
-            className="flex items-center gap-1 px-3 py-1 rounded text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white"
+            className="flex items-center gap-1 px-3 py-1 rounded text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white whitespace-nowrap shrink-0"
           >
             <Play className="w-3.5 h-3.5 fill-current" />
             {busyAction === 'run' ? 'Running...' : 'Run'}
@@ -878,9 +1065,19 @@ export default function App() {
 
           <button
             type="button"
+            onClick={() => void handleDebugStart()}
+            disabled={!activePath.endsWith('.ak') || busyAction !== null}
+            className="flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium bg-cyan-700 hover:bg-cyan-600 disabled:opacity-50 text-white whitespace-nowrap shrink-0"
+          >
+            <Bug className="w-3.5 h-3.5" />
+            Debug
+          </button>
+
+          <button
+            type="button"
             onClick={() => void handleBuildNative()}
             disabled={!activePath || busyAction !== null}
-            className="flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white"
+            className="flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white whitespace-nowrap shrink-0"
           >
             <Hammer className="w-3.5 h-3.5" />
             {busyAction === 'build' ? 'Building...' : 'Build'}
@@ -890,7 +1087,7 @@ export default function App() {
             type="button"
             onClick={() => void handleTestNative()}
             disabled={!activePath || busyAction !== null}
-            className="flex items-center gap-1 px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-cyan-300 border border-slate-700"
+            className="flex items-center gap-1 px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-cyan-300 border border-slate-700 whitespace-nowrap shrink-0"
           >
             <FlaskConical className="w-3.5 h-3.5" />
             Test
@@ -900,7 +1097,7 @@ export default function App() {
             type="button"
             onClick={() => void handleFormatNative()}
             disabled={!activePath || busyAction !== null}
-            className="flex items-center gap-1 px-2 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700"
+            className="flex items-center gap-1 px-2 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 whitespace-nowrap shrink-0"
           >
             <Wand2 className="w-3.5 h-3.5" />
             Fmt
@@ -910,7 +1107,7 @@ export default function App() {
             type="button"
             onClick={() => void handleLintNative()}
             disabled={!activePath || busyAction !== null}
-            className="flex items-center gap-1 px-2 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700"
+            className="flex items-center gap-1 px-2 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 whitespace-nowrap shrink-0"
           >
             <Sparkles className="w-3.5 h-3.5" />
             Lint
@@ -920,7 +1117,7 @@ export default function App() {
             type="button"
             onClick={() => setShowGeezBar((v) => !v)}
             title="Toggle Ge'ez keyword palette"
-            className={`flex items-center gap-1 px-2 py-1 rounded text-xs border ${
+            className={`flex items-center gap-1 px-2 py-1 rounded text-xs border whitespace-nowrap shrink-0 ${
               showGeezBar
                 ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
                 : 'bg-slate-800 border-slate-700 text-slate-400'
@@ -940,12 +1137,13 @@ export default function App() {
           dirtyPaths={dirtyPaths}
           symbols={symbols}
           pkgInfo={pkgInfo}
-          onSelectFile={(p) => void openFile(p)}
+          onSelectFile={(p, pos) => void openFile(p, pos)}
           onCreateFile={handleCreateFile}
           onDeletePath={handleDeletePath}
           onRefreshTree={() => void loadFilesTree()}
           onJumpToLine={jumpToEditorLine}
           onRefreshPkg={() => void refreshPkg()}
+          onPkgAction={handlePkgAction}
         />
 
         {/* Center Editor + Bottom Output */}
@@ -1099,31 +1297,39 @@ export default function App() {
           <div className="relative flex-1 flex min-h-0 bg-[#0B0F19]">
             <div
               ref={gutterRef}
-              aria-hidden="true"
-              className="w-12 py-3 px-1.5 text-right text-xs font-mono leading-6 select-none bg-[#0D1322] border-r border-slate-800/90 overflow-hidden shrink-0"
+              className="w-14 py-3 px-1.5 text-right text-xs font-mono tabular-nums leading-6 select-none bg-[#0D1322] border-r border-slate-800/90 overflow-hidden shrink-0"
             >
               {lineNumbers.map((ln) => {
                 const sev = diagByLine.get(ln);
+                const hasBp = activeBreakpoints.includes(ln);
+                const isExecLine = debugState?.status === 'stopped' && debugState.frames[0]?.line === ln;
                 return (
-                  <div
+                  <button
                     key={ln}
-                    className={`flex items-center justify-end gap-1 ${
-                      sev === 1
-                        ? 'text-rose-400 font-semibold'
-                        : sev === 2
-                          ? 'text-amber-400'
-                          : 'text-slate-600'
+                    type="button"
+                    onClick={() => void toggleBreakpoint(ln)}
+                    title="Click to toggle DAP breakpoint"
+                    className={`w-full flex items-center justify-end gap-1 rounded px-1 ${
+                      isExecLine
+                        ? 'bg-amber-500/20 text-amber-300 font-semibold'
+                        : sev === 1
+                          ? 'text-rose-400 font-semibold'
+                          : sev === 2
+                            ? 'text-amber-400'
+                            : 'text-slate-600 hover:text-slate-300'
                     }`}
                   >
-                    {sev && (
+                    {hasBp ? (
+                      <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
+                    ) : sev ? (
                       <span
-                        className={`w-1.5 h-1.5 rounded-sm ${
+                        className={`w-1.5 h-1.5 rounded-sm shrink-0 ${
                           sev === 1 ? 'bg-rose-500' : 'bg-amber-400'
                         }`}
                       />
-                    )}
+                    ) : null}
                     <span>{ln}</span>
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -1211,12 +1417,12 @@ export default function App() {
 
           {/* Bottom Output Workbench */}
           <div className="h-64 shrink-0 border-t border-slate-800 bg-[#111827] flex flex-col min-h-0">
-            <div className="flex items-center justify-between border-b border-slate-800 bg-[#0F172A] px-2">
+            <div className="flex items-center justify-between border-b border-slate-800 bg-[#0F172A] px-2 overflow-x-auto">
               <div className="flex items-center">
                 <button
                   type="button"
                   onClick={() => setBottomTab('terminal')}
-                  className={`flex items-center gap-1.5 px-3 py-2 text-xs border-b-2 transition ${
+                  className={`flex items-center gap-1.5 px-3 py-2 text-xs border-b-2 transition whitespace-nowrap shrink-0 ${
                     bottomTab === 'terminal'
                       ? 'border-amber-500 text-white font-medium'
                       : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -1228,7 +1434,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setBottomTab('problems')}
-                  className={`flex items-center gap-1.5 px-3 py-2 text-xs border-b-2 transition ${
+                  className={`flex items-center gap-1.5 px-3 py-2 text-xs border-b-2 transition whitespace-nowrap shrink-0 ${
                     bottomTab === 'problems'
                       ? 'border-amber-500 text-white font-medium'
                       : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -1239,8 +1445,32 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setBottomTab('debug')}
+                  className={`flex items-center gap-1.5 px-3 py-2 text-xs border-b-2 transition whitespace-nowrap shrink-0 ${
+                    bottomTab === 'debug'
+                      ? 'border-amber-500 text-white font-medium'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Bug className="w-3.5 h-3.5" />
+                  Debug{debugSessionId ? ' (Active)' : ''}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBottomTab('shell')}
+                  className={`flex items-center gap-1.5 px-3 py-2 text-xs border-b-2 transition whitespace-nowrap shrink-0 ${
+                    bottomTab === 'shell'
+                      ? 'border-amber-500 text-white font-medium'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Terminal className="w-3.5 h-3.5" />
+                  Console
+                </button>
+                <button
+                  type="button"
                   onClick={() => setBottomTab('ir_llvm')}
-                  className={`flex items-center gap-1.5 px-3 py-2 text-xs border-b-2 transition ${
+                  className={`flex items-center gap-1.5 px-3 py-2 text-xs border-b-2 transition whitespace-nowrap shrink-0 ${
                     bottomTab === 'ir_llvm'
                       ? 'border-amber-500 text-white font-medium'
                       : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -1252,7 +1482,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setBottomTab('browser_ast')}
-                  className={`flex items-center gap-1.5 px-3 py-2 text-xs border-b-2 transition ${
+                  className={`flex items-center gap-1.5 px-3 py-2 text-xs border-b-2 transition whitespace-nowrap shrink-0 ${
                     bottomTab === 'browser_ast'
                       ? 'border-amber-500 text-white font-medium'
                       : 'border-transparent text-slate-400 hover:text-slate-200'
@@ -1331,6 +1561,185 @@ export default function App() {
                       );
                     })
                   )}
+                </div>
+              )}
+
+              {bottomTab === 'debug' && (
+                <div className="space-y-3 h-full flex flex-col">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800 shrink-0">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleDebugCommand('continue')}
+                        disabled={!debugSessionId || busyAction !== null}
+                        className="flex items-center gap-1 px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white text-[11px] whitespace-nowrap shrink-0"
+                      >
+                        <Play className="w-3 h-3" />
+                        Continue
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDebugCommand('next')}
+                        disabled={!debugSessionId || busyAction !== null}
+                        className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-[11px] whitespace-nowrap shrink-0"
+                      >
+                        <StepForward className="w-3 h-3" />
+                        Step Over
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDebugCommand('stepIn')}
+                        disabled={!debugSessionId || busyAction !== null}
+                        className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-[11px] whitespace-nowrap shrink-0"
+                      >
+                        <ArrowDownToLine className="w-3 h-3" />
+                        Step In
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDebugCommand('stepOut')}
+                        disabled={!debugSessionId || busyAction !== null}
+                        className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-[11px] whitespace-nowrap shrink-0"
+                      >
+                        <ArrowUpFromLine className="w-3 h-3" />
+                        Step Out
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDebugCommand('stop')}
+                        disabled={!debugSessionId || busyAction !== null}
+                        className="flex items-center gap-1 px-2 py-1 rounded bg-rose-800 hover:bg-rose-700 disabled:opacity-40 text-white text-[11px] whitespace-nowrap shrink-0"
+                      >
+                        <Square className="w-3 h-3" />
+                        Stop
+                      </button>
+                    </div>
+                    <div className="text-[11px] text-slate-400 font-mono tabular-nums">
+                      Breakpoints ({activeBreakpoints.length}): {activeBreakpoints.join(', ') || 'none'}
+                      {debugState && ` · ${debugState.status}${debugState.reason ? ` (${debugState.reason})` : ''}`}
+                      {typeof debugState?.exitCode === 'number' && ` · exit ${debugState.exitCode}`}
+                    </div>
+                  </div>
+
+                  {debugError && (
+                    <div className="text-rose-300 bg-rose-950/30 border border-rose-900/50 rounded p-2">
+                      {debugError}
+                    </div>
+                  )}
+
+                  {!debugState ? (
+                    <div className="text-slate-400">
+                      Click line numbers in the editor gutter to set breakpoints, then click Debug in the top toolbar.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 flex-1 min-h-0">
+                      <div className="bg-[#0B0F19] border border-slate-800 rounded p-2 overflow-auto">
+                        <div className="text-[11px] text-slate-400 mb-1.5 font-sans font-medium">
+                          Call Stack ({debugState.frames.length})
+                        </div>
+                        {debugState.frames.length === 0 ? (
+                          <div className="text-slate-500">No active frames.</div>
+                        ) : (
+                          debugState.frames.map((fr) => (
+                            <button
+                              key={fr.id}
+                              type="button"
+                              onClick={() => fr.line > 0 && jumpToEditorLine(fr.line - 1, Math.max(0, fr.column - 1))}
+                              className="w-full text-left px-2 py-1 rounded hover:bg-slate-800/70 flex items-center justify-between gap-2 tabular-nums"
+                            >
+                              <span className="text-cyan-300 truncate">{fr.name}</span>
+                              <span className="text-slate-400 shrink-0">ln {fr.line}</span>
+                            </button>
+                          ))
+                        )}
+                      </div>
+
+                      <div className="bg-[#0B0F19] border border-slate-800 rounded p-2 overflow-auto">
+                        <div className="text-[11px] text-slate-400 mb-1.5 font-sans font-medium">
+                          Locals & Registers
+                        </div>
+                        {debugState.locals.map((v, i) => (
+                          <div key={`loc-${i}`} className="flex justify-between gap-2 py-0.5 border-b border-slate-800/50 tabular-nums">
+                            <span className="text-amber-300">{v.name}</span>
+                            <span className="text-slate-200 truncate">{v.value}</span>
+                          </div>
+                        ))}
+                        {debugState.registers.slice(0, 6).map((r, i) => (
+                          <div key={`reg-${i}`} className="flex justify-between gap-2 py-0.5 text-slate-400 tabular-nums">
+                            <span>${r.name}</span>
+                            <span className="text-slate-300 truncate">{r.value}</span>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="bg-[#0B0F19] border border-slate-800 rounded p-2 flex flex-col min-h-0">
+                        <div className="text-[11px] text-slate-400 mb-1.5 font-sans font-medium">
+                          Evaluate & Target Output
+                        </div>
+                        <form onSubmit={(e) => void handleDebugEvaluate(e)} className="flex gap-1 mb-2">
+                          <input
+                            type="text"
+                            value={evalExpr}
+                            onChange={(e) => setEvalExpr(e.target.value)}
+                            placeholder="a + b or $rip"
+                            className="flex-1 min-w-0 px-2 py-1 text-[11px] bg-[#111827] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-amber-500"
+                          />
+                          <button
+                            type="submit"
+                            disabled={!debugSessionId}
+                            className="px-2 py-1 text-[11px] bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white rounded shrink-0"
+                          >
+                            Eval
+                          </button>
+                        </form>
+                        {evalOut && <div className="text-cyan-300 mb-1.5">{evalOut}</div>}
+                        <pre className="flex-1 overflow-auto text-emerald-300 whitespace-pre-wrap">
+                          {debugState.output || '(No target output captured yet)'}
+                        </pre>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {bottomTab === 'shell' && (
+                <div className="flex flex-col h-full gap-2">
+                  <div className="flex-1 overflow-auto space-y-2">
+                    {shellHistory.length === 0 ? (
+                      <div className="text-slate-400">
+                        Workspace toolchain shell. Run commands such as: aksum version, aksum check, aksum test, ls, cat, help
+                      </div>
+                    ) : (
+                      shellHistory.map((item) => (
+                        <div key={item.id} className="bg-[#0B0F19] border border-slate-800 rounded p-2">
+                          <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1">
+                            <span className="text-amber-300">$ {item.command}</span>
+                            {typeof item.durationMs === 'number' && (
+                              <span className="tabular-nums">{item.durationMs}ms</span>
+                            )}
+                          </div>
+                          {item.stdout && <pre className="text-emerald-300 whitespace-pre-wrap">{item.stdout}</pre>}
+                          {item.stderr && <pre className="text-rose-300 whitespace-pre-wrap">{item.stderr}</pre>}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                  <form onSubmit={(e) => void handleRunShell(e)} className="flex gap-2 shrink-0">
+                    <input
+                      type="text"
+                      value={shellInput}
+                      onChange={(e) => setShellInput(e.target.value)}
+                      placeholder="aksum test | aksum check src/main.ak | ls | help"
+                      className="flex-1 px-2.5 py-1.5 bg-[#0B0F19] border border-slate-700 rounded text-xs text-slate-100 focus:outline-none focus:border-amber-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={busyAction !== null}
+                      className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white rounded text-xs font-medium whitespace-nowrap shrink-0"
+                    >
+                      Execute
+                    </button>
+                  </form>
                 </div>
               )}
 

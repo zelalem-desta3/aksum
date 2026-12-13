@@ -54,6 +54,7 @@ typedef struct {
 
 typedef enum {
     IR_MOV = 0,
+    IR_PHI,
     IR_ADD,
     IR_SUB,
     IR_MUL,
@@ -117,10 +118,17 @@ typedef enum {
 } IROpcode;
 
 typedef struct {
+    size_t pred_bb;
+    IROperand value;
+} IRPhiIncoming;
+
+typedef struct {
     IROpcode opcode;
     IROperand dest;
     IROperand src1;
     IROperand src2;
+    IRPhiIncoming *phi_args;
+    size_t phi_count;
     char *call_target;
     int call_argc;
     bool is_c_abi;
@@ -158,6 +166,7 @@ typedef struct {
     IRBasicBlock *blocks;
     size_t block_count;
     size_t block_cap;
+    bool in_ssa;
 } IRFunction;
 
 typedef struct {
@@ -169,6 +178,7 @@ typedef struct {
 } IRExternFn;
 
 typedef struct {
+    char *source_file;
     char **strings;
     size_t string_count;
     size_t string_cap;
@@ -187,8 +197,11 @@ void ir_module_dump(const IRModule *mod);
 bool ir_verify(const IRModule *mod, DiagList *diags);
 void ir_rebuild_cfg(IRFunction *fn);
 void ir_module_rebuild_cfg(IRModule *mod);
+void ir_construct_ssa(IRModule *mod);
+void ir_destruct_ssa(IRModule *mod);
 void ir_optimize(IRModule *mod, bool constant_folding, bool dce);
 void ir_optimize_level(IRModule *mod, int opt_level, bool opt_size);
+void ir_optimize_ssa(IRModule *mod, int opt_level, bool opt_size, bool keep_ssa);
 
 char *ir_mangle_func_name(const char *name);
 

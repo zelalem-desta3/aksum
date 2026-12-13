@@ -439,7 +439,27 @@ static const char *dap_ir_type_name(uint32_t type_id) {
     }
 }
 
-static void dap_format_var_val(uint32_t type_id, long raw, char *out, size_t cap) {
+static bool dap_read_cstr(pid_t pid, uint64_t addr, char *out, size_t cap) {
+    if (!out || cap < 4 || addr < 0x1000ULL) return false;
+    size_t pos = 0;
+    while (pos + 1 < cap) {
+        errno = 0;
+        long w = ptrace(PTRACE_PEEKDATA, pid, (void *)(uintptr_t)(addr + pos), NULL);
+        if (errno != 0) return pos > 0;
+        const unsigned char *bytes = (const unsigned char *)&w;
+        for (size_t i = 0; i < sizeof(long) && pos + 1 < cap; i++) {
+            if (bytes[i] == '\0') {
+                out[pos] = '\0';
+                return true;
+            }
+            out[pos++] = (bytes[i] >= 0x20 || (bytes[i] & 0x80u) != 0) ? (char)bytes[i] : ' ';
+        }
+    }
+    out[pos] = '\0';
+    return true;
+}
+
+static void dap_format_var_val(pid_t pid, uint32_t type_id, long raw, char *out, size_t cap) {
     uint8_t vt = (uint8_t)((type_id >> 16) & 0xFFu);
     if (vt == 10) {
         double d = 0.0;
@@ -453,6 +473,13 @@ static void dap_format_var_val(uint32_t type_id, long raw, char *out, size_t cap
         snprintf(out, cap, "%.7g", (double)f);
     } else if (vt == 11) {
         snprintf(out, cap, "%s", raw != 0 ? "true" : "false");
+    } else if (vt == 13 && pid > 0) {
+        char preview[80];
+        if (raw != 0 && dap_read_cstr(pid, (uint64_t)raw, preview, sizeof(preview))) {
+            snprintf(out, cap, "\"%s\"", preview);
+        } else {
+            snprintf(out, cap, "0x%llx", (unsigned long long)(uint64_t)raw);
+        }
     } else {
         snprintf(out, cap, "%ld", raw);
     }
@@ -492,6 +519,23 @@ static bool dap_resolve_expr(pid_t pid, const DapDbgInfo *dbg, const struct user
     if (endptr && *endptr == '\0') {
         *out_val = imm;
         return true;
+    }
+
+    /* Simple infix integer expressions (e.g. a + b, a - 1, a * 2) */
+    for (size_t i = 1; i + 1 < len; i++) {
+        char op = buf[i];
+        if (op == '+' || op == '-' || op == '*') {
+            char lhs[128], rhs[128];
+            memcpy(lhs, buf, i);
+            lhs[i] = '\0';
+            snprintf(rhs, sizeof(rhs), "%s", buf + i + 1);
+            long lv = 0, rv = 0;
+            if (dap_resolve_expr(pid, dbg, regs, lhs, &lv, NULL) &&
+                dap_resolve_expr(pid, dbg, regs, rhs, &rv, NULL)) {
+                *out_val = (op == '+') ? (lv + rv) : ((op == '-') ? (lv - rv) : (lv * rv));
+                return true;
+            }
+        }
     }
 
     const DapLineRec *lr = dap_find_line(dbg, regs->rip);
@@ -741,6 +785,129 @@ static void dap_step_out_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, siz
     dap_continue_child(pid, dbg, bps, bp_cnt, alive, true, break_on_exc);
 }
 
+static void dap_step_line(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, size_t bp_cnt,
+                          bool *alive, bool step_over, bool break_on_exc) {
+    if (!*alive) return;
+    struct user_regs_struct start_regs;
+    if (ptrace(PTRACE_GETREGS, pid, NULL, &start_regs) != 0) return;
+    const DapLineRec *start_lr = dap_find_line(dbg, start_regs.rip);
+    uint64_t start_rbp = start_regs.rbp;
+
+    for (int step_i = 0; step_i < 2048; step_i++) {
+        struct user_regs_struct regs;
+        if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) != 0) break;
+
+        /* Step off active BP at current RIP if present */
+        bool stepped = false;
+        int st = 0;
+        for (size_t i = 0; i < bp_cnt; i++) {
+            if (bps[i].enabled && bps[i].addr == regs.rip) {
+                dap_step_past_bp(pid, &bps[i], &st);
+                stepped = true;
+                break;
+            }
+        }
+        if (!stepped) {
+            ptrace(PTRACE_SINGLESTEP, pid, NULL, NULL);
+            if (waitpid(pid, &st, 0) < 0) break;
+        }
+        if (WIFEXITED(st)) {
+            char eb[128];
+            snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", WEXITSTATUS(st));
+            dap_send_event("exited", eb);
+            dap_send_event("terminated", NULL);
+            *alive = false;
+            return;
+        }
+        if (WIFSIGNALED(st)) {
+            dap_send_event("exited", "{\"exitCode\":128}");
+            dap_send_event("terminated", NULL);
+            *alive = false;
+            return;
+        }
+        if (WIFSTOPPED(st)) {
+            int sig = WSTOPSIG(st);
+            if (sig != SIGTRAP) {
+                if (!break_on_exc && (sig == SIGSTOP || sig == SIGCHLD || sig == SIGCONT)) continue;
+                dap_send_event("stopped", "{\"reason\":\"exception\",\"threadId\":1,\"allThreadsStopped\":true}");
+                return;
+            }
+        }
+        if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) != 0) break;
+
+        /* Check if landed on user breakpoint */
+        for (size_t i = 0; i < bp_cnt; i++) {
+            if (bps[i].enabled && bps[i].addr == regs.rip) {
+                if (!bps[i].condition[0] || dap_eval_condition(pid, dbg, &regs, bps[i].condition)) {
+                    char sb[256];
+                    snprintf(sb, sizeof(sb),
+                             "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true,\"hitBreakpointIds\":[%d]}",
+                             bps[i].id);
+                    dap_send_event("stopped", sb);
+                    return;
+                }
+            }
+        }
+
+        /* If step_over stepped into a deeper call frame, return cleanly to caller via temp BP */
+        if (step_over && start_lr && regs.rbp < start_rbp && regs.rbp >= 0x1000ULL) {
+            errno = 0;
+            long ret_ip = ptrace(PTRACE_PEEKDATA, pid, (void *)(uintptr_t)(regs.rbp + 8), NULL);
+            if (errno == 0 && (uint64_t)ret_ip >= 0x400000ULL) {
+                uint64_t ret_addr = (uint64_t)ret_ip;
+                bool existing = false;
+                for (size_t i = 0; i < bp_cnt; i++) {
+                    if (bps[i].enabled && bps[i].addr == ret_addr) { existing = true; break; }
+                }
+                DapBp tmp = {0};
+                if (!existing) {
+                    tmp.addr = ret_addr;
+                    dap_enable_bp(pid, &tmp);
+                }
+                ptrace(PTRACE_CONT, pid, NULL, NULL);
+                int cst = 0;
+                if (waitpid(pid, &cst, 0) < 0 || WIFEXITED(cst)) {
+                    int code = WIFEXITED(cst) ? WEXITSTATUS(cst) : -1;
+                    char eb[128];
+                    snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", code);
+                    dap_send_event("exited", eb);
+                    dap_send_event("terminated", NULL);
+                    *alive = false;
+                    return;
+                }
+                if (tmp.enabled) dap_disable_bp(pid, &tmp);
+                if (WIFSTOPPED(cst) && WSTOPSIG(cst) == SIGTRAP && ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0) {
+                    uint64_t hit = regs.rip - 1;
+                    if (hit == ret_addr) {
+                        regs.rip = ret_addr;
+                        ptrace(PTRACE_SETREGS, pid, NULL, &regs);
+                    } else {
+                        for (size_t i = 0; i < bp_cnt; i++) {
+                            if (bps[i].enabled && bps[i].addr == hit) {
+                                regs.rip = hit;
+                                ptrace(PTRACE_SETREGS, pid, NULL, &regs);
+                                dap_send_event("stopped", "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true}");
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const DapLineRec *cur_lr = dap_find_line(dbg, regs.rip);
+        if (start_lr) {
+            if (cur_lr && (cur_lr->line != start_lr->line || cur_lr->fn_index != start_lr->fn_index) &&
+                (!step_over || regs.rbp >= start_rbp)) {
+                break;
+            }
+        } else if (cur_lr || step_i >= 16) {
+            break;
+        }
+    }
+    dap_send_event("stopped", "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+}
+
 static size_t dap_clear_bp_kind(pid_t pid, bool alive, DapBp *bps, size_t bp_cnt, bool is_func) {
     size_t keep = 0;
     for (size_t i = 0; i < bp_cnt; i++) {
@@ -816,13 +983,31 @@ int dap_cmd(int argc, char **argv) {
             if (!prog[0] || !dap_load_elf(prog, &dbg)) {
                 dap_send_response(seq_buf, cmd, false, NULL, "Failed to load ELF64 executable");
             } else {
+                char *launch_args[32];
+                for (size_t ai = 0; ai < 32; ai++) launch_args[ai] = NULL;
+                launch_args[0] = prog;
+                size_t largc = 1;
+                const char *aarr = NULL;
+                if (dap_find_key_ptr(body, "args", &aarr, true) && *aarr == '[') {
+                    const char *ap = dap_skip_ws(aarr + 1);
+                    while (*ap && *ap != ']' && largc < 31) {
+                        if (*ap == '"') {
+                            char *s = dap_decode_str(ap, 512);
+                            if (s) launch_args[largc++] = s;
+                        }
+                        ap = dap_skip_val(ap);
+                        ap = dap_skip_ws(ap);
+                        if (*ap == ',') ap = dap_skip_ws(ap + 1);
+                    }
+                }
                 pid = fork();
                 if (pid == 0) {
+                    dup2(STDERR_FILENO, STDOUT_FILENO);
                     if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0) _exit(127);
-                    char *cargv[] = {prog, NULL};
-                    execv(prog, cargv);
+                    execv(prog, launch_args);
                     _exit(127);
                 }
+                for (size_t ai = 1; ai < largc; ai++) free(launch_args[ai]);
                 int st = 0;
                 if (pid > 0 && waitpid(pid, &st, 0) >= 0 && WIFSTOPPED(st)) {
                     alive = true;
@@ -1074,10 +1259,12 @@ int dap_cmd(int argc, char **argv) {
                                 if (ok) {
                                     char *en = dap_json_escape(dbg.vars[i].name);
                                     char val_buf[128];
-                                    dap_format_var_val(dbg.vars[i].type_id, val, val_buf, sizeof(val_buf));
+                                    dap_format_var_val(pid, dbg.vars[i].type_id, val, val_buf, sizeof(val_buf));
+                                    char *ev = dap_json_escape(val_buf);
                                     pos += (size_t)snprintf(resp + pos, sizeof(resp) - pos,
                                         "%s{\"name\":\"%s\",\"value\":\"%s\",\"type\":\"%s\",\"variablesReference\":0}",
-                                        first ? "" : ",", en, val_buf, dap_ir_type_name(dbg.vars[i].type_id));
+                                        first ? "" : ",", en, ev, dap_ir_type_name(dbg.vars[i].type_id));
+                                    free(ev);
                                     free(en);
                                     first = false;
                                 }
@@ -1124,15 +1311,17 @@ int dap_cmd(int argc, char **argv) {
                         long v = 0;
                         uint32_t tid = 0;
                         if (dap_resolve_expr(pid, &dbg, &regs, expr, &v, &tid)) {
-                            dap_format_var_val(tid, v, val_str, sizeof(val_str));
+                            dap_format_var_val(pid, tid, v, val_str, sizeof(val_str));
                             found = true;
                         }
                     }
                 }
             }
             if (found) {
-                char resp[256];
-                snprintf(resp, sizeof(resp), "{\"result\":\"%s\",\"variablesReference\":0}", val_str);
+                char resp[512];
+                char *ev = dap_json_escape(val_str);
+                snprintf(resp, sizeof(resp), "{\"result\":\"%s\",\"variablesReference\":0}", ev);
+                free(ev);
                 dap_send_response(seq_buf, cmd, true, resp, NULL);
             } else {
                 dap_send_response(seq_buf, cmd, false, NULL, "Unknown symbol or expression");
@@ -1140,9 +1329,12 @@ int dap_cmd(int argc, char **argv) {
         } else if (strcmp(cmd, "continue") == 0) {
             dap_send_response(seq_buf, cmd, true, "{\"allThreadsContinued\":true}", NULL);
             dap_continue_child(pid, &dbg, bps, bp_cnt, &alive, false, break_on_exc);
-        } else if (strcmp(cmd, "next") == 0 || strcmp(cmd, "stepIn") == 0) {
+        } else if (strcmp(cmd, "next") == 0) {
             dap_send_response(seq_buf, cmd, true, NULL, NULL);
-            dap_continue_child(pid, &dbg, bps, bp_cnt, &alive, true, break_on_exc);
+            dap_step_line(pid, &dbg, bps, bp_cnt, &alive, true, break_on_exc);
+        } else if (strcmp(cmd, "stepIn") == 0) {
+            dap_send_response(seq_buf, cmd, true, NULL, NULL);
+            dap_step_line(pid, &dbg, bps, bp_cnt, &alive, false, break_on_exc);
         } else if (strcmp(cmd, "stepOut") == 0) {
             dap_send_response(seq_buf, cmd, true, NULL, NULL);
             dap_step_out_child(pid, &dbg, bps, bp_cnt, &alive, break_on_exc);

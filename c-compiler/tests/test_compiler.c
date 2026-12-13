@@ -2776,7 +2776,8 @@ static void test_v22_backend_llvm_and_arm64_enc(void) {
         "}\n"
         "func main(): int {\n"
         "    var msg = \"aksum22\";\n"
-        "    if len(msg) > 0 { return add_mul(4, 6); }\n"
+        "    var ch: char = 'A';\n"
+        "    if ch == 'A' && len(msg) > 0 { print(ch); return add_mul(4, 6); }\n"
         "    return 0;\n"
         "}\n";
     DiagList diags;
@@ -2810,6 +2811,7 @@ static void test_v22_backend_llvm_and_arm64_enc(void) {
     assert(strstr(lbuf, "target triple = \"x86_64-unknown-linux-gnu\"") != NULL);
     assert(strstr(lbuf, "define i64 @aksum_fn_add_mul(") != NULL);
     assert(strstr(lbuf, "icmp slt i64") != NULL);
+    assert(strstr(lbuf, "declare void @aksum_rt_print_char(ptr)") != NULL);
     assert(strstr(lbuf, "@.str.0") != NULL);
 
     FILE *af = fopen(arm_path, "rb");
@@ -2894,6 +2896,187 @@ static void test_v22_backend_llvm_and_arm64_enc(void) {
              arm_obj, arm_obj, arm_obj, arm_rich_exe);
     assert(system(rcmd) == 0);
 
+    /* 4. Step 4 & 5: Unified backend ops + Typed SSA LLVM IR (IR_PHI, zero %t allocas, DWARF-4, @main) */
+    {
+        const AksumBackendOps *op_x86 = aksum_get_backend_ops(AK_BACKEND_NATIVE, AK_TARGET_X86_64_LINUX);
+        const AksumBackendOps *op_a64 = aksum_get_backend_ops(AK_BACKEND_NATIVE, AK_TARGET_AARCH64_LINUX);
+        const AksumBackendOps *op_llvm = aksum_get_backend_ops(AK_BACKEND_LLVM, AK_TARGET_X86_64_LINUX);
+        assert(op_x86 && strcmp(op_x86->name, "x86_64-native") == 0);
+        assert(op_a64 && strcmp(op_a64->name, "aarch64-native") == 0);
+        assert(op_llvm && strcmp(op_llvm->name, "llvm") == 0);
+
+        const char *ssa_ll_src =
+            "func mix(n: i64, scale: f64, tag: str) -> f64 {\n"
+            "  var sum: i64 = 0;\n"
+            "  var i: i64 = 0;\n"
+            "  while i < n {\n"
+            "    if i % 2 == 0 { sum = sum + i; } else { sum = sum + 1; }\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  println(tag, sum);\n"
+            "  return (sum as f64) * scale;\n"
+            "}\n"
+            "func main() -> i32 {\n"
+            "  var res: f64 = mix(6, 1.5, \"ssa\");\n"
+            "  if res > 1.0 { return 0; }\n"
+            "  return 1;\n"
+            "}\n";
+        TokenList stoks = {0}; char *snb = NULL;
+        assert(lexer_tokenize(ssa_ll_src, strlen(ssa_ll_src), &stoks, &diags, &snb));
+        ASTNode *sprog = parser_parse(&stoks, &diags);
+        assert(sprog && !diag_has_errors(&diags));
+        SemanticContext ssc = {0};
+        assert(semantic_analyze(sprog, &ssc, &diags) && !diag_has_errors(&diags));
+        IRModule *smod = ir_lower(sprog, &ssc, &diags);
+        assert(smod && !diag_has_errors(&diags));
+        free(smod->source_file);
+        smod->source_file = ak_strdup("custom_src/app.ak");
+        ir_optimize_ssa(smod, 2, false, true);
+        assert(ir_verify(smod, &diags));
+
+        char ll_ssa_path[512];
+        snprintf(ll_ssa_path, sizeof(ll_ssa_path), "%s/ssa_backend.ll", tmp_dir);
+        AksumBackendCompileRequest req = {
+            .mod = smod,
+            .target = AK_TARGET_X86_64_LINUX,
+            .backend = AK_BACKEND_LLVM,
+            .out_path = ll_ssa_path,
+            .emit_llvm = true,
+            .opt_level = 2
+        };
+        assert(aksum_backend_compile(&req, &diags));
+
+        FILE *sf = fopen(ll_ssa_path, "rb");
+        assert(sf != NULL);
+        char sbuf[16384];
+        size_t sread = fread(sbuf, 1, sizeof(sbuf) - 1, sf);
+        sbuf[sread] = '\0';
+        fclose(sf);
+
+        assert(strstr(sbuf, "define double @aksum_fn_mix(i64 %arg.0, double %arg.1, ptr %arg.2)") != NULL);
+        assert(strstr(sbuf, "= phi i64 ") != NULL);
+        assert(strstr(sbuf, "%ta.") == NULL);
+        assert(strstr(sbuf, "define i32 @main()") != NULL);
+        assert(strstr(sbuf, "call void @aksum_rt_init()") != NULL);
+        assert(strstr(sbuf, "!llvm.dbg.cu = !{!0}") != NULL);
+        assert(strstr(sbuf, "!DICompileUnit(") != NULL);
+        assert(strstr(sbuf, "!DIFile(filename: \"app.ak\", directory: \"custom_src\")") != NULL);
+        assert(strstr(sbuf, "!DISubprogram(name: \"aksum_fn_mix\"") != NULL);
+        assert(strstr(sbuf, "!DILocation(line:") != NULL);
+
+        ir_module_free(smod);
+        semantic_context_free(&ssc);
+        ast_free(sprog);
+        token_list_free(&stoks);
+        free(snb);
+
+        /* CLI --emit-llvm -O0 and -O2 end-to-end check */
+        char ak_file[512], ll_o0[512], ll_o2[512];
+        snprintf(ak_file, sizeof(ak_file), "%s/cli_ssa.ak", tmp_dir);
+        snprintf(ll_o0, sizeof(ll_o0), "%s/cli_o0.ll", tmp_dir);
+        snprintf(ll_o2, sizeof(ll_o2), "%s/cli_o2.ll", tmp_dir);
+        FILE *afw = fopen(ak_file, "wb");
+        assert(afw != NULL);
+        fputs(ssa_ll_src, afw);
+        fclose(afw);
+        char cli_cmd[4096];
+        snprintf(cli_cmd, sizeof(cli_cmd),
+                 "./build/aksum build %s --emit-llvm -O0 -o %s && "
+                 "./build/aksum build %s --emit-llvm -O2 -o %s && "
+                 "grep -q 'filename: \"cli_ssa.ak\"' %s && "
+                 "grep -q '= phi i64 ' %s",
+                 ak_file, ll_o0, ak_file, ll_o2, ll_o0, ll_o2);
+        assert(system(cli_cmd) == 0);
+    }
+
+    /* 5. Step 6: AArch64 .a archive, --shared ET_DYN, multi-object linking, and arch-mismatch rejection */
+    {
+        char arm_ar[512], arm_so[512];
+        snprintf(arm_ar, sizeof(arm_ar), "%s/librmod_a64.a", tmp_dir);
+        snprintf(arm_so, sizeof(arm_so), "%s/librmod_a64.so", tmp_dir);
+
+        CodegenBuildOpts ar_opts = {.emit_static_lib = true};
+        assert(codegen_arm64_build_with_opts(rmod, arm_ar, &ar_opts, &diags));
+        ElfObj *ar_members = NULL;
+        size_t ar_cnt = 0;
+        assert(elf_ar_read_members(arm_ar, &ar_members, &ar_cnt, &diags));
+        assert(ar_cnt == 1 && ar_members[0].machine == AK_EM_AARCH64);
+        elf_obj_free(&ar_members[0]);
+        free(ar_members);
+
+        CodegenBuildOpts so_opts = {.emit_shared = true, .soname = "libaksum_a64.so"};
+        assert(codegen_arm64_build_with_opts(rmod, arm_so, &so_opts, &diags));
+        char socmd[2048];
+        snprintf(socmd, sizeof(socmd),
+                 "readelf -h %s | grep -q 'AArch64' && "
+                 "readelf -h %s | grep -q 'DYN' && "
+                 "readelf -d %s | grep -q 'libaksum_a64.so'",
+                 arm_so, arm_so, arm_so);
+        assert(system(socmd) == 0);
+
+        /* Multi-object AArch64 CLI build + aksum link */
+        char helper_ak[512], main_ak[512], helper_o[512], main_o[512], multi_a64[512], link_a64[512];
+        snprintf(helper_ak, sizeof(helper_ak), "%s/a64_helper.ak", tmp_dir);
+        snprintf(main_ak, sizeof(main_ak), "%s/a64_main.ak", tmp_dir);
+        snprintf(helper_o, sizeof(helper_o), "%s/a64_helper.o", tmp_dir);
+        snprintf(main_o, sizeof(main_o), "%s/a64_main.o", tmp_dir);
+        snprintf(multi_a64, sizeof(multi_a64), "%s/multi_a64", tmp_dir);
+        snprintf(link_a64, sizeof(link_a64), "%s/link_a64", tmp_dir);
+
+        FILE *fh = fopen(helper_ak, "wb");
+        assert(fh != NULL);
+        fputs("@export\nfunc a64_add(x: i64, y: i64) -> i64 { return x + y + 7; }\n", fh);
+        fclose(fh);
+
+        FILE *fm = fopen(main_ak, "wb");
+        assert(fm != NULL);
+        fputs("extern \"C\" {\n  func a64_add(x: i64, y: i64) -> i64;\n}\n"
+              "func main() -> i32 {\n"
+              "  var v: i64 = 0;\n"
+              "  unsafe { v = a64_add(10, 20); }\n"
+              "  println(v);\n"
+              "  return 0;\n"
+              "}\n", fm);
+        fclose(fm);
+
+        char mcmd[8192];
+        snprintf(mcmd, sizeof(mcmd),
+                 "./build/aksum build %s --target aarch64-linux -c -o %s && "
+                 "./build/aksum build %s --target aarch64-linux -c -o %s && "
+                 "./build/aksum build %s %s --target aarch64-linux -o %s && "
+                 "./build/aksum link %s %s -o %s && "
+                 "readelf -h %s | grep -q 'AArch64' && readelf -h %s | grep -q 'EXEC' && "
+                 "readelf -h %s | grep -q 'AArch64' && readelf -h %s | grep -q 'EXEC'",
+                 helper_ak, helper_o,
+                 main_ak, main_o,
+                 main_ak, helper_ak, multi_a64,
+                 main_o, helper_o, link_a64,
+                 multi_a64, multi_a64, link_a64, link_a64);
+        assert(system(mcmd) == 0);
+
+        /* Negative test: mixing x86_64 .o and aarch64 .o must fail */
+        char x86_o[512], mixed_out[512];
+        snprintf(x86_o, sizeof(x86_o), "%s/x86_part.o", tmp_dir);
+        snprintf(mixed_out, sizeof(mixed_out), "%s/mixed_bad", tmp_dir);
+        char xcmd[2048];
+        snprintf(xcmd, sizeof(xcmd), "./build/aksum build %s --target x86_64-linux -c -o %s", helper_ak, x86_o);
+        assert(system(xcmd) == 0);
+
+        const char *mix_inputs[2] = {main_o, x86_o};
+        LinkConfig bad_cfg = {
+            .input_paths = mix_inputs,
+            .input_path_count = 2,
+            .output_path = mixed_out,
+            .entry_symbol = "_start",
+            .kind = LINK_EXEC_STATIC
+        };
+        DiagList mix_diags;
+        diag_list_init(&mix_diags);
+        assert(!aksum_link(&bad_cfg, &mix_diags));
+        assert(diag_has_errors(&mix_diags));
+        diag_list_free(&mix_diags);
+    }
+
     ir_module_free(rmod);
     semantic_context_free(&rsctx);
     ast_free(rprog);
@@ -2948,6 +3131,24 @@ static void test_v22_dwarf_dap_and_workspace_lsp(void) {
              exe, exe, exe, exe, exe, exe);
     assert(system(dcmd) == 0);
 
+    /* 1b. Real-path DWARF-4 verification when building a file via aksum CLI */
+    {
+        char sub_dir[384], real_ak[512], real_exe[512];
+        snprintf(sub_dir, sizeof(sub_dir), "%s/dwarf_sub", tmp_dir);
+        assert(project_mkdir_p(sub_dir));
+        snprintf(real_ak, sizeof(real_ak), "%s/real_src.ak", sub_dir);
+        snprintf(real_exe, sizeof(real_exe), "%s/real_dbg", tmp_dir);
+        write_text_file(real_ak, src);
+        char rcmd[4096];
+        snprintf(rcmd, sizeof(rcmd),
+                 "./build/aksum build %s -o %s && "
+                 "readelf --debug-dump=info,str %s | grep -q 'real_src.ak' && "
+                 "readelf --debug-dump=info,str %s | grep -q 'dwarf_sub' && "
+                 "readelf --debug-dump=line %s | grep -q 'real_src.ak'",
+                 real_ak, real_exe, real_exe, real_exe, real_exe);
+        assert(system(rcmd) == 0);
+    }
+
     /* 2. DAP server E2E over stdio pipes (line BP + conditional BP + function BP + stepOut) */
     {
         int in_pipe[2], out_pipe[2];
@@ -2981,9 +3182,12 @@ static void test_v22_dwarf_dap_and_workspace_lsp(void) {
         lsp_write_msg(wf, "{\"seq\":7,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}");
         lsp_write_msg(wf, "{\"seq\":8,\"type\":\"request\",\"command\":\"scopes\",\"arguments\":{\"frameId\":0}}");
         lsp_write_msg(wf, "{\"seq\":9,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":1000}}");
-        lsp_write_msg(wf, "{\"seq\":10,\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"expression\":\"a\",\"frameId\":0}}");
+        lsp_write_msg(wf, "{\"seq\":10,\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"expression\":\"a + b\",\"frameId\":0}}");
+        lsp_write_msg(wf, "{\"seq\":20,\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"expression\":\"missing_sym\",\"frameId\":0}}");
+        lsp_write_msg(wf, "{\"seq\":21,\"type\":\"request\",\"command\":\"next\",\"arguments\":{\"threadId\":1}}");
         lsp_write_msg(wf, "{\"seq\":11,\"type\":\"request\",\"command\":\"stepOut\",\"arguments\":{\"threadId\":1}}");
         lsp_write_msg(wf, "{\"seq\":12,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}");
+        lsp_write_msg(wf, "{\"seq\":22,\"type\":\"request\",\"command\":\"setFunctionBreakpoints\",\"arguments\":{\"breakpoints\":[{\"name\":\"mix\"}]}}");
         lsp_write_msg(wf, "{\"seq\":13,\"type\":\"request\",\"command\":\"setFunctionBreakpoints\",\"arguments\":{\"breakpoints\":[{\"name\":\"compute\"}]}}");
         lsp_write_msg(wf, "{\"seq\":14,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}");
         lsp_write_msg(wf, "{\"seq\":15,\"type\":\"request\",\"command\":\"disconnect\"}");
@@ -3009,7 +3213,8 @@ static void test_v22_dwarf_dap_and_workspace_lsp(void) {
         assert(strstr(dbuf, "\"reason\":\"step\"") != NULL);
         assert(strstr(dbuf, "aksum_fn_compute") != NULL);
         assert(strstr(dbuf, "\"name\":\"a\",\"value\":\"10\"") != NULL);
-        assert(strstr(dbuf, "\"result\":\"10\"") != NULL);
+        assert(strstr(dbuf, "\"result\":\"14\"") != NULL);
+        assert(strstr(dbuf, "\"success\":false,\"command\":\"evaluate\"") != NULL);
         assert(strstr(dbuf, "\"exitCode\":52") != NULL);
         free(dbuf);
     }
@@ -3112,6 +3317,17 @@ static void test_v22_dwarf_dap_and_workspace_lsp(void) {
         lsp_write_msg(wf, chg_b);
         lsp_write_msg(wf, open_g);
         lsp_write_msg(wf, def_g);
+        char prep_ren[1024], comp_b[1024];
+        snprintf(prep_ren, sizeof(prep_ren),
+                 "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"textDocument/prepareRename\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file://%s\"},\"position\":{\"line\":1,\"character\":13}}}",
+                 file_b);
+        snprintf(comp_b, sizeof(comp_b),
+                 "{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"textDocument/completion\",\"params\":{"
+                 "\"textDocument\":{\"uri\":\"file://%s\"},\"position\":{\"line\":1,\"character\":13}}}",
+                 file_b);
+        lsp_write_msg(wf, prep_ren);
+        lsp_write_msg(wf, comp_b);
         lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"ws_helper\"}}");
         lsp_write_msg(wf, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///bad_semi.ak\",\"languageId\":\"aksum\",\"version\":1,\"text\":\"func f(): int { for var i = 0 i < 3; i += 1 {} return 0; }\"}}}");
         lsp_write_msg(wf, ca_msg);
@@ -3136,6 +3352,8 @@ static void test_v22_dwarf_dap_and_workspace_lsp(void) {
         assert(strstr(lbuf, "\"positionEncoding\":\"utf-16\"") != NULL);
         assert(strstr(lbuf, "\"signatureHelpProvider\"") != NULL);
         assert(strstr(lbuf, "\"foldingRangeProvider\":true") != NULL);
+        assert(strstr(lbuf, "\"prepareProvider\":true") != NULL);
+        assert(strstr(lbuf, "\"placeholder\":\"ws_helper\"") != NULL);
         assert(strstr(lbuf, "a.ak") != NULL);
         assert(strstr(lbuf, "b.ak") != NULL);
         assert(strstr(lbuf, "ws_helper2") != NULL);
@@ -3143,6 +3361,7 @@ static void test_v22_dwarf_dap_and_workspace_lsp(void) {
         assert(strstr(lbuf, "\"startLine\":0,\"endLine\":2") != NULL);
         assert(strstr(lbuf, "\"id\":23,\"result\":{\"uri\":") != NULL);
         assert(strstr(lbuf, "\"id\":5,\"result\":[{\"name\":\"ws_helper\"") != NULL);
+        assert(strstr(lbuf, "\"id\":26,\"result\":[") != NULL);
         assert(strstr(lbuf, "Insert missing ';'") != NULL);
         assert(strstr(lbuf, "\"code\":-32601") != NULL);
         free(lbuf);
@@ -3290,6 +3509,277 @@ static void test_v22_ed25519_pkg_security_and_lockfile(void) {
     diag_list_free(&diags);
 }
 
+static void test_v22_ssa_cfg_and_diff_opt(void) {
+    /* 1. Multi-branch constant-condition CFG & short-circuit stress test (no stale CFG/entry_0 issues) */
+    const char *calc_src =
+        "func dispatch(op: i64, a: i64, b: i64) -> i64 {\n"
+        "  if op == 0 { return a + b; }\n"
+        "  else if op == 1 { return a - b; }\n"
+        "  else if op == 2 { return a * b; }\n"
+        "  else if op == 3 && b != 0 { return a / b; }\n"
+        "  else { return a ^ b; }\n"
+        "}\n"
+        "func gvn_test(x: i64, y: i64) -> i64 {\n"
+        "  var r1 = (x + 17) * (y + 3);\n"
+        "  var r2 = (x + 17) * (y + 3);\n"
+        "  var k = 1;\n"
+        "  if k == 1 { return r1 + r2 + 5; }\n"
+        "  return 9999;\n"
+        "}\n"
+        "func fib_swap(n: i64) -> i64 {\n"
+        "  var a: i64 = 0;\n"
+        "  var b: i64 = 1;\n"
+        "  var i: i64 = 0;\n"
+        "  while i < n {\n"
+        "    var nxt = a + b;\n"
+        "    a = b;\n"
+        "    b = nxt;\n"
+        "    i += 1;\n"
+        "  }\n"
+        "  return a;\n"
+        "}\n"
+        "func tco_sum(n: i64, acc: i64) -> i64 {\n"
+        "  if n <= 0 { return acc; }\n"
+        "  return tco_sum(n - 1, acc + n);\n"
+        "}\n"
+        "func main() -> i32 {\n"
+        "  var s: i64 = dispatch(0, 10, 5) + dispatch(1, 20, 7) + dispatch(2, 3, 4) +\n"
+        "               dispatch(3, 42, 6) + dispatch(9, 12, 5);\n"
+        "  var g: i64 = gvn_test(4, 2);\n"
+        "  var f: i64 = fib_swap(12);\n"
+        "  var t: i64 = tco_sum(10, 0);\n"
+        "  var fl: f64 = 1.5;\n"
+        "  if s > 0 { fl = fl + 2.5; } else { fl = fl + 10.0; }\n"
+        "  var tot: i64 = s + g + f + t + (fl as i64);\n"
+        "  println(tot);\n"
+        "  return (tot % 251) as i32;\n"
+        "}\n";
+
+    /* 2. Inspect SSA IR structure explicitly: mem2reg creates IR_PHI, SCCP trims dead else, GVN deduplicates */
+    {
+        DiagList dl; diag_list_init(&dl);
+        TokenList tl = {0}; char *nb = NULL;
+        assert(lexer_tokenize(calc_src, strlen(calc_src), &tl, &dl, &nb));
+        ASTNode *pr = parser_parse(&tl, &dl);
+        SemanticContext sc = {0};
+        assert(semantic_analyze(pr, &sc, &dl));
+        IRModule *ir = ir_lower(pr, &sc, &dl);
+        assert(ir != NULL && ir_verify(ir, &dl));
+
+        ir_construct_ssa(ir);
+        assert(ir_verify(ir, &dl));
+
+        bool found_phi = false;
+        const IRFunction *gvn_fn = NULL;
+        const IRFunction *tco_fn = NULL;
+        const IRFunction *fib_fn = NULL;
+        for (size_t f = 0; f < ir->function_count; f++) {
+            const IRFunction *fn = &ir->functions[f];
+            assert(fn->in_ssa);
+            if (strcmp(fn->name, "gvn_test") == 0) gvn_fn = fn;
+            if (strcmp(fn->name, "tco_sum") == 0) tco_fn = fn;
+            if (strcmp(fn->name, "fib_swap") == 0) fib_fn = fn;
+            for (size_t b = 0; b < fn->block_count; b++) {
+                for (size_t k = 0; k < fn->blocks[b].inst_count; k++) {
+                    if (fn->blocks[b].insts[k].opcode == IR_PHI) found_phi = true;
+                }
+            }
+        }
+        assert(found_phi);
+        assert(gvn_fn != NULL && tco_fn != NULL && fib_fn != NULL);
+
+        /* Run full SSA optimizer keeping SSA form */
+        ir_optimize_ssa(ir, 2, false, true);
+        assert(ir_verify(ir, &dl));
+
+        /* In gvn_test: SCCP eliminates constant `if k == 1` false branch -> 1 block + 1 IR_MUL */
+        size_t gvn_muls = 0;
+        for (size_t b = 0; b < gvn_fn->block_count; b++) {
+            for (size_t k = 0; k < gvn_fn->blocks[b].inst_count; k++) {
+                if (gvn_fn->blocks[b].insts[k].opcode == IR_MUL) gvn_muls++;
+            }
+        }
+        assert(gvn_fn->block_count == 1);
+        assert(gvn_muls == 1);
+
+        /* Deconstruct SSA -> verifies clean out-of-SSA IR with 0 IR_PHI */
+        ir_destruct_ssa(ir);
+        assert(ir_verify(ir, &dl));
+        for (size_t f = 0; f < ir->function_count; f++) {
+            const IRFunction *fn = &ir->functions[f];
+            assert(!fn->in_ssa);
+            for (size_t b = 0; b < fn->block_count; b++) {
+                for (size_t k = 0; k < fn->blocks[b].inst_count; k++) {
+                    assert(fn->blocks[b].insts[k].opcode != IR_PHI);
+                }
+            }
+        }
+
+        ir_module_free(ir);
+        semantic_context_free(&sc);
+        ast_free(pr);
+        token_list_free(&tl);
+        free(nb);
+        diag_list_free(&dl);
+    }
+
+    /* 3. Negative SSA IR verifier tests */
+    {
+        const char *ssa_src =
+            "func join_val(c: i64) -> i64 {\n"
+            "  var x: i64 = 1;\n"
+            "  if c > 0 { x = 10; } else { x = 20; }\n"
+            "  return x + 1;\n"
+            "}\n"
+            "func main() -> i32 { return 0; }\n";
+        DiagList dl; diag_list_init(&dl);
+        TokenList tl = {0}; char *nb = NULL;
+        assert(lexer_tokenize(ssa_src, strlen(ssa_src), &tl, &dl, &nb));
+        ASTNode *pr = parser_parse(&tl, &dl);
+        SemanticContext sc = {0};
+        assert(semantic_analyze(pr, &sc, &dl));
+
+        /* Neg A: duplicate SSA temp def rejected when in_ssa=true */
+        {
+            IRModule *m = ir_lower(pr, &sc, &dl);
+            ir_construct_ssa(m);
+            IRFunction *jf = &m->functions[0];
+            size_t phi_b = SIZE_MAX;
+            for (size_t b = 0; b < jf->block_count; b++) {
+                if (jf->blocks[b].inst_count > 0 && jf->blocks[b].insts[0].opcode == IR_PHI) {
+                    phi_b = b; break;
+                }
+            }
+            assert(phi_b != SIZE_MAX);
+            IRBasicBlock *pb = &jf->blocks[phi_b];
+            /* Force second instruction (add) to redefine phi dest */
+            for (size_t k = 1; k < pb->inst_count; k++) {
+                if (pb->insts[k].dest.kind == OP_TEMP) {
+                    pb->insts[k].dest.as.temp_id = pb->insts[0].dest.as.temp_id;
+                    break;
+                }
+            }
+            DiagList vd; diag_list_init(&vd);
+            assert(!ir_verify(m, &vd) && diag_has_errors(&vd));
+            diag_list_free(&vd);
+            ir_module_free(m);
+        }
+
+        /* Neg B: IR_PHI after non-PHI instruction rejected */
+        {
+            IRModule *m = ir_lower(pr, &sc, &dl);
+            ir_construct_ssa(m);
+            IRFunction *jf = &m->functions[0];
+            IRBasicBlock *pb = NULL;
+            for (size_t b = 0; b < jf->block_count; b++) {
+                if (jf->blocks[b].inst_count >= 2 && jf->blocks[b].insts[0].opcode == IR_PHI) {
+                    pb = &jf->blocks[b]; break;
+                }
+            }
+            assert(pb != NULL);
+            IRInst tmp = pb->insts[0];
+            pb->insts[0] = pb->insts[1];
+            pb->insts[1] = tmp;
+            DiagList vd; diag_list_init(&vd);
+            assert(!ir_verify(m, &vd) && diag_has_errors(&vd));
+            diag_list_free(&vd);
+            ir_module_free(m);
+        }
+
+        /* Neg C: mismatched IR_PHI phi_count / pred_bb rejected */
+        {
+            IRModule *m = ir_lower(pr, &sc, &dl);
+            ir_construct_ssa(m);
+            IRFunction *jf = &m->functions[0];
+            for (size_t b = 0; b < jf->block_count; b++) {
+                if (jf->blocks[b].inst_count > 0 && jf->blocks[b].insts[0].opcode == IR_PHI) {
+                    jf->blocks[b].insts[0].phi_args[0].pred_bb = 999;
+                    break;
+                }
+            }
+            DiagList vd; diag_list_init(&vd);
+            assert(!ir_verify(m, &vd) && diag_has_errors(&vd));
+            diag_list_free(&vd);
+            ir_module_free(m);
+        }
+
+        /* Neg D: Non-dominating temp in IR_PHI incoming edge rejected */
+        {
+            IRModule *m = ir_lower(pr, &sc, &dl);
+            ir_construct_ssa(m);
+            IRFunction *jf = &m->functions[0];
+            IRBasicBlock *pb = NULL;
+            for (size_t b = 0; b < jf->block_count; b++) {
+                if (jf->blocks[b].inst_count > 0 && jf->blocks[b].insts[0].opcode == IR_PHI) {
+                    pb = &jf->blocks[b]; break;
+                }
+            }
+            assert(pb != NULL && pb->inst_count >= 2 && pb->insts[0].phi_count >= 2);
+            /* Define a fresh temp in pb (does not dominate pred_bb) and feed it into pb's own phi */
+            int nt = jf->temp_count++;
+            if (pb->inst_count + 1 > pb->inst_cap) {
+                pb->inst_cap = pb->inst_count + 1;
+                pb->insts = (IRInst *)ak_realloc(pb->insts, pb->inst_cap * sizeof(IRInst));
+            }
+            memmove(&pb->insts[2], &pb->insts[1], (pb->inst_count - 1) * sizeof(IRInst));
+            IRInst mv = {0};
+            mv.opcode = IR_MOV;
+            mv.dest.kind = OP_TEMP; mv.dest.type = IR_TY_I64; mv.dest.as.temp_id = nt;
+            mv.src1.kind = OP_IMM_I64; mv.src1.type = IR_TY_I64; mv.src1.as.imm_i64 = 42;
+            pb->insts[1] = mv;
+            pb->inst_count++;
+            pb->insts[0].phi_args[0].value.kind = OP_TEMP;
+            pb->insts[0].phi_args[0].value.type = IR_TY_I64;
+            pb->insts[0].phi_args[0].value.as.temp_id = nt;
+            DiagList vd; diag_list_init(&vd);
+            assert(!ir_verify(m, &vd) && diag_has_errors(&vd));
+            diag_list_free(&vd);
+            ir_module_free(m);
+        }
+
+        semantic_context_free(&sc);
+        ast_free(pr);
+        token_list_free(&tl);
+        free(nb);
+        diag_list_free(&dl);
+    }
+
+    /* 4. Differential execution across -O0, -O1, -O2, -O3, -Os, -Oz */
+    const int lvls[6] = {0, 1, 2, 3, 2, 2};
+    const bool oszs[6] = {false, false, false, false, true, true};
+    int ref_rc = -1;
+    for (int m = 0; m < 6; m++) {
+        DiagList dl; diag_list_init(&dl);
+        TokenList tl = {0}; char *nb = NULL;
+        assert(lexer_tokenize(calc_src, strlen(calc_src), &tl, &dl, &nb));
+        ASTNode *pr = parser_parse(&tl, &dl);
+        SemanticContext sc = {0};
+        assert(semantic_analyze(pr, &sc, &dl));
+        IRModule *ir = ir_lower(pr, &sc, &dl);
+        assert(ir_verify(ir, &dl));
+        ir_optimize_level(ir, lvls[m], oszs[m]);
+        assert(ir_verify(ir, &dl));
+        char td[256] = {0}, bp[512];
+        assert(toolchain_make_temp_dir(td, sizeof(td), &dl));
+        snprintf(bp, sizeof(bp), "%s/ssa_diff", td);
+        assert(codegen_elf64_build_executable(ir, bp, &dl));
+        int rc = 0;
+        assert(toolchain_run_binary(bp, &rc, &dl));
+        if (m == 0) ref_rc = rc;
+        else assert(rc == ref_rc);
+        const char *cl[] = {bp};
+        toolchain_cleanup_temp_dir(td, cl, 1);
+        ir_module_free(ir);
+        semantic_context_free(&sc);
+        ast_free(pr);
+        token_list_free(&tl);
+        free(nb);
+        diag_list_free(&dl);
+    }
+    /* s = 15 + 13 + 12 + 7 + 9 = 56; g = 21*5*2 + 5 = 215; f = 144; t = 55; fl = 4 => 474 % 251 = 223 */
+    assert(ref_rc == 223);
+}
+
 int main(void) {
     printf("Running AKSUM C Compiler Test Suite:\n");
     RUN_TEST(test_utf8_and_normalization);
@@ -3325,6 +3815,7 @@ int main(void) {
     RUN_TEST(test_v22_backend_llvm_and_arm64_enc);
     RUN_TEST(test_v22_dwarf_dap_and_workspace_lsp);
     RUN_TEST(test_v22_ed25519_pkg_security_and_lockfile);
+    RUN_TEST(test_v22_ssa_cfg_and_diff_opt);
     printf("All %d/%d C compiler tests passed.\n", g_tests_passed, g_tests_run);
     return 0;
 }

@@ -334,6 +334,28 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
         goto cleanup_early;
     }
 
+    uint16_t eff_machine = cfg->machine;
+    for (size_t oi = 0; oi < obj_count; oi++) {
+        uint16_t om = objs[oi].ptr->machine ? objs[oi].ptr->machine : AK_EM_X86_64;
+        if (eff_machine == 0) {
+            eff_machine = om;
+        } else if (om != eff_machine) {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Incompatible ELF machine architecture %u vs %u in '%s'",
+                     om, eff_machine, objs[oi].ptr->origin);
+            ok = false;
+            goto cleanup_early;
+        }
+    }
+    if (eff_machine == 0) eff_machine = AK_EM_X86_64;
+    if (eff_machine != AK_EM_X86_64 && eff_machine != AK_EM_AARCH64) {
+        diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                 "Unsupported ELF target machine architecture %u", eff_machine);
+        ok = false;
+        goto cleanup_early;
+    }
+    bool is_arm64 = (eff_machine == AK_EM_AARCH64);
+
     /* 3. Merge sections across active objects */
     SecPlacement **placements = (SecPlacement **)ak_calloc(obj_count, sizeof(SecPlacement *));
     LVec text_buf = {0}, rodata_buf = {0}, data_buf = {0};
@@ -512,7 +534,7 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
 
     LVec dynstr = {0}, dynsym = {0}, dynhash = {0}, rela_dyn = {0}, dynamic_sec = {0};
     LVec plt_buf = {0}, got_buf = {0};
-    const char *interp_str = "/lib64/ld-linux-x86-64.so.2";
+    const char *interp_str = is_arm64 ? "/lib/ld-linux-aarch64.so.1" : "/lib64/ld-linux-x86-64.so.2";
     size_t interp_sz = strlen(interp_str) + 1;
 
     /* For dynamic ELF, build .dynstr, .dynsym, .hash, .plt stubs, .got */
@@ -548,14 +570,19 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
                 dyn_import_sym_idx[i] = (uint32_t)(dynsym.len / sizeof(LinkSym64));
                 lv_append(&dynsym, &ds, sizeof(ds));
 
-                /* 8-byte GOT slot + 6-byte PLT trampoline (FF 25 disp32) */
+                /* 8-byte GOT slot + PLT trampoline (8B on x86-64, 16B on AArch64) */
                 dyn_imports[i].got_off = (uint32_t)got_buf.len;
                 uint64_t zero64 = 0;
                 lv_append(&got_buf, &zero64, 8);
 
                 dyn_imports[i].plt_off = (uint32_t)plt_buf.len;
-                uint8_t stub[8] = {0xFF, 0x25, 0, 0, 0, 0, 0x90, 0x90};
-                lv_append(&plt_buf, stub, 8);
+                if (is_arm64) {
+                    uint8_t stub[16] = {0};
+                    lv_append(&plt_buf, stub, 16);
+                } else {
+                    uint8_t stub[8] = {0xFF, 0x25, 0, 0, 0, 0, 0x90, 0x90};
+                    lv_append(&plt_buf, stub, 8);
+                }
             }
         }
     }
@@ -589,7 +616,10 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
                 if (placements[oi][si].bucket != SEC_BUCKET_DATA) continue;
                 const ElfObjSection *s = &o->secs[si];
                 for (size_t ri = 0; ri < s->rela_count; ri++) {
-                    if (s->relas[ri].type == AK_R_X86_64_64) data_relas++;
+                    if (s->relas[ri].type == AK_R_X86_64_64 ||
+                        s->relas[ri].type == AK_R_AARCH64_ABS64) {
+                        data_relas++;
+                    }
                 }
             }
         }
@@ -676,14 +706,30 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
 
     /* 6. Patch PLT trampolines to jump through GOT slots */
     for (size_t i = 0; i < dyn_import_count; i++) {
-        uint64_t stub_rip = plt_vaddr + dyn_imports[i].plt_off + 6;
         uint64_t slot_va = got_vaddr + dyn_imports[i].got_off;
-        int32_t disp = (int32_t)((int64_t)slot_va - (int64_t)stub_rip);
-        memcpy(plt_buf.buf + dyn_imports[i].plt_off + 2, &disp, 4);
+        if (is_arm64) {
+            uint64_t plt_va = plt_vaddr + dyn_imports[i].plt_off;
+            int64_t pg_delta = ((int64_t)(slot_va & ~0xFFFULL) - (int64_t)(plt_va & ~0xFFFULL)) >> 12;
+            uint32_t adrp = 0x90000010u | (((uint32_t)pg_delta & 3u) << 29) |
+                            ((((uint32_t)pg_delta >> 2) & 0x7FFFFu) << 5); /* ADRP X16, got_page */
+            uint32_t ldr = 0xF9400211u | ((((uint32_t)(slot_va & 0xFFFU) >> 3) & 0xFFFu) << 10); /* LDR X17, [X16, lo12] */
+            uint32_t br = 0xD61F0220u;  /* BR X17 */
+            uint32_t nop = 0xD503201Fu; /* NOP */
+            uint8_t *p = plt_buf.buf + dyn_imports[i].plt_off;
+            memcpy(p + 0, &adrp, 4);
+            memcpy(p + 4, &ldr, 4);
+            memcpy(p + 8, &br, 4);
+            memcpy(p + 12, &nop, 4);
+        } else {
+            uint64_t stub_rip = plt_vaddr + dyn_imports[i].plt_off + 6;
+            int32_t disp = (int32_t)((int64_t)slot_va - (int64_t)stub_rip);
+            memcpy(plt_buf.buf + dyn_imports[i].plt_off + 2, &disp, 4);
+        }
 
         LinkRela64 gr = {0};
         gr.r_offset = slot_va;
-        gr.r_info = (((uint64_t)dyn_import_sym_idx[i]) << 32) | AK_R_X86_64_GLOB_DAT;
+        gr.r_info = (((uint64_t)dyn_import_sym_idx[i]) << 32) |
+                    (uint64_t)(is_arm64 ? AK_R_AARCH64_GLOB_DAT : AK_R_X86_64_GLOB_DAT);
         gr.r_addend = 0;
         lv_append(&rela_dyn, &gr, sizeof(gr));
     }
@@ -709,8 +755,14 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
                     ok = false;
                     break;
                 }
-                uint64_t patch_width = (r->type == AK_R_X86_64_NONE) ? 0u :
-                                       (r->type == AK_R_X86_64_64 || r->type == AK_R_X86_64_PC64) ? 8u : 4u;
+                uint64_t patch_width = 4u;
+                if ((!is_arm64 && r->type == AK_R_X86_64_NONE) ||
+                    (is_arm64 && r->type == AK_R_AARCH64_NONE)) {
+                    patch_width = 0u;
+                } else if (r->type == AK_R_X86_64_64 || r->type == AK_R_X86_64_PC64 ||
+                           r->type == AK_R_AARCH64_ABS64) {
+                    patch_width = 8u;
+                }
                 if (r->offset > s->size || patch_width > s->size - r->offset) {
                     diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
                              "Out-of-bounds relocation offset %llu (size %zu) in '%s:%s'",
@@ -746,68 +798,145 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
                     }
                 }
 
-                switch (r->type) {
-                    case AK_R_X86_64_NONE:
-                        break;
-                    case AK_R_X86_64_PC32:
-                    case AK_R_X86_64_PLT32: {
-                        uint64_t target = (dyn_imp >= 0) ? (plt_vaddr + dyn_imports[dyn_imp].plt_off) : S;
-                        int64_t val = (int64_t)target + r->addend - (int64_t)P;
-                        int32_t v32 = (int32_t)val;
-                        memcpy(patch, &v32, 4);
-                        break;
-                    }
-                    case AK_R_X86_64_GOTPCREL:
-                    case AK_R_X86_64_GOTPCRELX:
-                    case AK_R_X86_64_REX_GOTPCRELX: {
-                        if (dyn_imp >= 0) {
-                            uint64_t gslot = got_vaddr + dyn_imports[dyn_imp].got_off;
-                            int32_t v32 = (int32_t)((int64_t)gslot + r->addend - (int64_t)P);
-                            memcpy(patch, &v32, 4);
-                        } else {
-                            /* Relax movq sym@GOTPCREL(%rip), %reg -> leaq sym(%rip), %reg when defined locally */
-                            if (r->offset >= 2 && (sec_off + r->offset) >= 2 && patch[-2] == 0x8Bu) {
-                                patch[-2] = 0x8Du; /* mov -> lea */
+                if (is_arm64) {
+                    switch (r->type) {
+                        case AK_R_AARCH64_NONE:
+                            break;
+                        case AK_R_AARCH64_ABS64: {
+                            if (dyn_imp >= 0 && is_dyn_elf) {
+                                LinkRela64 dr = {0};
+                                dr.r_offset = P;
+                                dr.r_info = (((uint64_t)dyn_import_sym_idx[dyn_imp]) << 32) | AK_R_AARCH64_ABS64;
+                                dr.r_addend = r->addend;
+                                lv_append(&rela_dyn, &dr, sizeof(dr));
+                                uint64_t z64 = 0;
+                                memcpy(patch, &z64, 8);
+                            } else if (cfg->kind == LINK_EXEC_DYNAMIC || cfg->kind == LINK_EXEC_STATIC) {
+                                uint64_t val64 = S + (uint64_t)r->addend;
+                                memcpy(patch, &val64, 8);
+                            } else {
+                                LinkRela64 dr = {0};
+                                dr.r_offset = P;
+                                dr.r_info = AK_R_AARCH64_RELATIVE;
+                                dr.r_addend = (int64_t)S + r->addend;
+                                lv_append(&rela_dyn, &dr, sizeof(dr));
+                                uint64_t val64 = S + (uint64_t)r->addend;
+                                memcpy(patch, &val64, 8);
                             }
+                            break;
+                        }
+                        case AK_R_AARCH64_PREL32: {
                             int32_t v32 = (int32_t)((int64_t)S + r->addend - (int64_t)P);
                             memcpy(patch, &v32, 4);
+                            break;
                         }
-                        break;
-                    }
-                    case AK_R_X86_64_64: {
-                        if (dyn_imp >= 0 && is_dyn_elf) {
-                            LinkRela64 dr = {0};
-                            dr.r_offset = P;
-                            dr.r_info = (((uint64_t)dyn_import_sym_idx[dyn_imp]) << 32) | AK_R_X86_64_64;
-                            dr.r_addend = r->addend;
-                            lv_append(&rela_dyn, &dr, sizeof(dr));
-                            uint64_t z64 = 0;
-                            memcpy(patch, &z64, 8);
-                        } else if (cfg->kind == LINK_EXEC_DYNAMIC || cfg->kind == LINK_EXEC_STATIC) {
-                            uint64_t val64 = S + (uint64_t)r->addend;
-                            memcpy(patch, &val64, 8);
-                        } else {
-                            LinkRela64 dr = {0};
-                            dr.r_offset = P;
-                            dr.r_info = AK_R_X86_64_RELATIVE;
-                            dr.r_addend = (int64_t)S + r->addend;
-                            lv_append(&rela_dyn, &dr, sizeof(dr));
-                            uint64_t val64 = S + (uint64_t)r->addend;
-                            memcpy(patch, &val64, 8);
+                        case AK_R_AARCH64_ADR_PREL_PG_HI21: {
+                            int64_t target_va = (int64_t)S + r->addend;
+                            int64_t imm = ((target_va & ~0xFFFLL) - (int64_t)(P & ~0xFFFULL)) >> 12;
+                            uint32_t insn = 0;
+                            memcpy(&insn, patch, 4);
+                            insn = (insn & ~((3u << 29) | (0x7FFFFu << 5))) |
+                                   (((uint32_t)imm & 3u) << 29) |
+                                   ((((uint32_t)imm >> 2) & 0x7FFFFu) << 5);
+                            memcpy(patch, &insn, 4);
+                            break;
                         }
-                        break;
+                        case AK_R_AARCH64_ADD_ABS_LO12_NC: {
+                            uint32_t lo12 = (uint32_t)(((int64_t)S + r->addend) & 0xFFFLL);
+                            uint32_t insn = 0;
+                            memcpy(&insn, patch, 4);
+                            insn = (insn & ~(0xFFFu << 10)) | (lo12 << 10);
+                            memcpy(patch, &insn, 4);
+                            break;
+                        }
+                        case AK_R_AARCH64_LDST64_ABS_LO12_NC: {
+                            uint32_t lo12 = (uint32_t)((((int64_t)S + r->addend) & 0xFFFLL) >> 3);
+                            uint32_t insn = 0;
+                            memcpy(&insn, patch, 4);
+                            insn = (insn & ~(0xFFFu << 10)) | (lo12 << 10);
+                            memcpy(patch, &insn, 4);
+                            break;
+                        }
+                        case AK_R_AARCH64_JUMP26:
+                        case AK_R_AARCH64_CALL26: {
+                            uint64_t target = (dyn_imp >= 0) ? (plt_vaddr + dyn_imports[dyn_imp].plt_off) : S;
+                            int64_t off26 = ((int64_t)target + r->addend - (int64_t)P) >> 2;
+                            uint32_t insn = 0;
+                            memcpy(&insn, patch, 4);
+                            insn = (insn & ~0x03FFFFFFu) | ((uint32_t)off26 & 0x03FFFFFFu);
+                            memcpy(patch, &insn, 4);
+                            break;
+                        }
+                        default:
+                            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                     "Unsupported AArch64 relocation type %u in '%s'", r->type, o->origin);
+                            ok = false;
+                            break;
                     }
-                    case AK_R_X86_64_32:
-                    case AK_R_X86_64_32S: {
-                        uint32_t v32 = (uint32_t)((int64_t)S + r->addend);
-                        memcpy(patch, &v32, 4);
-                        break;
+                } else {
+                    switch (r->type) {
+                        case AK_R_X86_64_NONE:
+                            break;
+                        case AK_R_X86_64_PC32:
+                        case AK_R_X86_64_PLT32: {
+                            uint64_t target = (dyn_imp >= 0) ? (plt_vaddr + dyn_imports[dyn_imp].plt_off) : S;
+                            int64_t val = (int64_t)target + r->addend - (int64_t)P;
+                            int32_t v32 = (int32_t)val;
+                            memcpy(patch, &v32, 4);
+                            break;
+                        }
+                        case AK_R_X86_64_GOTPCREL:
+                        case AK_R_X86_64_GOTPCRELX:
+                        case AK_R_X86_64_REX_GOTPCRELX: {
+                            if (dyn_imp >= 0) {
+                                uint64_t gslot = got_vaddr + dyn_imports[dyn_imp].got_off;
+                                int32_t v32 = (int32_t)((int64_t)gslot + r->addend - (int64_t)P);
+                                memcpy(patch, &v32, 4);
+                            } else {
+                                /* Relax movq sym@GOTPCREL(%rip), %reg -> leaq sym(%rip), %reg when defined locally */
+                                if (r->offset >= 2 && (sec_off + r->offset) >= 2 && patch[-2] == 0x8Bu) {
+                                    patch[-2] = 0x8Du; /* mov -> lea */
+                                }
+                                int32_t v32 = (int32_t)((int64_t)S + r->addend - (int64_t)P);
+                                memcpy(patch, &v32, 4);
+                            }
+                            break;
+                        }
+                        case AK_R_X86_64_64: {
+                            if (dyn_imp >= 0 && is_dyn_elf) {
+                                LinkRela64 dr = {0};
+                                dr.r_offset = P;
+                                dr.r_info = (((uint64_t)dyn_import_sym_idx[dyn_imp]) << 32) | AK_R_X86_64_64;
+                                dr.r_addend = r->addend;
+                                lv_append(&rela_dyn, &dr, sizeof(dr));
+                                uint64_t z64 = 0;
+                                memcpy(patch, &z64, 8);
+                            } else if (cfg->kind == LINK_EXEC_DYNAMIC || cfg->kind == LINK_EXEC_STATIC) {
+                                uint64_t val64 = S + (uint64_t)r->addend;
+                                memcpy(patch, &val64, 8);
+                            } else {
+                                LinkRela64 dr = {0};
+                                dr.r_offset = P;
+                                dr.r_info = AK_R_X86_64_RELATIVE;
+                                dr.r_addend = (int64_t)S + r->addend;
+                                lv_append(&rela_dyn, &dr, sizeof(dr));
+                                uint64_t val64 = S + (uint64_t)r->addend;
+                                memcpy(patch, &val64, 8);
+                            }
+                            break;
+                        }
+                        case AK_R_X86_64_32:
+                        case AK_R_X86_64_32S: {
+                            uint32_t v32 = (uint32_t)((int64_t)S + r->addend);
+                            memcpy(patch, &v32, 4);
+                            break;
+                        }
+                        default:
+                            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                     "Unsupported x86-64 relocation type %u in '%s'", r->type, o->origin);
+                            ok = false;
+                            break;
                     }
-                    default:
-                        diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
-                                 "Unsupported x86-64 relocation type %u in '%s'", r->type, o->origin);
-                        ok = false;
-                        break;
                 }
             }
         }
@@ -942,7 +1071,7 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
     eh.e_ident[0] = 0x7F; eh.e_ident[1] = 'E'; eh.e_ident[2] = 'L'; eh.e_ident[3] = 'F';
     eh.e_ident[4] = 2; eh.e_ident[5] = 1; eh.e_ident[6] = 1;
     eh.e_type = (cfg->kind == LINK_SHARED_LIB) ? AK_ET_DYN : AK_ET_EXEC;
-    eh.e_machine = AK_EM_X86_64;
+    eh.e_machine = eff_machine;
     eh.e_version = 1;
     eh.e_entry = entry_vaddr;
     eh.e_phoff = sizeof(LinkEhdr64);
@@ -1067,7 +1196,7 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
 
         sh[si].sh_name = shn_plt; sh[si].sh_type = AK_SHT_PROGBITS; sh[si].sh_flags = 6;
         sh[si].sh_addr = plt_vaddr; sh[si].sh_offset = off_plt;
-        sh[si].sh_size = plt_buf.len; sh[si].sh_addralign = 16; sh[si].sh_entsize = 8; si++;
+        sh[si].sh_size = plt_buf.len; sh[si].sh_addralign = 16; sh[si].sh_entsize = is_arm64 ? 16 : 8; si++;
 
         sh[si].sh_name = shn_dynamic; sh[si].sh_type = AK_SHT_DYNAMIC; sh[si].sh_flags = 3;
         sh[si].sh_addr = base_vaddr + off_dynamic; sh[si].sh_offset = off_dynamic;

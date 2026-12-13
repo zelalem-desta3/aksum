@@ -1,5 +1,6 @@
 import express from 'express';
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -417,6 +418,421 @@ class AksumLspBridge {
 
 const lspBridge = new AksumLspBridge();
 
+interface DapStackFrame {
+  id: number;
+  name: string;
+  line: number;
+  column: number;
+  instructionPointerReference?: string;
+  source?: { name?: string; path?: string };
+}
+
+interface DapVariable {
+  name: string;
+  value: string;
+  type?: string;
+  variablesReference: number;
+}
+
+interface DapSessionState {
+  status: 'stopped' | 'terminated' | 'running';
+  reason?: string;
+  exitCode?: number;
+  frames: DapStackFrame[];
+  locals: DapVariable[];
+  registers: DapVariable[];
+  output: string;
+  breakpoints: Array<{ id: number; verified: boolean; line: number }>;
+}
+
+class AksumDapSession {
+  readonly id = randomUUID();
+  readonly tmpDir: string;
+  readonly sourcePath: string;
+  private proc: ChildProcessWithoutNullStreams;
+  private seq = 1;
+  private buffer = Buffer.alloc(0);
+  private pending = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void }>();
+  private eventWaiters: Array<{ resolve: (ev: { event: string; body?: Record<string, unknown> }) => void }> = [];
+  private queuedEvents: Array<{ event: string; body?: Record<string, unknown> }> = [];
+  private status: 'stopped' | 'terminated' | 'running' = 'running';
+  private reason = '';
+  private exitCode: number | undefined;
+  private outputBuf = '';
+  private lastBreakpoints: Array<{ id: number; verified: boolean; line: number }> = [];
+  lastActivity = Date.now();
+
+  constructor(tmpDir: string, sourcePath: string, exePath: string) {
+    this.tmpDir = tmpDir;
+    this.sourcePath = sourcePath;
+    this.proc = spawn(AKSUM_BIN, ['dap'], {
+      cwd: path.dirname(sourcePath),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, AKSUM_STD_DIR: STD_DIR },
+    });
+    this.proc.stdout.on('data', (chunk: Buffer) => this.onStdout(chunk));
+    this.proc.stderr.on('data', (chunk: Buffer) => {
+      if (this.outputBuf.length < 32768) {
+        this.outputBuf += chunk.toString('utf8');
+      }
+    });
+    this.proc.on('exit', (code) => {
+      this.status = 'terminated';
+      if (this.exitCode === undefined && typeof code === 'number') this.exitCode = code;
+      for (const p of this.pending.values()) p.reject(new Error('DAP process exited'));
+      this.pending.clear();
+      this.pushEvent({ event: 'terminated', body: { exitCode: this.exitCode ?? 0 } });
+    });
+    void exePath;
+  }
+
+  private pushEvent(ev: { event: string; body?: Record<string, unknown> }): void {
+    const waiter = this.eventWaiters.shift();
+    if (waiter) waiter.resolve(ev);
+    else this.queuedEvents.push(ev);
+  }
+
+  private onStdout(chunk: Buffer): void {
+    this.buffer = Buffer.concat([this.buffer, chunk]);
+    for (;;) {
+      const sep = this.buffer.indexOf('\r\n\r\n');
+      if (sep === -1) break;
+      const hdr = this.buffer.subarray(0, sep).toString('ascii');
+      const m = /Content-Length:\s*(\d+)/i.exec(hdr);
+      if (!m) {
+        this.buffer = this.buffer.subarray(sep + 4);
+        continue;
+      }
+      const clen = Number(m[1]);
+      const msgStart = sep + 4;
+      if (this.buffer.length < msgStart + clen) break;
+      const bodyStr = this.buffer.subarray(msgStart, msgStart + clen).toString('utf8');
+      this.buffer = this.buffer.subarray(msgStart + clen);
+      try {
+        const msg = JSON.parse(bodyStr) as {
+          type?: string;
+          request_seq?: number;
+          success?: boolean;
+          message?: string;
+          body?: Record<string, unknown>;
+          event?: string;
+        };
+        if (msg.type === 'response' && typeof msg.request_seq === 'number') {
+          const waiter = this.pending.get(msg.request_seq);
+          if (waiter) {
+            this.pending.delete(msg.request_seq);
+            if (msg.success === false) {
+              waiter.reject(new Error(msg.message || 'DAP request failed'));
+            } else {
+              waiter.resolve(msg.body ?? {});
+            }
+          }
+        } else if (msg.type === 'event' && msg.event) {
+          if (msg.event === 'stopped') {
+            this.status = 'stopped';
+            this.reason = String(msg.body?.reason ?? 'breakpoint');
+          } else if (msg.event === 'exited') {
+            if (typeof msg.body?.exitCode === 'number') this.exitCode = msg.body.exitCode;
+          } else if (msg.event === 'terminated') {
+            this.status = 'terminated';
+          }
+          this.pushEvent({ event: msg.event, body: msg.body });
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    }
+  }
+
+  private sendRequest(command: string, args: unknown = undefined, timeoutMs = 4000): Promise<Record<string, unknown>> {
+    this.lastActivity = Date.now();
+    const seq = this.seq++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(seq);
+        reject(new Error(`DAP '${command}' timed out`));
+      }, timeoutMs);
+      this.pending.set(seq, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve((v as Record<string, unknown>) ?? {});
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      const json = JSON.stringify({ seq, type: 'request', command, arguments: args ?? {} });
+      const bytes = Buffer.from(json, 'utf8');
+      const header = Buffer.from(`Content-Length: ${bytes.length}\r\n\r\n`, 'ascii');
+      this.proc.stdin.write(Buffer.concat([header, bytes]));
+    });
+  }
+
+  private waitForStopOrExit(timeoutMs = 3500): Promise<void> {
+    return new Promise((resolve) => {
+      const deadline = Date.now() + timeoutMs;
+      const checkNext = () => {
+        while (this.queuedEvents.length > 0) {
+          const ev = this.queuedEvents.shift()!;
+          if (ev.event === 'stopped' || ev.event === 'terminated') {
+            resolve();
+            return;
+          }
+        }
+        const rem = deadline - Date.now();
+        if (rem <= 0) {
+          resolve();
+          return;
+        }
+        const t = setTimeout(() => {
+          const idx = this.eventWaiters.findIndex((w) => w.resolve === onEv);
+          if (idx !== -1) this.eventWaiters.splice(idx, 1);
+          resolve();
+        }, rem);
+        const onEv = (ev: { event: string }) => {
+          clearTimeout(t);
+          if (ev.event === 'stopped' || ev.event === 'terminated') resolve();
+          else checkNext();
+        };
+        this.eventWaiters.push({ resolve: onEv });
+      };
+      checkNext();
+    });
+  }
+
+  private async collectState(): Promise<DapSessionState> {
+    if (this.status !== 'stopped') {
+      return {
+        status: this.status,
+        reason: this.reason,
+        exitCode: this.exitCode,
+        frames: [],
+        locals: [],
+        registers: [],
+        output: this.outputBuf,
+        breakpoints: this.lastBreakpoints,
+      };
+    }
+    try {
+      const [stRes, locRes, regRes] = await Promise.all([
+        this.sendRequest('stackTrace', { threadId: 1 }),
+        this.sendRequest('variables', { variablesReference: 1000 }),
+        this.sendRequest('variables', { variablesReference: 2000 }),
+      ]);
+      return {
+        status: this.status,
+        reason: this.reason,
+        exitCode: this.exitCode,
+        frames: Array.isArray(stRes.stackFrames) ? (stRes.stackFrames as DapStackFrame[]) : [],
+        locals: Array.isArray(locRes.variables) ? (locRes.variables as DapVariable[]) : [],
+        registers: Array.isArray(regRes.variables) ? (regRes.variables as DapVariable[]) : [],
+        output: this.outputBuf,
+        breakpoints: this.lastBreakpoints,
+      };
+    } catch {
+      return {
+        status: this.status,
+        reason: this.reason,
+        exitCode: this.exitCode,
+        frames: [],
+        locals: [],
+        registers: [],
+        output: this.outputBuf,
+        breakpoints: this.lastBreakpoints,
+      };
+    }
+  }
+
+  async boot(exePath: string, bpLines: number[], stopOnEntry: boolean): Promise<DapSessionState> {
+    await this.sendRequest('initialize', { adapterID: 'aksum' });
+    await this.sendRequest('launch', { program: exePath, stopOnEntry });
+    await this.applyBreakpoints(bpLines);
+    this.queuedEvents = this.queuedEvents.filter((e) => e.event !== 'stopped' && e.event !== 'terminated');
+    this.status = 'running';
+    await this.sendRequest('configurationDone');
+    await this.waitForStopOrExit(4000);
+    return this.collectState();
+  }
+
+  async applyBreakpoints(bpLines: number[]): Promise<Array<{ id: number; verified: boolean; line: number }>> {
+    const clean = bpLines
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 100000)
+      .slice(0, 64)
+      .map((line) => ({ line }));
+    const res = await this.sendRequest('setBreakpoints', {
+      source: { path: this.sourcePath },
+      breakpoints: clean,
+    });
+    const list = Array.isArray(res.breakpoints)
+      ? (res.breakpoints as Array<{ id: number; verified: boolean; line: number }>)
+      : [];
+    this.lastBreakpoints = list;
+    return list;
+  }
+
+  async stepOrContinue(action: 'continue' | 'next' | 'stepIn' | 'stepOut'): Promise<DapSessionState> {
+    if (this.status === 'terminated') return this.collectState();
+    this.queuedEvents = this.queuedEvents.filter((e) => e.event !== 'stopped' && e.event !== 'terminated');
+    this.status = 'running';
+    await this.sendRequest(action, { threadId: 1 });
+    await this.waitForStopOrExit(4000);
+    return this.collectState();
+  }
+
+  async evaluate(expression: string): Promise<{ result: string; type?: string }> {
+    const res = await this.sendRequest('evaluate', { expression: expression.slice(0, 256), frameId: 0 });
+    return { result: String(res.result ?? ''), type: res.type ? String(res.type) : undefined };
+  }
+
+  async terminate(): Promise<void> {
+    try {
+      await this.sendRequest('disconnect', {}, 800);
+    } catch {
+      // Ignore shutdown errors
+    }
+    if (!this.proc.killed) this.proc.kill('SIGTERM');
+    try {
+      fs.rmSync(this.tmpDir, { recursive: true, force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
+class AksumDapManager {
+  private sessions = new Map<string, AksumDapSession>();
+
+  private pruneExpired(): void {
+    const cutoff = Date.now() - 5 * 60 * 1000;
+    for (const [id, sess] of this.sessions.entries()) {
+      if (sess.lastActivity < cutoff) {
+        this.sessions.delete(id);
+        void sess.terminate();
+      }
+    }
+  }
+
+  async start(absSourcePath: string, bpLines: number[], stopOnEntry: boolean) {
+    this.pruneExpired();
+    while (this.sessions.size >= 4) {
+      const oldest = this.sessions.keys().next().value;
+      if (!oldest) break;
+      const s = this.sessions.get(oldest);
+      this.sessions.delete(oldest);
+      if (s) await s.terminate();
+    }
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aksum_dap_'));
+    const exePath = path.join(tmpDir, 'debug_target');
+    const cwd = findProjectRootForFile(absSourcePath);
+    const build = await runAksumCmd(
+      ['build', absSourcePath, '-o', exePath, '--std-dir', STD_DIR, '-O0'],
+      cwd,
+      10000,
+    );
+    if (build.exitCode !== 0 || !fs.existsSync(exePath)) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      throw new Error(build.stderr || build.stdout || 'Debug build failed');
+    }
+    const session = new AksumDapSession(tmpDir, absSourcePath, exePath);
+    this.sessions.set(session.id, session);
+    const state = await session.boot(exePath, bpLines, stopOnEntry);
+    return { sessionId: session.id, state };
+  }
+
+  get(sessionId: string): AksumDapSession | undefined {
+    return this.sessions.get(sessionId);
+  }
+
+  async stop(sessionId: string): Promise<void> {
+    const sess = this.sessions.get(sessionId);
+    if (sess) {
+      this.sessions.delete(sessionId);
+      await sess.terminate();
+    }
+  }
+
+  shutdownAll(): void {
+    for (const sess of this.sessions.values()) {
+      void sess.terminate();
+    }
+    this.sessions.clear();
+  }
+}
+
+const dapManager = new AksumDapManager();
+
+interface SearchMatch {
+  path: string;
+  line: number;
+  column: number;
+  preview: string;
+}
+
+function searchWorkspace(query: string, maxResults = 150): SearchMatch[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [];
+  const matches: SearchMatch[] = [];
+  const walk = (dir: string, relBase: string) => {
+    if (matches.length >= maxResults) return;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (matches.length >= maxResults) break;
+      if (ent.name === 'target' || ent.name === '.aksum' || ent.name === '.git' || ent.name === 'node_modules') {
+        continue;
+      }
+      const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, rel);
+      } else if (ent.isFile()) {
+        const st = fs.statSync(full);
+        if (st.size > 512 * 1024) continue;
+        const txt = fs.readFileSync(full, 'utf8');
+        const lines = txt.split('\n');
+        for (let i = 0; i < lines.length; i++) {
+          const col = lines[i].toLowerCase().indexOf(needle);
+          if (col !== -1) {
+            matches.push({
+              path: rel,
+              line: i,
+              column: col,
+              preview: lines[i].trim().slice(0, 140),
+            });
+            if (matches.length >= maxResults) break;
+          }
+        }
+      }
+    }
+  };
+  walk(WORKSPACE_ROOT, '');
+  return matches;
+}
+
+function splitCommandArgs(input: string): string[] {
+  const args: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur.length > 0) {
+        args.push(cur);
+        cur = '';
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.length > 0) args.push(cur);
+  return args;
+}
+
 async function startServer() {
   ensureStarterWorkspace();
   const app = express();
@@ -679,6 +1095,229 @@ async function startServer() {
     }
   });
 
+  app.get('/api/search', (req, res) => {
+    try {
+      const q = String(req.query.q ?? '');
+      const results = searchWorkspace(q, 150);
+      res.json({ ok: true, results });
+    } catch (err: unknown) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/pkg/action', async (req, res) => {
+    try {
+      const { path: rel, action, name, version, localPath } = req.body as {
+        path?: string;
+        action?: string;
+        name?: string;
+        version?: string;
+        localPath?: string;
+      };
+      const abs = rel ? resolveConfinedPath(rel) : WORKSPACE_ROOT;
+      const cwd = findProjectRootForFile(abs);
+      let args: string[] = [];
+      if (action === 'install') {
+        args = ['pkg', 'install'];
+      } else if (action === 'list') {
+        args = ['pkg', 'list'];
+      } else if (action === 'graph') {
+        args = ['pkg', 'graph'];
+      } else if (action === 'add') {
+        if (!name || !/^[a-zA-Z0-9_-]{1,64}$/.test(name)) {
+          res.status(400).json({ ok: false, error: 'Invalid package name' });
+          return;
+        }
+        const ver = version?.trim() || '0.1.0';
+        if (!/^[a-zA-Z0-9._-]{1,32}$/.test(ver)) {
+          res.status(400).json({ ok: false, error: 'Invalid package version' });
+          return;
+        }
+        args = ['pkg', 'add', name, ver];
+        if (localPath && localPath.trim()) {
+          const absPkg = resolveConfinedPath(localPath.trim());
+          args.push('--path', absPkg);
+        }
+      } else {
+        res.status(400).json({ ok: false, error: 'Unsupported package action' });
+        return;
+      }
+      const out = await runAksumCmd(args, cwd, 10000);
+      res.json({ ok: out.exitCode === 0, ...out });
+    } catch (err: unknown) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/debug/start', async (req, res) => {
+    try {
+      const { path: rel, breakpoints = [], stopOnEntry = true } = req.body as {
+        path?: string;
+        breakpoints?: number[];
+        stopOnEntry?: boolean;
+      };
+      const abs = resolveConfinedPath(rel ?? '');
+      const cleanBps = Array.isArray(breakpoints)
+        ? breakpoints.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 1)
+        : [];
+      const started = await dapManager.start(abs, cleanBps, Boolean(stopOnEntry));
+      res.json({ ok: true, ...started });
+    } catch (err: unknown) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/debug/command', async (req, res) => {
+    try {
+      const { sessionId, action, expression, breakpoints } = req.body as {
+        sessionId?: string;
+        action?: string;
+        expression?: string;
+        breakpoints?: number[];
+      };
+      if (!sessionId || !action) {
+        res.status(400).json({ ok: false, error: 'sessionId and action are required' });
+        return;
+      }
+      if (action === 'stop') {
+        await dapManager.stop(sessionId);
+        res.json({ ok: true, stopped: true });
+        return;
+      }
+      const sess = dapManager.get(sessionId);
+      if (!sess) {
+        res.status(404).json({ ok: false, error: 'Debug session not found' });
+        return;
+      }
+      if (action === 'evaluate') {
+        if (!expression || typeof expression !== 'string') {
+          res.status(400).json({ ok: false, error: 'expression is required' });
+          return;
+        }
+        const evalRes = await sess.evaluate(expression);
+        res.json({ ok: true, evalResult: evalRes });
+        return;
+      }
+      if (action === 'setBreakpoints') {
+        const cleanBps = Array.isArray(breakpoints)
+          ? breakpoints.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 1)
+          : [];
+        const updated = await sess.applyBreakpoints(cleanBps);
+        res.json({ ok: true, breakpoints: updated });
+        return;
+      }
+      if (action === 'continue' || action === 'next' || action === 'stepIn' || action === 'stepOut') {
+        const state = await sess.stepOrContinue(action);
+        res.json({ ok: true, state });
+        return;
+      }
+      res.status(400).json({ ok: false, error: `Unsupported debug action '${action}'` });
+    } catch (err: unknown) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/terminal', async (req, res) => {
+    try {
+      const { command, path: activeRel } = req.body as { command?: string; path?: string };
+      if (!command || typeof command !== 'string' || command.length > 512) {
+        res.status(400).json({ ok: false, error: 'Invalid command' });
+        return;
+      }
+      const tokens = splitCommandArgs(command.trim());
+      if (tokens.length === 0) {
+        res.json({ ok: true, exitCode: 0, stdout: '', stderr: '' });
+        return;
+      }
+      const baseCwd = activeRel
+        ? findProjectRootForFile(resolveConfinedPath(activeRel))
+        : WORKSPACE_ROOT;
+      const bin = tokens[0];
+      if (bin === 'help') {
+        res.json({
+          ok: true,
+          exitCode: 0,
+          stdout:
+            'Allowed workspace commands:\n  aksum version | check <file> | build <file> [-O0..-O3] | run <file> | test | fmt <file> | lint <file> | doc <file> | pkg <list|graph|install>\n  ls [rel_path]\n  cat <rel_path>\n  pwd',
+          stderr: '',
+        });
+        return;
+      }
+      if (bin === 'pwd') {
+        res.json({
+          ok: true,
+          exitCode: 0,
+          stdout: path.relative(WORKSPACE_ROOT, baseCwd) || '.',
+          stderr: '',
+        });
+        return;
+      }
+      const confineTerminalPath = (rawArg: string): string => {
+        if (path.isAbsolute(rawArg)) return resolveConfinedPath(rawArg);
+        const fromCwd = path.resolve(baseCwd, rawArg);
+        const rel = fs.existsSync(fromCwd)
+          ? path.relative(WORKSPACE_ROOT, fromCwd)
+          : rawArg;
+        return resolveConfinedPath(rel);
+      };
+      if (bin === 'ls') {
+        const targetDir = tokens[1] ? confineTerminalPath(tokens[1]) : baseCwd;
+        const st = fs.statSync(targetDir);
+        const list = st.isDirectory()
+          ? fs.readdirSync(targetDir, { withFileTypes: true }).map((e) => (e.isDirectory() ? `${e.name}/` : e.name))
+          : [path.basename(targetDir)];
+        res.json({ ok: true, exitCode: 0, stdout: list.join('\n'), stderr: '' });
+        return;
+      }
+      if (bin === 'cat') {
+        if (!tokens[1]) {
+          res.status(400).json({ ok: false, error: 'cat requires a workspace file path' });
+          return;
+        }
+        const targetFile = confineTerminalPath(tokens[1]);
+        const content = fs.readFileSync(targetFile, 'utf8');
+        res.json({ ok: true, exitCode: 0, stdout: content.slice(0, 65536), stderr: '' });
+        return;
+      }
+      if (bin === 'aksum') {
+        const sub = tokens[1] ?? '';
+        const allowedSubs = new Set(['version', '--version', '--help', 'check', 'build', 'run', 'test', 'fmt', 'lint', 'doc', 'pkg']);
+        if (!allowedSubs.has(sub)) {
+          res.status(400).json({ ok: false, error: `Unsupported aksum subcommand '${sub}'` });
+          return;
+        }
+        const safeArgs = [sub];
+        for (let i = 2; i < tokens.length; i++) {
+          const arg = tokens[i];
+          if (arg === '--std-dir' || arg === '-o') {
+            i++;
+            continue;
+          }
+          if (arg.startsWith('-')) {
+            safeArgs.push(arg);
+          } else if (sub !== 'pkg') {
+            safeArgs.push(confineTerminalPath(arg));
+          } else {
+            if (!/^[a-zA-Z0-9._-]+$/.test(arg)) throw new Error(`Invalid package argument '${arg}'`);
+            safeArgs.push(arg);
+          }
+        }
+        if (['check', 'build', 'run', 'test'].includes(sub)) {
+          safeArgs.push('--std-dir', STD_DIR);
+        }
+        const out = await runAksumCmd(safeArgs, baseCwd, 8000);
+        res.json({ ok: out.exitCode === 0, ...out });
+        return;
+      }
+      res.status(400).json({
+        ok: false,
+        error: `Command '${bin}' not permitted. Run 'help' to see supported toolchain commands.`,
+      });
+    } catch (err: unknown) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -700,6 +1339,7 @@ async function startServer() {
 
   const cleanup = () => {
     lspBridge.shutdown();
+    dapManager.shutdownAll();
     server.close();
   };
   process.on('SIGINT', cleanup);

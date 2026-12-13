@@ -64,11 +64,17 @@
 #define AK_R_X86_64_REX_GOTPCRELX 42
 
 /* AArch64 Relocation Types */
+#define AK_R_AARCH64_NONE                 0
 #define AK_R_AARCH64_ABS64                257
+#define AK_R_AARCH64_PREL32               261
 #define AK_R_AARCH64_ADR_PREL_PG_HI21     275
 #define AK_R_AARCH64_ADD_ABS_LO12_NC      277
 #define AK_R_AARCH64_JUMP26               282
 #define AK_R_AARCH64_CALL26               283
+#define AK_R_AARCH64_LDST64_ABS_LO12_NC   286
+#define AK_R_AARCH64_GLOB_DAT             1025
+#define AK_R_AARCH64_JUMP_SLOT            1026
+#define AK_R_AARCH64_RELATIVE             1027
 
 typedef struct {
     uint64_t offset;

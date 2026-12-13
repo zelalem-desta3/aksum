@@ -703,6 +703,9 @@ static void emit_function(FILE *out, const IRFunction *fn, size_t fn_idx) {
                     }
                     fprintf(out, "    jmp .Lfn_ret_%zu\n", fn_idx);
                     break;
+
+                case IR_PHI:
+                    break;
             }
         }
     }

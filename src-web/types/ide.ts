@@ -58,6 +58,49 @@ export interface PkgInfo {
   graphText: string;
 }
 
+export interface SearchMatch {
+  path: string;
+  line: number;
+  column: number;
+  preview: string;
+}
+
+export interface DapStackFrame {
+  id: number;
+  name: string;
+  line: number;
+  column: number;
+  instructionPointerReference?: string;
+  source?: { name?: string; path?: string };
+}
+
+export interface DapVariable {
+  name: string;
+  value: string;
+  type?: string;
+  variablesReference: number;
+}
+
+export interface DapSessionState {
+  status: 'stopped' | 'terminated' | 'running';
+  reason?: string;
+  exitCode?: number;
+  frames: DapStackFrame[];
+  locals: DapVariable[];
+  registers: DapVariable[];
+  output: string;
+  breakpoints: Array<{ id: number; verified: boolean; line: number }>;
+}
+
+export interface TerminalEntry {
+  id: number;
+  command: string;
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  durationMs?: number;
+}
+
 export interface RunBuildResponse {
   ok: boolean;
   exitCode?: number;

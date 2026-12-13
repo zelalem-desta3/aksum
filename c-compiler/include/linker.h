@@ -25,6 +25,7 @@ typedef struct {
     const char *entry_symbol;       /* default "_start" */
     const char *soname;             /* optional DT_SONAME for LINK_SHARED_LIB */
     LinkOutputKind kind;
+    uint16_t machine;               /* 0 = infer from input objects (AK_EM_X86_64 or AK_EM_AARCH64) */
     /* Optional debug sections to embed in final ELF */
     const uint8_t *aksum_dbg_buf;
     size_t aksum_dbg_size;

@@ -271,10 +271,16 @@ static bool compile_frontend_to_ir(const char *input_path,
         return false;
     }
 
+    if (input_path && input_path[0]) {
+        free(mod->source_file);
+        mod->source_file = ak_strdup(input_path);
+    }
+
     int opt_lvl = flags ? flags->opt_level : 2;
     bool opt_sz = flags ? flags->opt_size : false;
-    if (opt_lvl > 0) {
-        ir_optimize_level(mod, opt_lvl, opt_sz);
+    bool keep_ssa = flags && (flags->emit_llvm || flags->backend == AK_BACKEND_LLVM);
+    if (opt_lvl > 0 || keep_ssa) {
+        ir_optimize_ssa(mod, opt_lvl, opt_sz, keep_ssa);
     }
 
     if (!ir_verify(mod, diags)) {
@@ -569,6 +575,10 @@ static int cmd_build_or_run(const char *argv0,
         default_output_name(input_path, out_suffix, exe_path, sizeof(exe_path));
     }
 
+    AksumTargetArch target_arch = resolve_effective_target_arch(flags ? flags->target : NULL,
+                                                              flags && flags->emit_arm64_experimental);
+    bool is_arm64 = (target_arch == AK_TARGET_AARCH64_LINUX || target_arch == AK_TARGET_AARCH64_EXPERIMENTAL);
+
     /* If extra .ak source files were passed alongside main input, compile them to temp .o files */
     char extra_obj_dir[256] = {0};
     char extra_obj_paths[32][320];
@@ -587,7 +597,9 @@ static int cmd_build_or_run(const char *argv0,
             }
             snprintf(extra_obj_paths[i], sizeof(extra_obj_paths[i]), "%s/extra_%zu.o", extra_obj_dir, i);
             ElfObj obj;
-            bool ok_obj = codegen_elf64_build_module_obj(em, &obj, flags->freestanding, &diags) &&
+            bool ok_obj = (is_arm64
+                           ? codegen_arm64_build_module_obj(em, &obj, flags->freestanding, &diags)
+                           : codegen_elf64_build_module_obj(em, &obj, flags->freestanding, &diags)) &&
                           elf_obj_write_rel(extra_obj_paths[i], &obj, &diags);
             elf_obj_free(&obj);
             ir_module_free(em);
@@ -611,39 +623,19 @@ static int cmd_build_or_run(const char *argv0,
         diag_list_free(&diags);
         return 1;
     }
-
-    AksumTargetArch target_arch = resolve_effective_target_arch(flags ? flags->target : NULL,
-                                                              flags && flags->emit_arm64_experimental);
-    bool is_arm64 = (target_arch == AK_TARGET_AARCH64_LINUX || target_arch == AK_TARGET_AARCH64_EXPERIMENTAL);
-
-    if (flags->emit_asm && !run_after_build && flags->backend != AK_BACKEND_LLVM && !is_arm64) {
-        char asm_copy_path[4104];
-        snprintf(asm_copy_path, sizeof(asm_copy_path), "%s.s", exe_path);
-        codegen_x86_64_emit(mod, asm_copy_path, &diags);
-    }
-
-    bool built = false;
-    if (flags->emit_llvm && !run_after_build) {
-        built = codegen_llvm_emit_file_for_target(mod, target_arch, exe_path, &diags);
-    } else if (flags->backend == AK_BACKEND_LLVM) {
-        built = codegen_llvm_build(mod, target_arch, exe_path,
-                                   flags->emit_obj, flags->emit_asm, flags->opt_level, &diags);
-    } else if (is_arm64 && !run_after_build) {
-        CodegenBuildOpts opts = build_opts_from_flags(flags, bin_extras, bin_extra_cnt);
-        built = codegen_arm64_build_with_opts(mod, exe_path, &opts, &diags);
-    } else if (is_arm64 && run_after_build) {
-#if defined(__aarch64__)
-        CodegenBuildOpts opts = build_opts_from_flags(flags, bin_extras, bin_extra_cnt);
-        built = codegen_arm64_build_with_opts(mod, exe_path, &opts, &diags);
-#else
-        diag_add(&diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0,
-                 "Cannot execute AArch64 binary directly on x86_64 host (use 'aksum build --target aarch64-linux' to cross-compile)");
-        built = false;
-#endif
-    } else {
-        CodegenBuildOpts opts = build_opts_from_flags(flags, bin_extras, bin_extra_cnt);
-        built = codegen_elf64_build_with_opts(mod, exe_path, &opts, &diags);
-    }
+    CodegenBuildOpts opts = build_opts_from_flags(flags, bin_extras, bin_extra_cnt);
+    AksumBackendCompileRequest req = {
+        .mod = mod,
+        .target = target_arch,
+        .backend = flags ? flags->backend : AK_BACKEND_NATIVE,
+        .out_path = exe_path,
+        .emit_llvm = flags && flags->emit_llvm,
+        .emit_asm = flags && flags->emit_asm,
+        .run_after_build = run_after_build,
+        .opt_level = flags ? flags->opt_level : 2,
+        .build_opts = &opts
+    };
+    bool built = aksum_backend_compile(&req, &diags);
     ir_module_free(mod);
 
     if (extra_obj_dir[0]) {
@@ -784,24 +776,19 @@ static int cmd_project_build_or_run(const char *output_path,
             diag_list_free(&diags);
             return 1;
         }
-        if (flags->emit_asm && flags->backend != AK_BACKEND_LLVM && !is_arm64) {
-            char asm_copy[4104];
-            snprintf(asm_copy, sizeof(asm_copy), "%s.s", exe_path);
-            codegen_x86_64_emit(mod, asm_copy, &diags);
-        }
-        bool built = false;
-        if (flags->emit_llvm && !run_after_build) {
-            built = codegen_llvm_emit_file_for_target(mod, target_arch, exe_path, &diags);
-        } else if (flags->backend == AK_BACKEND_LLVM) {
-            built = codegen_llvm_build(mod, target_arch, exe_path,
-                                       flags->emit_obj, flags->emit_asm, flags->opt_level, &diags);
-        } else if (is_arm64 && !run_after_build) {
-            CodegenBuildOpts opts = build_opts_from_flags(flags, flags->extra_inputs, flags->extra_input_count);
-            built = codegen_arm64_build_with_opts(mod, exe_path, &opts, &diags);
-        } else {
-            CodegenBuildOpts opts = build_opts_from_flags(flags, flags->extra_inputs, flags->extra_input_count);
-            built = codegen_elf64_build_with_opts(mod, exe_path, &opts, &diags);
-        }
+        CodegenBuildOpts opts = build_opts_from_flags(flags, flags->extra_inputs, flags->extra_input_count);
+        AksumBackendCompileRequest req = {
+            .mod = mod,
+            .target = target_arch,
+            .backend = flags->backend,
+            .out_path = exe_path,
+            .emit_llvm = flags->emit_llvm,
+            .emit_asm = flags->emit_asm,
+            .run_after_build = run_after_build,
+            .opt_level = flags->opt_level,
+            .build_opts = &opts
+        };
+        bool built = aksum_backend_compile(&req, &diags);
         ir_module_free(mod);
         if (!built) {
             diag_print_all(&diags, entry);
@@ -846,9 +833,11 @@ static bool is_ar_archive_path(const char *path) {
 }
 
 static void inspect_inputs_for_runtime(const char *const *paths, size_t count,
-                                       bool *out_has_start, bool *out_needs_aksum_rt) {
+                                       bool *out_has_start, bool *out_needs_aksum_rt,
+                                       uint16_t *out_machine) {
     *out_has_start = false;
     *out_needs_aksum_rt = false;
+    if (out_machine) *out_machine = 0;
     DiagList tmp_diags;
     diag_list_init(&tmp_diags);
     for (size_t i = 0; i < count; i++) {
@@ -857,11 +846,15 @@ static void inspect_inputs_for_runtime(const char *const *paths, size_t count,
             size_t mcnt = 0;
             if (elf_ar_read_members(paths[i], &members, &mcnt, &tmp_diags)) {
                 for (size_t m = 0; m < mcnt; m++) {
+                    if (out_machine && *out_machine == 0 && members[m].machine != 0) {
+                        *out_machine = members[m].machine;
+                    }
                     for (size_t s = 1; s < members[m].sym_count; s++) {
                         const ElfObjSym *sym = &members[m].syms[s];
                         if (sym->sec_index != AK_SHN_UNDEF && strcmp(sym->name, "_start") == 0) *out_has_start = true;
                         if (sym->sec_index == AK_SHN_UNDEF && strncmp(sym->name, "aksum_rt_", 9) == 0) *out_needs_aksum_rt = true;
-                        if (sym->sec_index != AK_SHN_UNDEF && strcmp(sym->name, "_ak_main") == 0) *out_needs_aksum_rt = true;
+                        if (sym->sec_index != AK_SHN_UNDEF &&
+                            (strcmp(sym->name, "_ak_main") == 0 || strcmp(sym->name, "aksum_entry") == 0)) *out_needs_aksum_rt = true;
                     }
                     elf_obj_free(&members[m]);
                 }
@@ -870,11 +863,15 @@ static void inspect_inputs_for_runtime(const char *const *paths, size_t count,
         } else {
             ElfObj obj;
             if (elf_obj_read_rel_file(paths[i], &obj, &tmp_diags)) {
+                if (out_machine && *out_machine == 0 && obj.machine != 0) {
+                    *out_machine = obj.machine;
+                }
                 for (size_t s = 1; s < obj.sym_count; s++) {
                     const ElfObjSym *sym = &obj.syms[s];
                     if (sym->sec_index != AK_SHN_UNDEF && strcmp(sym->name, "_start") == 0) *out_has_start = true;
                     if (sym->sec_index == AK_SHN_UNDEF && strncmp(sym->name, "aksum_rt_", 9) == 0) *out_needs_aksum_rt = true;
-                    if (sym->sec_index != AK_SHN_UNDEF && strcmp(sym->name, "_ak_main") == 0) *out_needs_aksum_rt = true;
+                    if (sym->sec_index != AK_SHN_UNDEF &&
+                        (strcmp(sym->name, "_ak_main") == 0 || strcmp(sym->name, "aksum_entry") == 0)) *out_needs_aksum_rt = true;
                 }
                 elf_obj_free(&obj);
             }
@@ -940,7 +937,8 @@ static int cmd_link(int argc, char **argv) {
     diag_list_init(&diags);
 
     bool has_start = false, needs_rt = false;
-    inspect_inputs_for_runtime(inputs, input_cnt, &has_start, &needs_rt);
+    uint16_t detected_machine = 0;
+    inspect_inputs_for_runtime(inputs, input_cnt, &has_start, &needs_rt, &detected_machine);
 
     ElfObj rt_obj;
     bool include_rt = (!freestanding && !no_runtime && (needs_rt || (!shared && !has_start)));
@@ -948,7 +946,10 @@ static int cmd_link(int argc, char **argv) {
     size_t mem_cnt = 0;
     if (include_rt) {
         bool emit_start = (!shared && !has_start);
-        if (!codegen_elf64_build_runtime_obj(&rt_obj, emit_start, &diags)) {
+        bool ok_rt = (detected_machine == AK_EM_AARCH64)
+                     ? codegen_arm64_build_runtime_obj(&rt_obj, emit_start, &diags)
+                     : codegen_elf64_build_runtime_obj(&rt_obj, emit_start, &diags);
+        if (!ok_rt) {
             diag_print_all(&diags, "aksum link");
             diag_list_free(&diags);
             return 1;
@@ -969,6 +970,7 @@ static int cmd_link(int argc, char **argv) {
     cfg.output_path = out_path;
     cfg.entry_symbol = entry;
     cfg.soname = soname;
+    cfg.machine = detected_machine;
     cfg.kind = shared ? LINK_SHARED_LIB : (shared_lib_cnt > 0 ? LINK_EXEC_DYNAMIC : LINK_EXEC_STATIC);
 
     bool ok = aksum_link(&cfg, &diags);
@@ -1422,13 +1424,22 @@ int main(int argc, char **argv) {
             DiagList diags;
             diag_list_init(&diags);
             bool has_start = false, needs_rt = false;
-            inspect_inputs_for_runtime(link_inputs, cnt, &has_start, &needs_rt);
+            uint16_t detected_machine = 0;
+            inspect_inputs_for_runtime(link_inputs, cnt, &has_start, &needs_rt, &detected_machine);
+            if (detected_machine == 0 && flags.target) {
+                AksumTargetArch ta = resolve_effective_target_arch(flags.target, flags.emit_arm64_experimental);
+                if (ta == AK_TARGET_AARCH64_LINUX || ta == AK_TARGET_AARCH64_EXPERIMENTAL) detected_machine = AK_EM_AARCH64;
+            }
             ElfObj rt_obj;
             bool inc_rt = (!flags.freestanding && !flags.no_runtime && (needs_rt || (!flags.emit_shared && !has_start)));
             const ElfObj *mems[1];
             size_t mem_cnt = 0;
             if (inc_rt) {
-                if (!codegen_elf64_build_runtime_obj(&rt_obj, !flags.emit_shared && !has_start, &diags)) {
+                bool emit_start = (!flags.emit_shared && !has_start);
+                bool ok_rt = (detected_machine == AK_EM_AARCH64)
+                             ? codegen_arm64_build_runtime_obj(&rt_obj, emit_start, &diags)
+                             : codegen_elf64_build_runtime_obj(&rt_obj, emit_start, &diags);
+                if (!ok_rt) {
                     diag_print_all(&diags, input_path);
                     diag_list_free(&diags);
                     return 1;
@@ -1448,6 +1459,7 @@ int main(int argc, char **argv) {
             cfg.output_path = output_path ? output_path : (flags.emit_shared ? "libout.so" : "a.out");
             cfg.entry_symbol = "_start";
             cfg.soname = flags.soname;
+            cfg.machine = detected_machine;
             cfg.kind = flags.emit_shared ? LINK_SHARED_LIB : (flags.shared_lib_count > 0 ? LINK_EXEC_DYNAMIC : LINK_EXEC_STATIC);
             bool ok = aksum_link(&cfg, &diags);
             if (inc_rt) elf_obj_free(&rt_obj);

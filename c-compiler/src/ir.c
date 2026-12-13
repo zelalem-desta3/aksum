@@ -279,6 +279,10 @@ static void emit_inst(Lowerer *l, IRInst inst) {
         op_free(&inst.dest);
         op_free(&inst.src1);
         op_free(&inst.src2);
+        for (size_t pi = 0; pi < inst.phi_count; pi++) {
+            op_free(&inst.phi_args[pi].value);
+        }
+        free(inst.phi_args);
         free(inst.call_target);
         return;
     }
@@ -3067,6 +3071,7 @@ IRModule *ir_lower(const ASTNode *program, const SemanticContext *ctx, DiagList 
 
 void ir_module_free(IRModule *mod) {
     if (!mod) return;
+    free(mod->source_file);
     for (size_t i = 0; i < mod->string_count; i++) free(mod->strings[i]);
     free(mod->strings);
 
@@ -3094,6 +3099,10 @@ void ir_module_free(IRModule *mod) {
                 op_free(&bb->insts[k].dest);
                 op_free(&bb->insts[k].src1);
                 op_free(&bb->insts[k].src2);
+                for (size_t pi = 0; pi < bb->insts[k].phi_count; pi++) {
+                    op_free(&bb->insts[k].phi_args[pi].value);
+                }
+                free(bb->insts[k].phi_args);
                 free(bb->insts[k].call_target);
             }
             free(bb->insts);
@@ -3130,6 +3139,16 @@ void ir_module_dump(const IRModule *mod) {
                 printf("    ");
                 switch (ins->opcode) {
                     case IR_MOV: print_op(&ins->dest); printf(" = "); print_op(&ins->src1); break;
+                    case IR_PHI:
+                        print_op(&ins->dest);
+                        printf(" = phi [");
+                        for (size_t pi = 0; pi < ins->phi_count; pi++) {
+                            if (pi > 0) printf(", ");
+                            printf("bb_%zu: ", ins->phi_args[pi].pred_bb);
+                            print_op(&ins->phi_args[pi].value);
+                        }
+                        printf("]");
+                        break;
                     case IR_ADD: case IR_FADD: print_op(&ins->dest); printf(" = "); print_op(&ins->src1); printf(" + "); print_op(&ins->src2); break;
                     case IR_SUB: case IR_FSUB: print_op(&ins->dest); printf(" = "); print_op(&ins->src1); printf(" - "); print_op(&ins->src2); break;
                     case IR_MUL: case IR_FMUL: print_op(&ins->dest); printf(" = "); print_op(&ins->src1); printf(" * "); print_op(&ins->src2); break;

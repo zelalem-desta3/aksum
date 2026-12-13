@@ -3,6 +3,7 @@
 
 #include "codegen_elf64.h"
 #include "diag.h"
+#include "elf_obj.h"
 #include "ir.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -42,11 +43,32 @@ typedef struct {
     bool native_supported;
 } AksumTargetInfo;
 
+typedef struct {
+    const IRModule *mod;
+    AksumTargetArch target;
+    AksumBackendKind backend;
+    const char *out_path;
+    bool emit_llvm;
+    bool emit_asm;
+    bool run_after_build;
+    int opt_level;
+    const CodegenBuildOpts *build_opts;
+} AksumBackendCompileRequest;
+
+typedef struct AksumBackendOps {
+    const char *name;
+    bool (*emit_ir_text)(const IRModule *mod, AksumTargetArch target, const char *out_path, DiagList *diags);
+    bool (*emit_asm)(const IRModule *mod, AksumTargetArch target, const char *out_path, DiagList *diags);
+    bool (*build_artifact)(const AksumBackendCompileRequest *req, DiagList *diags);
+} AksumBackendOps;
+
 const char *aksum_target_name(AksumTargetArch target);
 bool aksum_resolve_target(const char *triple_or_alias, AksumTargetInfo *out);
 const char *aksum_backend_name(AksumBackendKind backend);
+const AksumBackendOps *aksum_get_backend_ops(AksumBackendKind backend, AksumTargetArch target);
+bool aksum_backend_compile(const AksumBackendCompileRequest *req, DiagList *diags);
 
-/* Typed LLVM IR emission and LLVM backend compilation (--emit-llvm / --backend llvm) */
+/* Typed SSA LLVM IR emission and LLVM backend compilation (--emit-llvm / --backend llvm) */
 bool codegen_llvm_emit_string(const IRModule *mod, char **out_text, size_t *out_len, DiagList *diags);
 bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch target,
                                          char **out_text, size_t *out_len, DiagList *diags);
@@ -60,5 +82,7 @@ bool codegen_llvm_build(const IRModule *mod, AksumTargetArch target, const char 
 bool codegen_arm64_emit_elf64(const IRModule *mod, const char *out_path, DiagList *diags);
 bool codegen_arm64_build_with_opts(const IRModule *mod, const char *out_path,
                                    const CodegenBuildOpts *opts, DiagList *diags);
+bool codegen_arm64_build_module_obj(const IRModule *mod, ElfObj *out_obj, bool freestanding, DiagList *diags);
+bool codegen_arm64_build_runtime_obj(ElfObj *out_obj, bool emit_start, DiagList *diags);
 
 #endif

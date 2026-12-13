@@ -1054,7 +1054,7 @@ int lsp_cmd(void) {
                 "\"documentSymbolProvider\":true,"
                 "\"workspaceSymbolProvider\":true,"
                 "\"foldingRangeProvider\":true,"
-                "\"renameProvider\":true,"
+                "\"renameProvider\":{\"prepareProvider\":true},"
                 "\"codeActionProvider\":true,"
                 "\"documentFormattingProvider\":true,"
                 "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]},\"full\":true}"
@@ -1117,6 +1117,39 @@ int lsp_cmd(void) {
                 }
                 token_list_free(&toks); free(norm); diag_list_free(&diags);
             }
+            for (size_t di = 0; di < g_doc_count; di++) {
+                const char *dsrc = g_docs[di].text;
+                if (!dsrc || (src && strcmp(g_docs[di].uri, uri) == 0)) continue;
+                DiagList dd; diag_list_init(&dd);
+                TokenList dt = {0}; char *dn = NULL;
+                if (lexer_tokenize(dsrc, strlen(dsrc), &dt, &dd, &dn)) {
+                    ASTNode *dp = parser_parse(&dt, &dd);
+                    if (dp) {
+                        LspSymVec wsyms; symvec_init(&wsyms);
+                        collect_doc_symbols(dp, NULL, 0, &wsyms);
+                        for (size_t wi = 0; wi < wsyms.count; wi++) {
+                            if (strcmp(wsyms.items[wi].kind, "param") == 0 ||
+                                strcmp(wsyms.items[wi].kind, "var") == 0) continue;
+                            bool dup = false;
+                            for (size_t si = 0; si < syms.count; si++) {
+                                if (strcmp(syms.items[si].name, wsyms.items[wi].name) == 0) { dup = true; break; }
+                            }
+                            if (!dup) {
+                                LspSymbolInfo *dst = symvec_add(&syms);
+                                dst->name = ak_strdup(wsyms.items[wi].name);
+                                dst->kind = ak_strdup(wsyms.items[wi].kind);
+                                dst->detail = ak_strdup(wsyms.items[wi].detail);
+                                dst->line = wsyms.items[wi].line;
+                                dst->col = wsyms.items[wi].col;
+                                dst->len_u16 = wsyms.items[wi].len_u16;
+                            }
+                        }
+                        symvec_free(&wsyms);
+                        ast_free(dp);
+                    }
+                }
+                token_list_free(&dt); free(dn); diag_list_free(&dd);
+            }
             LspStrBuf resp;
             lsb_init(&resp, 2048);
             lsb_printf(&resp,
@@ -1170,6 +1203,44 @@ int lsp_cmd(void) {
             lsb_append(&resp, ",\"documentation\":{\"kind\":\"markdown\",\"value\":");
             lsb_append_json_str(&resp, doc);
             lsb_append(&resp, "}}}");
+            lsp_send_buf(&resp);
+            lsb_free(&resp);
+        } else if (strcmp(method, "textDocument/prepareRename") == 0) {
+            size_t line0 = 0, col0 = 0;
+            bool has_pos = find_json_position(body, &line0, &col0);
+            if (!uri[0] || !has_pos) {
+                if (has_id) lsp_send_error(id_buf, -32602, "Invalid params: missing textDocument.uri or position");
+                free(body);
+                continue;
+            }
+            const char *src = lsp_get_doc(uri);
+            LspStrBuf resp; lsb_init(&resp, 256);
+            bool ok_ren = false;
+            if (src) {
+                DiagList diags; diag_list_init(&diags);
+                TokenList toks = {0}; char *norm = NULL;
+                if (lexer_tokenize(src, strlen(src), &toks, &diags, &norm)) {
+                    const char *ref_src = norm ? norm : src;
+                    const Token *tok = find_token_at_pos(ref_src, &toks, line0, col0);
+                    if (tok && tok->type == TOKEN_IDENTIFIER && tok->lexeme && tok->lexeme[0]) {
+                        size_t tl = tok->line > 0 ? tok->line - 1 : 0;
+                        size_t tc = lsp_col1_to_utf16(ref_src, tok->line, tok->column);
+                        size_t tlen = lsp_utf16_str_len(tok->lexeme);
+                        lsb_printf(&resp,
+                            "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"range\":"
+                            "{\"start\":{\"line\":%zu,\"character\":%zu},"
+                            "\"end\":{\"line\":%zu,\"character\":%zu}},\"placeholder\":",
+                            has_id ? id_buf : "null", tl, tc, tl, tc + tlen);
+                        lsb_append_json_str(&resp, tok->lexeme);
+                        lsb_append(&resp, "}}");
+                        ok_ren = true;
+                    }
+                }
+                token_list_free(&toks); free(norm); diag_list_free(&diags);
+            }
+            if (!ok_ren) {
+                lsb_printf(&resp, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", has_id ? id_buf : "null");
+            }
             lsp_send_buf(&resp);
             lsb_free(&resp);
         } else if (strcmp(method, "textDocument/hover") == 0 ||

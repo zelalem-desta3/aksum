@@ -154,8 +154,27 @@ static void build_dwarf4_sections(const Elf64ImageSpec *spec,
                                   ByteVec *dbg_abbrev,
                                   ByteVec *dbg_info,
                                   ByteVec *dbg_line) {
+    const char *raw_src = (spec->source_file && spec->source_file[0]) ? spec->source_file : "aksum_program.ak";
+    const char *sl = strrchr(raw_src, '/');
+    char dir_buf[1024] = ".";
+    const char *base_name = raw_src;
+    bool has_dir = false;
+    if (sl) {
+        size_t dl = (size_t)(sl - raw_src);
+        if (dl == 0) {
+            snprintf(dir_buf, sizeof(dir_buf), "/");
+        } else {
+            if (dl >= sizeof(dir_buf)) dl = sizeof(dir_buf) - 1;
+            memcpy(dir_buf, raw_src, dl);
+            dir_buf[dl] = '\0';
+        }
+        base_name = (sl[1] != '\0') ? (sl + 1) : raw_src;
+        has_dir = true;
+    }
+
     uint32_t s_prod = bv_add_str(dbg_str, "AKSUM Native 2.2 (x86_64-linux)");
-    uint32_t s_unit = bv_add_str(dbg_str, "aksum_program.ak");
+    uint32_t s_unit = bv_add_str(dbg_str, base_name);
+    uint32_t s_dir = bv_add_str(dbg_str, dir_buf);
     uint32_t s_i64 = bv_add_str(dbg_str, "i64");
     uint32_t s_i32 = bv_add_str(dbg_str, "i32");
     uint32_t s_u64 = bv_add_str(dbg_str, "u64");
@@ -173,6 +192,7 @@ static void build_dwarf4_sections(const Elf64ImageSpec *spec,
     bv_add_uleb128(dbg_abbrev, 0x25); bv_add_uleb128(dbg_abbrev, 0x0e); /* DW_AT_producer, strp */
     bv_add_uleb128(dbg_abbrev, 0x13); bv_add_uleb128(dbg_abbrev, 0x05); /* DW_AT_language, data2 */
     bv_add_uleb128(dbg_abbrev, 0x03); bv_add_uleb128(dbg_abbrev, 0x0e); /* DW_AT_name, strp */
+    bv_add_uleb128(dbg_abbrev, 0x1b); bv_add_uleb128(dbg_abbrev, 0x0e); /* DW_AT_comp_dir, strp */
     bv_add_uleb128(dbg_abbrev, 0x10); bv_add_uleb128(dbg_abbrev, 0x17); /* DW_AT_stmt_list, sec_offset */
     bv_add_uleb128(dbg_abbrev, 0x11); bv_add_uleb128(dbg_abbrev, 0x01); /* DW_AT_low_pc, addr */
     bv_add_uleb128(dbg_abbrev, 0x12); bv_add_uleb128(dbg_abbrev, 0x07); /* DW_AT_high_pc, data8 */
@@ -227,6 +247,7 @@ static void build_dwarf4_sections(const Elf64ImageSpec *spec,
     bv_add_u32(dbg_info, s_prod);
     bv_add_u16(dbg_info, 0x000c); /* DW_LANG_C99 */
     bv_add_u32(dbg_info, s_unit);
+    bv_add_u32(dbg_info, s_dir);
     bv_add_u32(dbg_info, 0);      /* stmt_list */
     bv_add_u64(dbg_info, spec->text_vaddr);
     bv_add_u64(dbg_info, (uint64_t)spec->text_size);
@@ -302,9 +323,12 @@ static void build_dwarf4_sections(const Elf64ImageSpec *spec,
     bv_add_u8(dbg_line, 13); /* opcode_base */
     static const uint8_t std_lens[12] = {0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1};
     bv_append(dbg_line, std_lens, sizeof(std_lens));
-    bv_add_u8(dbg_line, 0); /* empty include_directories */
-    bv_append(dbg_line, "aksum_program.ak", 17);
-    bv_add_uleb128(dbg_line, 0); /* dir index */
+    if (has_dir) {
+        bv_append(dbg_line, dir_buf, strlen(dir_buf) + 1);
+    }
+    bv_add_u8(dbg_line, 0); /* end include_directories */
+    bv_append(dbg_line, base_name, strlen(base_name) + 1);
+    bv_add_uleb128(dbg_line, has_dir ? 1 : 0); /* dir index */
     bv_add_uleb128(dbg_line, 0); /* mtime */
     bv_add_uleb128(dbg_line, 0); /* file size */
     bv_add_u8(dbg_line, 0);      /* end file_names */

@@ -8,13 +8,17 @@
     "start": "NODE_ENV=production tsx server.ts",
     "build": "vite build",
     "lint": "tsc --noEmit",
-    "test": "node -e \"import('esbuild').then(async e => { await e.build({ entryPoints: ['tests/aksum_compiler.test.ts'], bundle: true, platform: 'node', format: 'esm', outfile: '/tmp/aksum_test.mjs' }); await e.build({ entryPoints: ['tests/conformance.test.ts'], bundle: true, platform: 'node', format: 'esm', outfile: '/tmp/aksum_conf.mjs' }); })\" && node --test /tmp/aksum_test.mjs /tmp/aksum_conf.mjs",
+    "test": "node -e \"import('esbuild').then(async e => { await e.build({ entryPoints: ['tests/aksum_compiler.test.ts'], bundle: true, platform: 'node', format: 'esm', outfile: '/tmp/aksum_test.mjs' }); await e.build({ entryPoints: ['tests/conformance.test.ts'], bundle: true, platform: 'node', format: 'esm', outfile: '/tmp/aksum_conf.mjs' }); })\" && node --test /tmp/aksum_test.mjs /tmp/aksum_conf.mjs && node --import tsx --test tests/registry_e2e.test.ts",
     "preview": "vite preview --host 0.0.0.0 --port 3000"
   },
   "dependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "express": "^5.3.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "tsx": "^4.23.16"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.9",

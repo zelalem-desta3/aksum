@@ -6,14 +6,15 @@ import {
   FilePlus2,
   Folder,
   FolderOpen,
+  ListTree,
   Package,
   RefreshCw,
+  Search,
   Trash2,
-  ListTree,
 } from 'lucide-react';
-import { LspSymbol, PkgInfo, TreeNode } from '../types/ide';
+import { LspSymbol, PkgInfo, SearchMatch, TreeNode } from '../types/ide';
 
-type SidebarView = 'explorer' | 'outline' | 'packages';
+type SidebarView = 'explorer' | 'outline' | 'search' | 'packages';
 
 interface WorkspaceSidebarProps {
   tree: TreeNode[];
@@ -21,12 +22,18 @@ interface WorkspaceSidebarProps {
   dirtyPaths: Set<string>;
   symbols: LspSymbol[];
   pkgInfo: PkgInfo | null;
-  onSelectFile: (path: string) => void;
+  onSelectFile: (path: string, jumpPos?: { line: number; character: number }) => void;
   onCreateFile: (relPath: string) => Promise<void>;
   onDeletePath: (relPath: string) => Promise<void>;
   onRefreshTree: () => void;
   onJumpToLine: (line0: number, col0?: number) => void;
   onRefreshPkg: () => void;
+  onPkgAction: (payload: {
+    action: 'install' | 'add';
+    name?: string;
+    version?: string;
+    localPath?: string;
+  }) => Promise<string>;
 }
 
 function symbolKindLabel(kind?: number): string {
@@ -60,6 +67,7 @@ export function WorkspaceSidebar({
   onRefreshTree,
   onJumpToLine,
   onRefreshPkg,
+  onPkgAction,
 }: WorkspaceSidebarProps) {
   const [view, setView] = useState<SidebarView>('explorer');
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(
@@ -68,6 +76,15 @@ export function WorkspaceSidebar({
   const [creatingFile, setCreatingFile] = useState(false);
   const [newFilePath, setNewFilePath] = useState('geez_project/src/helper.ak');
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<SearchMatch[]>([]);
+  const [searching, setSearching] = useState(false);
+
+  const [pkgName, setPkgName] = useState('');
+  const [pkgVersion, setPkgVersion] = useState('0.1.0');
+  const [pkgPath, setPkgPath] = useState('');
+  const [pkgStatus, setPkgStatus] = useState('');
 
   const toggleDir = (dirPath: string) => {
     setExpandedDirs((prev) => {
@@ -84,6 +101,24 @@ export function WorkspaceSidebar({
     if (!cleaned) return;
     await onCreateFile(cleaned);
     setCreatingFile(false);
+  };
+
+  const handleSearchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!searchQuery.trim()) {
+      setSearchResults([]);
+      return;
+    }
+    setSearching(true);
+    try {
+      const res = await fetch(`/api/search?q=${encodeURIComponent(searchQuery.trim())}`);
+      const data = (await res.json()) as { ok: boolean; results?: SearchMatch[] };
+      if (data.ok && Array.isArray(data.results)) {
+        setSearchResults(data.results);
+      }
+    } finally {
+      setSearching(false);
+    }
   };
 
   const renderNodes = (nodes: TreeNode[], depth = 0): React.ReactNode => {
@@ -133,10 +168,10 @@ export function WorkspaceSidebar({
       return (
         <div
           key={node.path}
-          className={`group flex items-center justify-between px-2 py-1 text-xs cursor-pointer select-none border-l-2 ${
+          className={`group flex items-center justify-between px-2 py-1 text-xs cursor-pointer select-none transition-colors ${
             isActive
-              ? 'bg-slate-800/90 text-white border-amber-500'
-              : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200 border-transparent'
+              ? 'bg-slate-800 text-white font-medium'
+              : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
           }`}
           style={{ paddingLeft: `${depth * 12 + 22}px` }}
           onClick={() => onSelectFile(node.path)}
@@ -158,14 +193,14 @@ export function WorkspaceSidebar({
                   await onDeletePath(node.path);
                   setConfirmDelete(null);
                 }}
-                className="px-1 py-0.5 text-[10px] bg-rose-600 text-white rounded"
+                className="px-1.5 py-0.5 text-[10px] bg-rose-600 text-white rounded whitespace-nowrap shrink-0"
               >
                 Del
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmDelete(null)}
-                className="px-1 py-0.5 text-[10px] bg-slate-700 text-slate-300 rounded"
+                className="px-1.5 py-0.5 text-[10px] bg-slate-700 text-slate-300 rounded whitespace-nowrap shrink-0"
               >
                 No
               </button>
@@ -190,30 +225,42 @@ export function WorkspaceSidebar({
 
   return (
     <aside className="w-64 shrink-0 bg-[#111827] border-r border-slate-800 flex flex-col min-h-0">
-      <div className="flex border-b border-slate-800 text-[11px] font-medium">
+      <div className="grid grid-cols-4 border-b border-slate-800 text-[11px] font-medium">
         <button
           type="button"
           onClick={() => setView('explorer')}
-          className={`flex-1 py-2 px-2 border-b-2 flex items-center justify-center gap-1 transition ${
+          className={`py-2 px-1 border-b-2 flex items-center justify-center gap-1 transition whitespace-nowrap ${
             view === 'explorer'
               ? 'border-amber-500 text-white bg-slate-900/40'
               : 'border-transparent text-slate-400 hover:text-slate-200'
           }`}
         >
-          <Folder className="w-3.5 h-3.5" />
+          <Folder className="w-3.5 h-3.5 shrink-0" />
           Files
         </button>
         <button
           type="button"
           onClick={() => setView('outline')}
-          className={`flex-1 py-2 px-2 border-b-2 flex items-center justify-center gap-1 transition ${
+          className={`py-2 px-1 border-b-2 flex items-center justify-center gap-1 transition whitespace-nowrap ${
             view === 'outline'
               ? 'border-amber-500 text-white bg-slate-900/40'
               : 'border-transparent text-slate-400 hover:text-slate-200'
           }`}
         >
-          <ListTree className="w-3.5 h-3.5" />
+          <ListTree className="w-3.5 h-3.5 shrink-0" />
           Outline
+        </button>
+        <button
+          type="button"
+          onClick={() => setView('search')}
+          className={`py-2 px-1 border-b-2 flex items-center justify-center gap-1 transition whitespace-nowrap ${
+            view === 'search'
+              ? 'border-amber-500 text-white bg-slate-900/40'
+              : 'border-transparent text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <Search className="w-3.5 h-3.5 shrink-0" />
+          Find
         </button>
         <button
           type="button"
@@ -221,21 +268,21 @@ export function WorkspaceSidebar({
             setView('packages');
             onRefreshPkg();
           }}
-          className={`flex-1 py-2 px-2 border-b-2 flex items-center justify-center gap-1 transition ${
+          className={`py-2 px-1 border-b-2 flex items-center justify-center gap-1 transition whitespace-nowrap ${
             view === 'packages'
               ? 'border-amber-500 text-white bg-slate-900/40'
               : 'border-transparent text-slate-400 hover:text-slate-200'
           }`}
         >
-          <Package className="w-3.5 h-3.5" />
+          <Package className="w-3.5 h-3.5 shrink-0" />
           Pkg
         </button>
       </div>
 
       {view === 'explorer' && (
         <div className="flex-1 flex flex-col min-h-0">
-          <div className="flex items-center justify-between px-3 py-1.5 border-b border-slate-800/80 text-[11px] uppercase tracking-wider text-slate-400">
-            <span>Workspace</span>
+          <div className="flex items-center justify-between px-3 py-1.5 border-b border-slate-800/80 text-[11px] text-slate-400">
+            <span className="font-medium">Workspace</span>
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -292,8 +339,9 @@ export function WorkspaceSidebar({
 
       {view === 'outline' && (
         <div className="flex-1 overflow-auto p-2">
-          <div className="text-[11px] uppercase tracking-wider text-slate-400 px-1 pb-2">
-            Symbols ({symbols.length})
+          <div className="text-[11px] text-slate-400 px-1 pb-2 flex items-center justify-between">
+            <span>Symbols</span>
+            <span className="font-mono tabular-nums text-slate-500">{symbols.length}</span>
           </div>
           {symbols.length === 0 ? (
             <div className="text-xs text-slate-500 px-1 py-2">
@@ -311,7 +359,7 @@ export function WorkspaceSidebar({
                     className="w-full text-left px-2 py-1 rounded hover:bg-slate-800/70 flex items-center justify-between gap-2 text-xs"
                   >
                     <span className="font-mono text-slate-200 truncate">{sym.name}</span>
-                    <span className="text-[10px] font-mono text-cyan-400 shrink-0">
+                    <span className="text-[10px] font-mono tabular-nums text-cyan-400 shrink-0">
                       {symbolKindLabel(sym.kind)} {pos ? `:${pos.line + 1}` : ''}
                     </span>
                   </button>
@@ -322,29 +370,134 @@ export function WorkspaceSidebar({
         </div>
       )}
 
+      {view === 'search' && (
+        <div className="flex-1 flex flex-col min-h-0 p-2 gap-2">
+          <form onSubmit={(e) => void handleSearchSubmit(e)} className="flex gap-1">
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search across workspace..."
+              className="flex-1 min-w-0 px-2 py-1 text-xs font-mono bg-[#0B0F19] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-amber-500"
+            />
+            <button
+              type="submit"
+              disabled={searching}
+              className="px-2 py-1 text-xs bg-amber-600 hover:bg-amber-500 text-white rounded whitespace-nowrap shrink-0"
+            >
+              Find
+            </button>
+          </form>
+          <div className="flex-1 overflow-auto space-y-1">
+            {searching ? (
+              <div className="text-xs text-slate-400 px-1">Searching...</div>
+            ) : searchResults.length === 0 ? (
+              <div className="text-xs text-slate-500 px-1">
+                {searchQuery ? 'No matches found.' : 'Enter text or symbol name to search workspace.'}
+              </div>
+            ) : (
+              searchResults.map((m, idx) => (
+                <button
+                  key={`${m.path}-${m.line}-${idx}`}
+                  type="button"
+                  onClick={() => onSelectFile(m.path, { line: m.line, character: m.column })}
+                  className="w-full text-left px-2 py-1.5 rounded bg-[#0B0F19] border border-slate-800 hover:border-slate-700 text-xs block"
+                >
+                  <div className="font-mono text-[11px] text-cyan-300 truncate tabular-nums">
+                    {m.path}:{m.line + 1}:{m.column + 1}
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-300 truncate mt-0.5">
+                    {m.preview}
+                  </div>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
       {view === 'packages' && (
         <div className="flex-1 overflow-auto p-3 space-y-3 text-xs">
-          <div>
-            <div className="text-[11px] uppercase tracking-wider text-slate-400 mb-1">
-              Project Root
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="text-[11px] text-slate-400 mb-0.5">Project Root</div>
+              <div className="font-mono text-amber-300 truncate">{pkgInfo?.projectDir || '.'}</div>
             </div>
-            <div className="font-mono text-amber-300 bg-[#0B0F19] border border-slate-800 rounded px-2 py-1">
-              {pkgInfo?.projectDir || '.'}
-            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                const msg = await onPkgAction({ action: 'install' });
+                setPkgStatus(msg);
+                onRefreshPkg();
+              }}
+              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 whitespace-nowrap shrink-0"
+            >
+              Install
+            </button>
           </div>
-          <div>
-            <div className="text-[11px] uppercase tracking-wider text-slate-400 mb-1">
-              aksum.toml
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!pkgName.trim()) return;
+              const msg = await onPkgAction({
+                action: 'add',
+                name: pkgName.trim(),
+                version: pkgVersion.trim() || '0.1.0',
+                localPath: pkgPath.trim() || undefined,
+              });
+              setPkgStatus(msg);
+              setPkgName('');
+              onRefreshPkg();
+            }}
+            className="space-y-1.5 border border-slate-800 bg-[#0B0F19] rounded p-2"
+          >
+            <div className="text-[11px] text-slate-400 font-medium">Add Dependency</div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <input
+                type="text"
+                value={pkgName}
+                onChange={(e) => setPkgName(e.target.value)}
+                placeholder="name"
+                className="px-2 py-1 text-[11px] font-mono bg-[#111827] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-amber-500"
+              />
+              <input
+                type="text"
+                value={pkgVersion}
+                onChange={(e) => setPkgVersion(e.target.value)}
+                placeholder="0.1.0"
+                className="px-2 py-1 text-[11px] font-mono bg-[#111827] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-amber-500"
+              />
             </div>
+            <input
+              type="text"
+              value={pkgPath}
+              onChange={(e) => setPkgPath(e.target.value)}
+              placeholder="Optional workspace path"
+              className="w-full px-2 py-1 text-[11px] font-mono bg-[#111827] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-amber-500"
+            />
+            <button
+              type="submit"
+              className="w-full py-1 text-[11px] font-medium rounded bg-amber-600 hover:bg-amber-500 text-white"
+            >
+              Add to aksum.toml
+            </button>
+            {pkgStatus && (
+              <div className="text-[11px] font-mono text-slate-300 whitespace-pre-wrap pt-1">
+                {pkgStatus}
+              </div>
+            )}
+          </form>
+
+          <div>
+            <div className="text-[11px] text-slate-400 mb-1">aksum.toml</div>
             <pre className="font-mono text-[11px] text-slate-300 bg-[#0B0F19] border border-slate-800 rounded p-2 whitespace-pre-wrap">
               {pkgInfo?.manifest || '(No manifest in active folder)'}
             </pre>
           </div>
           {pkgInfo?.packagesText && (
             <div>
-              <div className="text-[11px] uppercase tracking-wider text-slate-400 mb-1">
-                Dependencies
-              </div>
+              <div className="text-[11px] text-slate-400 mb-1">Dependencies</div>
               <pre className="font-mono text-[11px] text-slate-300 bg-[#0B0F19] border border-slate-800 rounded p-2 whitespace-pre-wrap">
                 {pkgInfo.packagesText}
               </pre>
@@ -352,9 +505,7 @@ export function WorkspaceSidebar({
           )}
           {pkgInfo?.graphText && (
             <div>
-              <div className="text-[11px] uppercase tracking-wider text-slate-400 mb-1">
-                Dependency Graph
-              </div>
+              <div className="text-[11px] text-slate-400 mb-1">Dependency Graph</div>
               <pre className="font-mono text-[11px] text-cyan-300 bg-[#0B0F19] border border-slate-800 rounded p-2 whitespace-pre-wrap">
                 {pkgInfo.graphText}
               </pre>
