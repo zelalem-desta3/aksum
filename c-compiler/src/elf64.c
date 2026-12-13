@@ -381,6 +381,25 @@ static void build_dwarf4_sections(const Elf64ImageSpec *spec,
     memcpy(dbg_line->buf, &line_len, 4);
 }
 
+void elf64_build_dwarf4_sections(const Elf64ImageSpec *spec,
+                                 uint8_t **out_dbg_str, size_t *out_dbg_str_len,
+                                 uint8_t **out_dbg_abbrev, size_t *out_dbg_abbrev_len,
+                                 uint8_t **out_dbg_info, size_t *out_dbg_info_len,
+                                 uint8_t **out_dbg_line, size_t *out_dbg_line_len) {
+    ByteVec ds = {0}, da = {0}, di = {0}, dl = {0};
+    if (spec) {
+        build_dwarf4_sections(spec, &ds, &da, &di, &dl);
+    }
+    if (out_dbg_str) *out_dbg_str = ds.buf; else free(ds.buf);
+    if (out_dbg_str_len) *out_dbg_str_len = ds.len;
+    if (out_dbg_abbrev) *out_dbg_abbrev = da.buf; else free(da.buf);
+    if (out_dbg_abbrev_len) *out_dbg_abbrev_len = da.len;
+    if (out_dbg_info) *out_dbg_info = di.buf; else free(di.buf);
+    if (out_dbg_info_len) *out_dbg_info_len = di.len;
+    if (out_dbg_line) *out_dbg_line = dl.buf; else free(dl.buf);
+    if (out_dbg_line_len) *out_dbg_line_len = dl.len;
+}
+
 bool elf64_write_executable(const char *path, const Elf64ImageSpec *spec, DiagList *diags) {
     if (!path || !spec) {
         diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0, "Invalid ELF64 image specification");

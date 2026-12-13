@@ -15,6 +15,14 @@ typedef struct {
 
 bool module_find_std_dir(const ModuleSearchConfig *cfg, char *out, size_t out_sz);
 
+bool module_resolve_import(const char *from_file,
+                           const char *spec,
+                           const ModuleSearchConfig *cfg,
+                           char *out,
+                           size_t out_sz);
+
+void module_merge_ast(ASTNode *dst, ASTNode *src, bool is_root);
+
 ASTNode *module_load_program(const char *entry_path,
                              const ModuleSearchConfig *cfg,
                              DiagList *diags);

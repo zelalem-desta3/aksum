@@ -1827,6 +1827,9 @@ static void fill_default_args(Analyzer *a, ASTNode *call_node, const ASTNode *fn
     if (call_node->as.call.arg_count >= fn->as.func.param_count) return;
     size_t old_cnt = call_node->as.call.arg_count;
     size_t new_cnt = fn->as.func.param_count;
+    for (size_t i = old_cnt; i < new_cnt; i++) {
+        if (!fn->as.func.params[i].default_val) return;
+    }
     call_node->as.call.args = (ASTNode **)ak_realloc(call_node->as.call.args, new_cnt * sizeof(ASTNode *));
     for (size_t i = old_cnt; i < new_cnt; i++) {
         ASTNode *def_c = ast_clone(fn->as.func.params[i].default_val);

@@ -41,8 +41,8 @@ func main(): int {
     var dlen = await dlen_fut;
 
     var buf = bytes_new(16);
-    bytes_write_u32_le(buf, 7);
-    bytes_write_u32_le(buf, dlen);
+    bytes_push_u32_le(buf, 7);
+    bytes_push_u32_le(buf, dlen);
 
     var ent = VaultEntry {
         tag: bytes_read_u32_le(buf, 0) as u32,

@@ -1032,17 +1032,135 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
         entry_vaddr = RESOLVE_GSYM_VADDR(&gsyms[ei]);
     }
 
+    const uint8_t *final_dbg_buf = cfg->aksum_dbg_buf;
+    size_t final_dbg_size = cfg->aksum_dbg_size;
+    LVec auto_dbg = {0};
+    Elf64DbgLine *rel_dbg_lines = NULL;
+    Elf64SymEntry *dsyms = NULL;
+    uint8_t *d_str = NULL, *d_abbrev = NULL, *d_info = NULL, *d_line = NULL;
+    size_t d_str_len = 0, d_abbrev_len = 0, d_info_len = 0, d_line_len = 0;
+    bool has_dwarf = false;
+
+    if ((!final_dbg_buf || final_dbg_size == 0) &&
+        (cfg->dbg_line_count > 0 || cfg->dbg_var_count > 0)) {
+        uint64_t mod_text_vaddr = text_vaddr;
+        if (obj_count > 0) {
+            const ElfObj *mo = objs[0].ptr;
+            for (size_t si = 1; si < mo->sec_count; si++) {
+                if (strcmp(mo->secs[si].name, ".text") == 0 &&
+                    placements[0][si].bucket == SEC_BUCKET_TEXT) {
+                    mod_text_vaddr = text_vaddr + placements[0][si].offset;
+                    break;
+                }
+            }
+        }
+        if (cfg->dbg_line_count > 0 && cfg->dbg_lines) {
+            rel_dbg_lines = (Elf64DbgLine *)ak_malloc(cfg->dbg_line_count * sizeof(Elf64DbgLine));
+            for (size_t i = 0; i < cfg->dbg_line_count; i++) {
+                rel_dbg_lines[i] = cfg->dbg_lines[i];
+                rel_dbg_lines[i].vaddr += mod_text_vaddr;
+            }
+        }
+        const char magic[4] = {'A', 'K', 'D', 'B'};
+        lv_append(&auto_dbg, magic, 4);
+        uint32_t lcnt = (uint32_t)cfg->dbg_line_count;
+        uint32_t vcnt = (uint32_t)cfg->dbg_var_count;
+        lv_append(&auto_dbg, &lcnt, 4);
+        lv_append(&auto_dbg, &vcnt, 4);
+        for (size_t i = 0; i < cfg->dbg_line_count; i++) {
+            uint64_t addr = rel_dbg_lines ? rel_dbg_lines[i].vaddr : 0;
+            uint32_t ln = rel_dbg_lines ? rel_dbg_lines[i].line : 0;
+            uint32_t col = rel_dbg_lines ? rel_dbg_lines[i].column : 0;
+            uint32_t fni = rel_dbg_lines ? rel_dbg_lines[i].fn_index : 0;
+            lv_append(&auto_dbg, &addr, 8);
+            lv_append(&auto_dbg, &ln, 4);
+            lv_append(&auto_dbg, &col, 4);
+            lv_append(&auto_dbg, &fni, 4);
+        }
+        for (size_t i = 0; i < cfg->dbg_var_count; i++) {
+            uint32_t name_off = lv_add_str(&strtab, cfg->dbg_vars[i].name);
+            int32_t rbp_off = cfg->dbg_vars[i].rbp_offset;
+            uint32_t fni = cfg->dbg_vars[i].fn_index;
+            uint32_t tid = cfg->dbg_vars[i].type_id;
+            lv_append(&auto_dbg, &name_off, 4);
+            lv_append(&auto_dbg, &rbp_off, 4);
+            lv_append(&auto_dbg, &fni, 4);
+            lv_append(&auto_dbg, &tid, 4);
+        }
+        final_dbg_buf = auto_dbg.buf;
+        final_dbg_size = auto_dbg.len;
+
+        if (eff_machine == AK_EM_X86_64) {
+            size_t dsym_count = 1 + cfg->dbg_fn_count;
+            dsyms = (Elf64SymEntry *)ak_calloc(dsym_count, sizeof(Elf64SymEntry));
+            dsyms[0].name = "_start";
+            int si0 = (cfg->kind != LINK_SHARED_LIB) ? find_gsym(gsyms, gsym_count, entry_sym) : -1;
+            dsyms[0].vaddr = (si0 >= 0 && gsyms[si0].defined)
+                                 ? RESOLVE_GSYM_VADDR(&gsyms[si0])
+                                 : (entry_vaddr ? entry_vaddr : text_vaddr);
+            dsyms[0].size = (si0 >= 0 && gsyms[si0].defined) ? gsyms[si0].size : 0;
+            dsyms[0].is_func = true;
+            for (size_t f = 0; f < cfg->dbg_fn_count; f++) {
+                const char *fnm = (cfg->dbg_fn_names && cfg->dbg_fn_names[f])
+                                      ? cfg->dbg_fn_names[f] : "";
+                dsyms[1 + f].name = (char *)(uintptr_t)fnm;
+                dsyms[1 + f].vaddr = mod_text_vaddr;
+                dsyms[1 + f].size = 0;
+                dsyms[1 + f].is_func = true;
+                if (fnm[0]) {
+                    int gi = find_gsym(gsyms, gsym_count, fnm);
+                    if (gi >= 0 && gsyms[gi].defined) {
+                        dsyms[1 + f].vaddr = RESOLVE_GSYM_VADDR(&gsyms[gi]);
+                        dsyms[1 + f].size = gsyms[gi].size;
+                    } else if (obj_count > 0) {
+                        const ElfObj *mo = objs[0].ptr;
+                        for (size_t osi = 1; osi < mo->sym_count; osi++) {
+                            const ElfObjSym *ms = &mo->syms[osi];
+                            if (ms->name && strcmp(ms->name, fnm) == 0 &&
+                                ms->sec_index > 0 && ms->sec_index < mo->sec_count &&
+                                placements[0][ms->sec_index].bucket == SEC_BUCKET_TEXT) {
+                                dsyms[1 + f].vaddr = text_vaddr + placements[0][ms->sec_index].offset + ms->value;
+                                dsyms[1 + f].size = ms->size;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Elf64ImageSpec dspec = {0};
+            dspec.text_vaddr = text_vaddr;
+            dspec.text_size = text_buf.len;
+            dspec.syms = dsyms;
+            dspec.sym_count = dsym_count;
+            dspec.dbg_lines = rel_dbg_lines;
+            dspec.dbg_line_count = cfg->dbg_line_count;
+            dspec.dbg_vars = cfg->dbg_vars;
+            dspec.dbg_var_count = cfg->dbg_var_count;
+            dspec.source_file = cfg->dbg_source_file;
+            elf64_build_dwarf4_sections(&dspec, &d_str, &d_str_len,
+                                        &d_abbrev, &d_abbrev_len,
+                                        &d_info, &d_info_len,
+                                        &d_line, &d_line_len);
+            has_dwarf = (d_str_len > 0 || d_abbrev_len > 0 || d_info_len > 0 || d_line_len > 0);
+        }
+    }
+
     /* 10. Assemble final ELF image */
     size_t symtab_off = align_up_sz(rw_off + rw_filesz, 8u);
     size_t strtab_off = align_up_sz(symtab_off + symtab.len, 8u);
     size_t dbg_off = align_up_sz(strtab_off + strtab.len, 8u);
-    size_t shstr_off = align_up_sz(dbg_off + cfg->aksum_dbg_size, 8u);
+    size_t dbg_str_off = align_up_sz(dbg_off + final_dbg_size, 8u);
+    size_t dbg_abbrev_off = align_up_sz(dbg_str_off + (has_dwarf ? d_str_len : 0), 8u);
+    size_t dbg_info_off = align_up_sz(dbg_abbrev_off + (has_dwarf ? d_abbrev_len : 0), 8u);
+    size_t dbg_line_off = align_up_sz(dbg_info_off + (has_dwarf ? d_info_len : 0), 8u);
+    size_t shstr_off = align_up_sz(dbg_line_off + (has_dwarf ? d_line_len : 0), 8u);
 
     /* Sections:
        0: NULL, 1: .text, 2: .rodata, 3: .data, 4: .bss, 5: .symtab, 6: .strtab, 7: .shstrtab
-       (+ .aksum_dbg if present, + dynamic sections if is_dyn_elf) */
+       (+ .aksum_dbg if present, + DWARF-4 if present, + dynamic sections if is_dyn_elf) */
     uint16_t num_shdrs = 8;
-    if (cfg->aksum_dbg_size > 0) num_shdrs++;
+    if (final_dbg_size > 0) num_shdrs++;
+    if (has_dwarf) num_shdrs += 4;
     if (is_dyn_elf) num_shdrs += 7; /* .hash, .dynsym, .dynstr, .rela.dyn, .plt, .dynamic, .got */
     if (cfg->kind == LINK_EXEC_DYNAMIC) num_shdrs++; /* .interp */
 
@@ -1052,7 +1170,11 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
     uint32_t shn_bss = lv_add_str(&shstr, ".bss");
     uint32_t shn_symtab = lv_add_str(&shstr, ".symtab");
     uint32_t shn_strtab = lv_add_str(&shstr, ".strtab");
-    uint32_t shn_dbg = cfg->aksum_dbg_size > 0 ? lv_add_str(&shstr, ".aksum_dbg") : 0;
+    uint32_t shn_dbg = final_dbg_size > 0 ? lv_add_str(&shstr, ".aksum_dbg") : 0;
+    uint32_t shn_dbg_str = has_dwarf ? lv_add_str(&shstr, ".debug_str") : 0;
+    uint32_t shn_dbg_abbrev = has_dwarf ? lv_add_str(&shstr, ".debug_abbrev") : 0;
+    uint32_t shn_dbg_info = has_dwarf ? lv_add_str(&shstr, ".debug_info") : 0;
+    uint32_t shn_dbg_line = has_dwarf ? lv_add_str(&shstr, ".debug_line") : 0;
     uint32_t shn_interp = (cfg->kind == LINK_EXEC_DYNAMIC) ? lv_add_str(&shstr, ".interp") : 0;
     uint32_t shn_hash = is_dyn_elf ? lv_add_str(&shstr, ".hash") : 0;
     uint32_t shn_dynsym = is_dyn_elf ? lv_add_str(&shstr, ".dynsym") : 0;
@@ -1136,7 +1258,13 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
     if (data_buf.len > 0) memcpy(img + off_data, data_buf.buf, data_buf.len);
     if (symtab.len > 0) memcpy(img + symtab_off, symtab.buf, symtab.len);
     if (strtab.len > 0) memcpy(img + strtab_off, strtab.buf, strtab.len);
-    if (cfg->aksum_dbg_buf && cfg->aksum_dbg_size > 0) memcpy(img + dbg_off, cfg->aksum_dbg_buf, cfg->aksum_dbg_size);
+    if (final_dbg_buf && final_dbg_size > 0) memcpy(img + dbg_off, final_dbg_buf, final_dbg_size);
+    if (has_dwarf) {
+        if (d_str && d_str_len > 0) memcpy(img + dbg_str_off, d_str, d_str_len);
+        if (d_abbrev && d_abbrev_len > 0) memcpy(img + dbg_abbrev_off, d_abbrev, d_abbrev_len);
+        if (d_info && d_info_len > 0) memcpy(img + dbg_info_off, d_info, d_info_len);
+        if (d_line && d_line_len > 0) memcpy(img + dbg_line_off, d_line, d_line_len);
+    }
     if (shstr.len > 0) memcpy(img + shstr_off, shstr.buf, shstr.len);
 
     /* Fill section headers */
@@ -1164,9 +1292,19 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
     sh[si].sh_name = shn_strtab; sh[si].sh_type = AK_SHT_STRTAB; sh[si].sh_offset = strtab_off;
     sh[si].sh_size = strtab.len; sh[si].sh_addralign = 1; si++;
 
-    if (cfg->aksum_dbg_size > 0) {
+    if (final_dbg_size > 0) {
         sh[si].sh_name = shn_dbg; sh[si].sh_type = AK_SHT_PROGBITS; sh[si].sh_offset = dbg_off;
-        sh[si].sh_size = cfg->aksum_dbg_size; sh[si].sh_addralign = 8; si++;
+        sh[si].sh_size = final_dbg_size; sh[si].sh_addralign = 8; si++;
+    }
+    if (has_dwarf) {
+        sh[si].sh_name = shn_dbg_str; sh[si].sh_type = AK_SHT_PROGBITS; sh[si].sh_offset = dbg_str_off;
+        sh[si].sh_size = d_str_len; sh[si].sh_addralign = 1; si++;
+        sh[si].sh_name = shn_dbg_abbrev; sh[si].sh_type = AK_SHT_PROGBITS; sh[si].sh_offset = dbg_abbrev_off;
+        sh[si].sh_size = d_abbrev_len; sh[si].sh_addralign = 1; si++;
+        sh[si].sh_name = shn_dbg_info; sh[si].sh_type = AK_SHT_PROGBITS; sh[si].sh_offset = dbg_info_off;
+        sh[si].sh_size = d_info_len; sh[si].sh_addralign = 1; si++;
+        sh[si].sh_name = shn_dbg_line; sh[si].sh_type = AK_SHT_PROGBITS; sh[si].sh_offset = dbg_line_off;
+        sh[si].sh_size = d_line_len; sh[si].sh_addralign = 1; si++;
     }
     if (cfg->kind == LINK_EXEC_DYNAMIC) {
         sh[si].sh_name = shn_interp; sh[si].sh_type = AK_SHT_PROGBITS; sh[si].sh_flags = 2;
@@ -1232,6 +1370,13 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
     }
 
     free(img);
+    free(auto_dbg.buf);
+    free(rel_dbg_lines);
+    free(dsyms);
+    free(d_str);
+    free(d_abbrev);
+    free(d_info);
+    free(d_line);
     free(shstr.buf);
     free(strtab.buf);
     free(symtab.buf);

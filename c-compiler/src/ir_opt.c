@@ -427,6 +427,61 @@ static void prune_unreachable_blocks_in_fn(IRFunction *fn) {
     free(reach);
 }
 
+static void sync_block_phis_with_preds(IRFunction *fn) {
+    if (!fn || !fn->in_ssa) return;
+    for (size_t b = 0; b < fn->block_count; b++) {
+        IRBasicBlock *bb = &fn->blocks[b];
+        if (!bb->inst_count || bb->insts[0].opcode != IR_PHI) continue;
+
+        bool *matched = bb->pred_count > 0 ? (bool *)ak_calloc(bb->pred_count, sizeof(bool)) : NULL;
+        for (size_t k = 0; k < bb->inst_count && bb->insts[k].opcode == IR_PHI; k++) {
+            IRInst *phi = &bb->insts[k];
+            if (bb->pred_count > 0) memset(matched, 0, bb->pred_count * sizeof(bool));
+            size_t pw = 0;
+            for (size_t pi = 0; pi < phi->phi_count; pi++) {
+                size_t pbb = phi->phi_args[pi].pred_bb;
+                bool keep = false;
+                for (size_t pk = 0; pk < bb->pred_count; pk++) {
+                    if (!matched[pk] && bb->preds[pk] == pbb) {
+                        matched[pk] = true;
+                        keep = true;
+                        break;
+                    }
+                }
+                if (keep) {
+                    phi->phi_args[pw++] = phi->phi_args[pi];
+                } else {
+                    free_operand_var(&phi->phi_args[pi].value);
+                }
+            }
+            phi->phi_count = pw;
+            if (pw == 1) {
+                IROperand v = phi->phi_args[0].value;
+                phi->phi_args[0].value.kind = OP_NONE;
+                free(phi->phi_args);
+                phi->phi_args = NULL;
+                phi->phi_count = 0;
+                phi->opcode = IR_MOV;
+                phi->src1 = v;
+                phi->src2.kind = OP_NONE;
+            } else if (pw == 0) {
+                free(phi->phi_args);
+                phi->phi_args = NULL;
+                phi->phi_count = 0;
+                phi->opcode = IR_MOV;
+                phi->src1.kind = (phi->dest.type == IR_TY_F32 || phi->dest.type == IR_TY_F64)
+                                     ? OP_IMM_F64
+                                     : OP_IMM_I64;
+                phi->src1.type = phi->dest.type;
+                if (phi->src1.kind == OP_IMM_F64) phi->src1.as.imm_f64 = 0.0;
+                else phi->src1.as.imm_i64 = 0;
+                phi->src2.kind = OP_NONE;
+            }
+        }
+        free(matched);
+    }
+}
+
 static void fold_constants_and_copies_in_fn(IRFunction *fn, bool algebraic_and_copies) {
     int tc = fn->temp_count > 0 ? fn->temp_count : 1;
     int lc = fn->local_count > 0 ? fn->local_count : 1;
@@ -764,6 +819,7 @@ static void fold_constants_and_copies_in_fn(IRFunction *fn, bool algebraic_and_c
     free(var_temp);
     if (cfg_changed) {
         ir_rebuild_cfg(fn);
+        sync_block_phis_with_preds(fn);
         prune_unreachable_blocks_in_fn(fn);
     }
 }
@@ -852,6 +908,7 @@ static void simplify_cfg_in_fn(IRFunction *fn) {
     }
     if (cfg_changed) {
         ir_rebuild_cfg(fn);
+        sync_block_phis_with_preds(fn);
     }
     prune_unreachable_blocks_in_fn(fn);
 
@@ -1774,11 +1831,11 @@ static void opstack_pop_to(OpStack *st, size_t target_sz) {
 
 static ptrdiff_t cand_id_of_op(const SsaRenameCtx *rc, const IROperand *op) {
     if (op->kind == OP_VAR && op->as.var.slot_id >= 0 && op->as.var.slot_id < rc->lc) {
-        ssize_t c = (ssize_t)op->as.var.slot_id;
+        ptrdiff_t c = (ptrdiff_t)op->as.var.slot_id;
         return rc->cand_promotable[c] ? c : -1;
     }
     if (op->kind == OP_TEMP && op->as.temp_id >= 0 && op->as.temp_id < rc->orig_tc) {
-        ssize_t c = (ssize_t)rc->lc + (ssize_t)op->as.temp_id;
+        ptrdiff_t c = (ptrdiff_t)rc->lc + (ptrdiff_t)op->as.temp_id;
         return rc->cand_promotable[c] ? c : -1;
     }
     return -1;
@@ -1820,7 +1877,7 @@ static void rename_ssa_block(SsaRenameCtx *rc, size_t b) {
             };
             for (int r = 0; r < 3; r++) {
                 if (!reads[r]) continue;
-                ssize_t c = cand_id_of_op(rc, reads[r]);
+                ptrdiff_t c = cand_id_of_op(rc, reads[r]);
                 if (c >= 0) {
                     IROperand cur = opstack_top(&rc->stacks[c], rc->cand_ty[c]);
                     cur.type = reads[r]->type;
@@ -1832,7 +1889,7 @@ static void rename_ssa_block(SsaRenameCtx *rc, size_t b) {
 
         /* Rewrite write destination */
         if (inst_writes_dest_op(ins)) {
-            ssize_t c = cand_id_of_op(rc, &ins->dest);
+            ptrdiff_t c = cand_id_of_op(rc, &ins->dest);
             if (c >= 0) {
                 int nt = fn->temp_count++;
                 IRType dty = rc->cand_ty[c];
@@ -1960,11 +2017,11 @@ static void construct_ssa_in_fn(IRFunction *fn) {
             const IROperand *ops[3] = {&ins->dest, &ins->src1, &ins->src2};
             for (int oi = 0; oi < 3; oi++) {
                 const IROperand *op = ops[oi];
-                ssize_t c = -1;
+                ptrdiff_t c = -1;
                 if (op->kind == OP_VAR && op->as.var.slot_id >= 0 && op->as.var.slot_id < lc) {
-                    c = (ssize_t)op->as.var.slot_id;
+                    c = (ptrdiff_t)op->as.var.slot_id;
                 } else if (op->kind == OP_TEMP && op->as.temp_id >= 0 && op->as.temp_id < tc) {
-                    c = (ssize_t)lc + (ssize_t)op->as.temp_id;
+                    c = (ptrdiff_t)lc + (ptrdiff_t)op->as.temp_id;
                 }
                 if (c >= 0 && op->type != IR_TY_VOID) {
                     if (cand_ty[c] == IR_TY_VOID) cand_ty[c] = op->type;
@@ -2603,6 +2660,7 @@ static void sccp_ssa_in_fn(IRFunction *fn) {
 
     if (cfg_changed) {
         ir_rebuild_cfg(fn);
+        sync_block_phis_with_preds(fn);
         prune_unreachable_blocks_in_fn(fn);
     }
 }

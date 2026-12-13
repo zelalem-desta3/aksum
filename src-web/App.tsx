@@ -564,7 +564,7 @@ export default function App() {
   };
 
   const handlePkgAction = async (payload: {
-    action: 'install' | 'add';
+    action: 'install' | 'add' | 'remove' | 'audit';
     name?: string;
     version?: string;
     localPath?: string;
@@ -575,7 +575,8 @@ export default function App() {
       body: JSON.stringify({ path: activePath, ...payload }),
     });
     const data = (await res.json()) as RunBuildResponse;
-    return (data.stdout || data.stderr || data.error || (data.ok ? 'Done' : 'Failed')).trim();
+    const out = [data.stdout, data.stderr, data.error].filter((s) => s && s.trim()).join('\n');
+    return (out || (data.ok ? 'Done' : 'Failed')).trim();
   };
 
   const handleRunShell = async (e: React.FormEvent) => {

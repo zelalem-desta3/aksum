@@ -2,6 +2,7 @@
 #define AKSUM_LINKER_H
 
 #include "diag.h"
+#include "elf64.h"
 #include "elf_obj.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -29,6 +30,13 @@ typedef struct {
     /* Optional debug sections to embed in final ELF */
     const uint8_t *aksum_dbg_buf;
     size_t aksum_dbg_size;
+    const Elf64DbgLine *dbg_lines;
+    size_t dbg_line_count;
+    const Elf64DbgVar *dbg_vars;
+    size_t dbg_var_count;
+    const char *const *dbg_fn_names;
+    size_t dbg_fn_count;
+    const char *dbg_source_file;
 } LinkConfig;
 
 bool aksum_link(const LinkConfig *cfg, DiagList *diags);

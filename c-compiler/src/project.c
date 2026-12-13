@@ -343,11 +343,39 @@ static bool write_if_missing(const char *path, const char *content) {
     return true;
 }
 
-int project_cmd_new(const char *name) {
-    if (!name || !name[0] || strchr(name, '/') || strcmp(name, "..") == 0) {
+static bool is_valid_proj_name_seg(const char *s) {
+    if (!s || !s[0]) return false;
+    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) return false;
+    for (const char *p = s; *p; p++) {
+        if (*p == '"' || *p == '\'' || *p == '\\' || isspace((unsigned char)*p)) return false;
+    }
+    return true;
+}
+
+int project_cmd_new_ex(const char *name, const char *tmpl) {
+    if (!name || !name[0] || strstr(name, "..") != NULL) {
         fprintf(stderr, "Error: invalid project name '%s'\n", name ? name : "");
         return 1;
     }
+    const char *pkg_name = strrchr(name, '/');
+    pkg_name = pkg_name ? (pkg_name + 1) : name;
+    if (!is_valid_proj_name_seg(pkg_name)) {
+        fprintf(stderr, "Error: invalid project name '%s'\n", name);
+        return 1;
+    }
+
+    const char *t = (tmpl && tmpl[0]) ? tmpl : "cli";
+    bool is_cli = strcmp(t, "cli") == 0;
+    bool is_lib = strcmp(t, "lib") == 0;
+    bool is_net = strcmp(t, "net") == 0;
+    bool is_gui = strcmp(t, "gui") == 0;
+    bool is_sys = strcmp(t, "sys") == 0;
+    bool is_shared = strcmp(t, "shared") == 0;
+    if (!is_cli && !is_lib && !is_net && !is_gui && !is_sys && !is_shared) {
+        fprintf(stderr, "Error: unknown template '%s' (supported: cli, lib, net, gui, sys, shared)\n", t);
+        return 1;
+    }
+
     char src_dir[4096], tst_dir[4096];
     snprintf(src_dir, sizeof(src_dir), "%s/src", name);
     snprintf(tst_dir, sizeof(tst_dir), "%s/tests", name);
@@ -359,10 +387,21 @@ int project_cmd_new(const char *name) {
     AksumManifest m;
     manifest_init_defaults(&m);
     free(m.name);
-    m.name = ak_strdup(name);
-    char toml_path[4096], main_path[4096], test_path[4096], readme_path[4096];
+    m.name = ak_strdup(pkg_name);
+    if (is_lib || is_shared) {
+        free(m.entry);
+        m.entry = ak_strdup("src/main.ak");
+        free(m.lib_entry);
+        m.lib_entry = ak_strdup("src/lib.ak");
+    }
+    if (is_sys) {
+        m.freestanding = true;
+    }
+
+    char toml_path[4096], main_path[4096], lib_path[4096], test_path[4096], readme_path[4096];
     snprintf(toml_path, sizeof(toml_path), "%s/aksum.toml", name);
     snprintf(main_path, sizeof(main_path), "%s/src/main.ak", name);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.ak", name);
     snprintf(test_path, sizeof(test_path), "%s/tests/basic_test.ak", name);
     snprintf(readme_path, sizeof(readme_path), "%s/README.md", name);
 
@@ -372,29 +411,199 @@ int project_cmd_new(const char *name) {
     manifest_free(&m);
     diag_list_free(&diags);
 
-    write_if_missing(main_path,
-        "import \"std/io\";\n\n"
-        "func greet(who: str): str {\n"
-        "    return \"ሰላም \" + who + \"!\";\n"
-        "}\n\n"
-        "func main(): int {\n"
-        "    io_println(greet(\"AKSUM\"));\n"
-        "    return 0;\n"
-        "}\n");
-    write_if_missing(test_path,
-        "import \"std/test\";\n\n"
-        "func main(): int {\n"
-        "    test_suite_begin(\"basic\");\n"
-        "    test_eq_i(\"arithmetic\", 2 + 2, 4);\n"
-        "    return 0;\n"
-        "}\n");
+    if (is_lib) {
+        write_if_missing(lib_path,
+            "/// Public library module\n"
+            "func lib_add(a: int, b: int): int {\n"
+            "    return a + b;\n"
+            "}\n\n"
+            "func lib_greet(who: str): str {\n"
+            "    return \"ሰላም \" + who;\n"
+            "}\n");
+        write_if_missing(main_path,
+            "import \"std/io\";\n"
+            "import \"./lib.ak\";\n\n"
+            "func main(): int {\n"
+            "    io_println(lib_greet(\"Library\"));\n"
+            "    io_println(\"lib_add(20, 22) =\", lib_add(20, 22));\n"
+            "    return 0;\n"
+            "}\n");
+        write_if_missing(test_path,
+            "import \"std/test\";\n"
+            "import \"../src/lib.ak\";\n\n"
+            "func main(): int {\n"
+            "    test_suite_begin(\"lib_unit\");\n"
+            "    test_eq_i(\"lib_add\", lib_add(20, 22), 42);\n"
+            "    return 0;\n"
+            "}\n");
+    } else if (is_net) {
+        write_if_missing(main_path,
+            "import \"std/io\";\n"
+            "import \"std/net\";\n"
+            "import \"std/async\";\n"
+            "import \"std/time\";\n\n"
+            "func main(): int {\n"
+            "    var lp = async_loop_new();\n"
+            "    var lst = async_listen(lp, \"127.0.0.1\", 0, 16);\n"
+            "    var port = async_listener_port(lst);\n"
+            "    var cli = async_connect(lp, \"127.0.0.1\", port);\n"
+            "    var srv = 0;\n"
+            "    var dl = time_monotonic_ms() + 1000;\n"
+            "    while (srv == 0 && time_monotonic_ms() < dl) {\n"
+            "        async_loop_poll(lp, 5);\n"
+            "        srv = async_accept(lst);\n"
+            "    }\n"
+            "    async_conn_write(cli, \"HELLO_ASYNC\");\n"
+            "    var msg = \"\";\n"
+            "    dl = time_monotonic_ms() + 1000;\n"
+            "    while (msg == \"\" && time_monotonic_ms() < dl) {\n"
+            "        async_loop_poll(lp, 5);\n"
+            "        msg = async_conn_try_read(srv, 64);\n"
+            "    }\n"
+            "    io_println(\"Echoed:\", msg);\n"
+            "    async_loop_free(lp);\n"
+            "    return 0;\n"
+            "}\n");
+        write_if_missing(test_path,
+            "import \"std/test\";\n"
+            "import \"std/async\";\n"
+            "import \"std/time\";\n\n"
+            "func main(): int {\n"
+            "    test_suite_begin(\"net_unit\");\n"
+            "    var lp = async_loop_new();\n"
+            "    test_check(\"loop_ok\", lp != 0);\n"
+            "    var lst = async_listen(lp, \"127.0.0.1\", 0, 8);\n"
+            "    test_check(\"listen_ok\", lst != 0);\n"
+            "    var cli = async_connect(lp, \"127.0.0.1\", async_listener_port(lst));\n"
+            "    var srv = 0;\n"
+            "    var dl = time_monotonic_ms() + 1000;\n"
+            "    while (srv == 0 && time_monotonic_ms() < dl) {\n"
+            "        async_loop_poll(lp, 5);\n"
+            "        srv = async_accept(lst);\n"
+            "    }\n"
+            "    test_check(\"accept_ok\", srv != 0);\n"
+            "    async_conn_write(cli, \"PING\");\n"
+            "    dl = time_monotonic_ms() + 1000;\n"
+            "    while (async_conn_available(srv) == 0 && time_monotonic_ms() < dl) {\n"
+            "        async_loop_poll(lp, 5);\n"
+            "    }\n"
+            "    test_eq_s(\"roundtrip\", async_conn_try_read(srv, 16), \"PING\");\n"
+            "    async_loop_free(lp);\n"
+            "    return 0;\n"
+            "}\n");
+    } else if (is_gui) {
+        write_if_missing(main_path,
+            "import \"std/io\";\n"
+            "import \"std/gui\";\n\n"
+            "func render_banner(): str {\n"
+            "    var c = gui_canvas_new(40, 7);\n"
+            "    gui_draw_box(c, 0, 0, 40, 7, \"AKSUM GUI App\");\n"
+            "    gui_draw_text(c, 2, 2, \"Status: Ready\");\n"
+            "    gui_draw_progress(c, 2, 4, 36, 100);\n"
+            "    var s = gui_render_str(c);\n"
+            "    gui_canvas_free(c);\n"
+            "    return s;\n"
+            "}\n\n"
+            "func main(): int {\n"
+            "    io_print(render_banner());\n"
+            "    return 0;\n"
+            "}\n");
+        write_if_missing(test_path,
+            "import \"std/test\";\n"
+            "import \"std/gui\";\n"
+            "import \"std/str\";\n\n"
+            "func main(): int {\n"
+            "    test_suite_begin(\"gui_unit\");\n"
+            "    var c = gui_canvas_new(32, 6);\n"
+            "    gui_draw_box(c, 0, 0, 32, 6, \"Panel\");\n"
+            "    gui_draw_text(c, 2, 2, \"Hello\");\n"
+            "    var out = gui_render_str(c);\n"
+            "    gui_canvas_free(c);\n"
+            "    test_check(\"canvas_contains_text\", str_contains(out, \"Hello\"));\n"
+            "    return 0;\n"
+            "}\n");
+    } else if (is_sys) {
+        write_if_missing(main_path,
+            "/// Freestanding Linux x86-64 binary (aksum build --freestanding)\n\n"
+            "func fs_checksum(n: i64): i64 {\n"
+            "    return n * 3 + 7;\n"
+            "}\n\n"
+            "func _start(): void {\n"
+            "    unsafe {\n"
+            "        var msg = \"AKSUM sys template OK\\n\";\n"
+            "        __ak_syscall6(1, 1, (msg as *u8) as i64, 22, 0, 0, 0);\n"
+            "        var code = fs_checksum(1) - 10;\n"
+            "        __ak_syscall6(60, code, 0, 0, 0, 0, 0);\n"
+            "    }\n"
+            "}\n");
+        write_if_missing(test_path,
+            "import \"std/test\";\n\n"
+            "func sys_checksum(n: i64): i64 {\n"
+            "    return n * 3 + 7;\n"
+            "}\n\n"
+            "func main(): int {\n"
+            "    test_suite_begin(\"sys_unit\");\n"
+            "    test_eq_i(\"checksum\", sys_checksum(5), 22);\n"
+            "    return 0;\n"
+            "}\n");
+    } else if (is_shared) {
+        write_if_missing(lib_path,
+            "/// Shared library exports (`aksum build --shared src/lib.ak --emit-header target/api.h`)\n\n"
+            "@repr(C)\n"
+            "struct AkPair {\n"
+            "    a: i64,\n"
+            "    b: i64,\n"
+            "}\n\n"
+            "@export\n"
+            "func ak_exported_sum(a: i64, b: i64): i64 {\n"
+            "    return a + b;\n"
+            "}\n");
+        write_if_missing(main_path,
+            "import \"std/io\";\n"
+            "import \"./lib.ak\";\n\n"
+            "func main(): int {\n"
+            "    io_println(\"ak_exported_sum(19, 23) =\", ak_exported_sum(19, 23));\n"
+            "    return 0;\n"
+            "}\n");
+        write_if_missing(test_path,
+            "import \"std/test\";\n"
+            "import \"../src/lib.ak\";\n\n"
+            "func main(): int {\n"
+            "    test_suite_begin(\"shared_unit\");\n"
+            "    test_eq_i(\"exported_sum\", ak_exported_sum(19, 23), 42);\n"
+            "    return 0;\n"
+            "}\n");
+    } else {
+        write_if_missing(main_path,
+            "import \"std/io\";\n\n"
+            "func greet(who: str): str {\n"
+            "    return \"ሰላም \" + who + \"!\";\n"
+            "}\n\n"
+            "func main(): int {\n"
+            "    io_println(greet(\"AKSUM\"));\n"
+            "    return 0;\n"
+            "}\n");
+        write_if_missing(test_path,
+            "import \"std/test\";\n\n"
+            "func main(): int {\n"
+            "    test_suite_begin(\"basic\");\n"
+            "    test_eq_i(\"arithmetic\", 2 + 2, 4);\n"
+            "    return 0;\n"
+            "}\n");
+    }
 
     char readme[4096];
-    snprintf(readme, sizeof(readme), "# %s\n\nAKSUM Native project.\n\n```sh\naksum build\naksum run\naksum test\n```\n", name);
+    snprintf(readme, sizeof(readme),
+             "# %s\n\nAKSUM Native project (template: `%s`).\n\n```sh\naksum build\naksum run\naksum test\n```\n",
+             pkg_name, t);
     write_if_missing(readme_path, readme);
 
-    printf("Created AKSUM project '%s'\n", name);
+    printf("Created AKSUM project '%s' (template: %s)\n", name, t);
     return 0;
+}
+
+int project_cmd_new(const char *name) {
+    return project_cmd_new_ex(name, "cli");
 }
 
 int project_cmd_init(const char *dir) {

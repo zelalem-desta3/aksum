@@ -104,7 +104,7 @@ bool module_find_std_dir(const ModuleSearchConfig *cfg, char *out, size_t out_sz
     return false;
 }
 
-static bool resolve_import(const char *from_file,
+bool module_resolve_import(const char *from_file,
                            const char *spec,
                            const ModuleSearchConfig *cfg,
                            char *out,
@@ -175,7 +175,6 @@ typedef struct {
     size_t active_count;
     size_t active_cap;
     ASTNode *merged;
-    size_t scap, ecap, tcap, mcap, fcap, xcap, stcap;
 } ModLoader;
 
 static bool list_contains(char *const *arr, size_t n, const char *s) {
@@ -193,103 +192,110 @@ static void list_push_str(char ***arr, size_t *n, size_t *cap, const char *s) {
     (*arr)[(*n)++] = ak_strdup(s);
 }
 
-static void merge_program_into(ModLoader *ml, ASTNode *sub, bool is_root) {
-    ASTNode *m = ml->merged;
+void module_merge_ast(ASTNode *m, ASTNode *sub, bool is_root) {
+    if (!m || !sub || m->kind != AST_PROGRAM || sub->kind != AST_PROGRAM) return;
 
-    for (size_t i = 0; i < sub->as.program.struct_count; i++) {
-        if (m->as.program.struct_count == ml->scap) {
-            ml->scap = ml->scap == 0 ? 8 : ml->scap * 2;
-            m->as.program.structs = (ASTNode **)ak_realloc(m->as.program.structs, ml->scap * sizeof(ASTNode *));
+    if (sub->as.program.struct_count > 0) {
+        m->as.program.structs = (ASTNode **)ak_realloc(
+            m->as.program.structs,
+            (m->as.program.struct_count + sub->as.program.struct_count) * sizeof(ASTNode *));
+        for (size_t i = 0; i < sub->as.program.struct_count; i++) {
+            m->as.program.structs[m->as.program.struct_count++] = sub->as.program.structs[i];
         }
-        m->as.program.structs[m->as.program.struct_count++] = sub->as.program.structs[i];
     }
     free(sub->as.program.structs);
     sub->as.program.structs = NULL;
     sub->as.program.struct_count = 0;
 
-    for (size_t i = 0; i < sub->as.program.enum_count; i++) {
-        if (m->as.program.enum_count == ml->ecap) {
-            ml->ecap = ml->ecap == 0 ? 8 : ml->ecap * 2;
-            m->as.program.enums = (ASTNode **)ak_realloc(m->as.program.enums, ml->ecap * sizeof(ASTNode *));
+    if (sub->as.program.enum_count > 0) {
+        m->as.program.enums = (ASTNode **)ak_realloc(
+            m->as.program.enums,
+            (m->as.program.enum_count + sub->as.program.enum_count) * sizeof(ASTNode *));
+        for (size_t i = 0; i < sub->as.program.enum_count; i++) {
+            m->as.program.enums[m->as.program.enum_count++] = sub->as.program.enums[i];
         }
-        m->as.program.enums[m->as.program.enum_count++] = sub->as.program.enums[i];
     }
     free(sub->as.program.enums);
     sub->as.program.enums = NULL;
     sub->as.program.enum_count = 0;
 
-    for (size_t i = 0; i < sub->as.program.trait_count; i++) {
-        if (m->as.program.trait_count == ml->tcap) {
-            ml->tcap = ml->tcap == 0 ? 8 : ml->tcap * 2;
-            m->as.program.traits = (ASTNode **)ak_realloc(m->as.program.traits, ml->tcap * sizeof(ASTNode *));
+    if (sub->as.program.trait_count > 0) {
+        m->as.program.traits = (ASTNode **)ak_realloc(
+            m->as.program.traits,
+            (m->as.program.trait_count + sub->as.program.trait_count) * sizeof(ASTNode *));
+        for (size_t i = 0; i < sub->as.program.trait_count; i++) {
+            m->as.program.traits[m->as.program.trait_count++] = sub->as.program.traits[i];
         }
-        m->as.program.traits[m->as.program.trait_count++] = sub->as.program.traits[i];
     }
     free(sub->as.program.traits);
     sub->as.program.traits = NULL;
     sub->as.program.trait_count = 0;
 
-    for (size_t i = 0; i < sub->as.program.impl_count; i++) {
-        if (m->as.program.impl_count == ml->mcap) {
-            ml->mcap = ml->mcap == 0 ? 8 : ml->mcap * 2;
-            m->as.program.impls = (ASTNode **)ak_realloc(m->as.program.impls, ml->mcap * sizeof(ASTNode *));
+    if (sub->as.program.impl_count > 0) {
+        m->as.program.impls = (ASTNode **)ak_realloc(
+            m->as.program.impls,
+            (m->as.program.impl_count + sub->as.program.impl_count) * sizeof(ASTNode *));
+        for (size_t i = 0; i < sub->as.program.impl_count; i++) {
+            m->as.program.impls[m->as.program.impl_count++] = sub->as.program.impls[i];
         }
-        m->as.program.impls[m->as.program.impl_count++] = sub->as.program.impls[i];
     }
     free(sub->as.program.impls);
     sub->as.program.impls = NULL;
     sub->as.program.impl_count = 0;
 
-    for (size_t i = 0; i < sub->as.program.function_count; i++) {
-        ASTNode *fn = sub->as.program.functions[i];
-        if (!is_root && (strcmp(fn->as.func.name, "main") == 0 || strcmp(fn->as.func.name, "ዋና") == 0)) {
-            ast_free(fn);
-            continue;
+    if (sub->as.program.function_count > 0) {
+        m->as.program.functions = (ASTNode **)ak_realloc(
+            m->as.program.functions,
+            (m->as.program.function_count + sub->as.program.function_count) * sizeof(ASTNode *));
+        for (size_t i = 0; i < sub->as.program.function_count; i++) {
+            ASTNode *fn = sub->as.program.functions[i];
+            if (!is_root && (strcmp(fn->as.func.name, "main") == 0 || strcmp(fn->as.func.name, "ዋና") == 0)) {
+                ast_free(fn);
+                continue;
+            }
+            m->as.program.functions[m->as.program.function_count++] = fn;
         }
-        if (m->as.program.function_count == ml->fcap) {
-            ml->fcap = ml->fcap == 0 ? 16 : ml->fcap * 2;
-            m->as.program.functions = (ASTNode **)ak_realloc(m->as.program.functions, ml->fcap * sizeof(ASTNode *));
-        }
-        m->as.program.functions[m->as.program.function_count++] = fn;
     }
     free(sub->as.program.functions);
     sub->as.program.functions = NULL;
     sub->as.program.function_count = 0;
 
-    for (size_t i = 0; i < sub->as.program.extern_fn_count; i++) {
-        ASTNode *xfn = sub->as.program.extern_fns[i];
-        bool dup_x = false;
-        for (size_t k = 0; k < m->as.program.extern_fn_count; k++) {
-            if (strcmp(m->as.program.extern_fns[k]->as.func.name, xfn->as.func.name) == 0) {
-                dup_x = true;
-                break;
+    if (sub->as.program.extern_fn_count > 0) {
+        m->as.program.extern_fns = (ASTNode **)ak_realloc(
+            m->as.program.extern_fns,
+            (m->as.program.extern_fn_count + sub->as.program.extern_fn_count) * sizeof(ASTNode *));
+        for (size_t i = 0; i < sub->as.program.extern_fn_count; i++) {
+            ASTNode *xfn = sub->as.program.extern_fns[i];
+            bool dup_x = false;
+            for (size_t k = 0; k < m->as.program.extern_fn_count; k++) {
+                if (strcmp(m->as.program.extern_fns[k]->as.func.name, xfn->as.func.name) == 0) {
+                    dup_x = true;
+                    break;
+                }
             }
+            if (dup_x) {
+                ast_free(xfn);
+                continue;
+            }
+            m->as.program.extern_fns[m->as.program.extern_fn_count++] = xfn;
         }
-        if (dup_x) {
-            ast_free(xfn);
-            continue;
-        }
-        if (m->as.program.extern_fn_count == ml->xcap) {
-            ml->xcap = ml->xcap == 0 ? 8 : ml->xcap * 2;
-            m->as.program.extern_fns = (ASTNode **)ak_realloc(m->as.program.extern_fns, ml->xcap * sizeof(ASTNode *));
-        }
-        m->as.program.extern_fns[m->as.program.extern_fn_count++] = xfn;
     }
     free(sub->as.program.extern_fns);
     sub->as.program.extern_fns = NULL;
     sub->as.program.extern_fn_count = 0;
 
-    for (size_t i = 0; i < sub->as.program.stmt_count; i++) {
-        ASTNode *st = sub->as.program.statements[i];
-        if (!is_root && (!st || st->kind != AST_VAR_DECL)) {
-            ast_free(st);
-            continue;
+    if (sub->as.program.stmt_count > 0) {
+        m->as.program.statements = (ASTNode **)ak_realloc(
+            m->as.program.statements,
+            (m->as.program.stmt_count + sub->as.program.stmt_count) * sizeof(ASTNode *));
+        for (size_t i = 0; i < sub->as.program.stmt_count; i++) {
+            ASTNode *st = sub->as.program.statements[i];
+            if (!is_root && (!st || st->kind != AST_VAR_DECL)) {
+                ast_free(st);
+                continue;
+            }
+            m->as.program.statements[m->as.program.stmt_count++] = st;
         }
-        if (m->as.program.stmt_count == ml->stcap) {
-            ml->stcap = ml->stcap == 0 ? 8 : ml->stcap * 2;
-            m->as.program.statements = (ASTNode **)ak_realloc(m->as.program.statements, ml->stcap * sizeof(ASTNode *));
-        }
-        m->as.program.statements[m->as.program.stmt_count++] = st;
     }
     free(sub->as.program.statements);
     sub->as.program.statements = NULL;
@@ -347,7 +353,7 @@ static bool load_recursive(ModLoader *ml, const char *file_path, bool is_root) {
     for (size_t i = 0; i < sub->as.program.import_count; i++) {
         const char *imp = sub->as.program.imports[i];
         char resolved[4096];
-        if (!resolve_import(canon, imp, ml->cfg, resolved, sizeof(resolved))) {
+        if (!module_resolve_import(canon, imp, ml->cfg, resolved, sizeof(resolved))) {
             diag_add(ml->diags, DIAG_ERROR, STAGE_PARSER, 1, 1,
                      "Cannot resolve import '%s' from '%s'", imp, file_path);
             ast_free(sub);
@@ -367,7 +373,7 @@ static bool load_recursive(ModLoader *ml, const char *file_path, bool is_root) {
     free(ml->active[ml->active_count]);
     list_push_str(&ml->loaded, &ml->loaded_count, &ml->loaded_cap, canon);
 
-    merge_program_into(ml, sub, is_root);
+    module_merge_ast(ml->merged, sub, is_root);
     return true;
 }
 

@@ -126,6 +126,11 @@ export function createRegistryApp(dataDir: string, authToken = '') {
   };
 
   const app = express();
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
   app.use(express.json({ limit: '16mb' }));
 
   app.get('/health', (_req, res) => {
@@ -134,10 +139,12 @@ export function createRegistryApp(dataDir: string, authToken = '') {
 
   app.get('/api/v1/packages', (req, res) => {
     const q = String(req.query.q ?? '').trim().toLowerCase();
+    const includeYanked = req.query.includeYanked === '1' || req.query.includeYanked === 'true';
     const idx = loadIndex();
     const list: RegistryVersionRecord[] = [];
     for (const [name, versions] of Object.entries(idx.packages)) {
       for (const rec of Object.values(versions)) {
+        if (rec.yanked && !includeYanked) continue;
         if (!q || name.toLowerCase().includes(q) || rec.description.toLowerCase().includes(q)) {
           list.push(rec);
         }
@@ -167,6 +174,21 @@ export function createRegistryApp(dataDir: string, authToken = '') {
       const name = String(req.params.name ?? '');
       const version = String(req.params.version ?? '');
       const dir = pkgVerDir(name, version);
+      const idx = loadIndex();
+      let isYanked = Boolean(idx.packages[name]?.[version]?.yanked);
+      const metaPath = path.join(dir, 'metadata.json');
+      if (!isYanked && fs.existsSync(metaPath)) {
+        try {
+          const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<RegistryVersionRecord>;
+          if (meta.yanked) isYanked = true;
+        } catch {
+          // ignore corrupt metadata fallback
+        }
+      }
+      if (isYanked) {
+        res.status(410).json({ ok: false, error: 'Package version has been yanked' });
+        return;
+      }
       const akpkg = path.join(dir, 'package.akpkg');
       if (!fs.existsSync(akpkg)) {
         res.status(404).json({ ok: false, error: 'Package archive not found' });
@@ -228,6 +250,12 @@ export function createRegistryApp(dataDir: string, authToken = '') {
         return;
       }
       const dir = pkgVerDir(name, version);
+      const idx = loadIndex();
+      if (idx.packages[name]?.[version] || fs.existsSync(path.join(dir, 'package.akpkg'))) {
+        res.status(409).json({ ok: false, error: `Package ${name}@${version} already exists (published versions are immutable)` });
+        return;
+      }
+
       const archiveBytes = Buffer.from(archiveBase64, 'base64');
       if (archiveBytes.length < 512) {
         res.status(400).json({ ok: false, error: 'Invalid archive payload' });
@@ -243,6 +271,18 @@ export function createRegistryApp(dataDir: string, authToken = '') {
       if (!sigCheck.ok) {
         res.status(400).json({ ok: false, error: sigCheck.error });
         return;
+      }
+
+      const existingVersions = idx.packages[name] ? Object.values(idx.packages[name]) : [];
+      if (existingVersions.length > 0) {
+        const ownerFp = existingVersions[0].fingerprint;
+        if (ownerFp && sigCheck.fingerprint.toLowerCase() !== ownerFp.toLowerCase()) {
+          res.status(403).json({
+            ok: false,
+            error: `Publisher key fingerprint mismatch for '${name}' (TOFU owner continuity enforced)`,
+          });
+          return;
+        }
       }
 
       fs.mkdirSync(dir, { recursive: true });
@@ -265,7 +305,6 @@ export function createRegistryApp(dataDir: string, authToken = '') {
       };
       fs.writeFileSync(path.join(dir, 'metadata.json'), JSON.stringify(record, null, 2), 'utf8');
 
-      const idx = loadIndex();
       idx.packages[name] = idx.packages[name] ?? {};
       idx.packages[name][version] = record;
       saveIndex(idx);
@@ -277,17 +316,23 @@ export function createRegistryApp(dataDir: string, authToken = '') {
   });
 
   app.post('/api/v1/packages/:name/:version/yank', requireAuth, (req, res) => {
-    const name = String(req.params.name ?? '');
-    const version = String(req.params.version ?? '');
-    const idx = loadIndex();
-    const rec = idx.packages[name]?.[version];
-    if (!rec) {
-      res.status(404).json({ ok: false, error: 'Package version not found' });
-      return;
+    try {
+      const name = String(req.params.name ?? '');
+      const version = String(req.params.version ?? '');
+      const dir = pkgVerDir(name, version);
+      const idx = loadIndex();
+      const rec = idx.packages[name]?.[version];
+      if (!rec) {
+        res.status(404).json({ ok: false, error: 'Package version not found' });
+        return;
+      }
+      rec.yanked = Boolean((req.body as { yanked?: boolean })?.yanked ?? true);
+      saveIndex(idx);
+      fs.writeFileSync(path.join(dir, 'metadata.json'), JSON.stringify(rec, null, 2), 'utf8');
+      res.json({ ok: true, package: rec });
+    } catch (err: unknown) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
     }
-    rec.yanked = Boolean((req.body as { yanked?: boolean })?.yanked ?? true);
-    saveIndex(idx);
-    res.json({ ok: true, package: rec });
   });
 
   return app;

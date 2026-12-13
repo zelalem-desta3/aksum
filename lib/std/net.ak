@@ -1049,3 +1049,100 @@ func http_response(status: int, status_text: str, content_type: str, body: str):
     sb_append(sb, body);
     return sb_finish(sb);
 }
+
+/// ---------------- Linux epoll Non-Blocking Multiplexing ----------------
+/// x86-64 struct epoll_event (12 bytes packed): [0..3]=uint32 events, [4..11]=uint64 data.
+/// Standard flags: EPOLLIN=1, EPOLLOUT=4, EPOLLERR=8, EPOLLHUP=16, EPOLLET=0x80000000.
+
+func _net_write_u64_unaligned(ptr: int, off: int, val: int): void {
+    _net_write_u32(ptr, off, val & 0xFFFFFFFF);
+    _net_write_u32(ptr, off + 4, (val >> 32) & 0xFFFFFFFF);
+}
+
+func _net_read_u64_unaligned(ptr: int, off: int): int {
+    var lo = _net_read_u32(ptr, off) & 0xFFFFFFFF;
+    var hi = _net_read_u32(ptr, off + 4) & 0xFFFFFFFF;
+    return lo | (hi << 32);
+}
+
+/// Create a Linux epoll instance via epoll_create1(EPOLL_CLOEXEC=0x80000).
+/// Returns epoll fd >= 0, or <0 on error.
+func net_epoll_create(): int {
+    return __ak_syscall6(291, 0x80000, 0, 0, 0, 0, 0);
+}
+
+func _net_epoll_ctl(epfd: int, op: int, fd: int, events: int, data: int): int {
+    if (epfd < 0 || fd < 0) { return -9; }
+    var ev = __ak_alloc(16);
+    _net_write_u32(ev, 0, events);
+    _net_write_u64_unaligned(ev, 4, data);
+    var r = __ak_syscall6(233, epfd, op, fd, ev, 0, 0);
+    __ak_free(ev);
+    return r;
+}
+
+/// Register `fd` in epoll instance `epfd` with `events` (e.g. 1=EPOLLIN, 4=EPOLLOUT) and opaque `data`.
+func net_epoll_add(epfd: int, fd: int, events: int, data: int): int {
+    return _net_epoll_ctl(epfd, 1, fd, events, data);
+}
+
+/// Modify watched events/data for `fd` in `epfd`.
+func net_epoll_mod(epfd: int, fd: int, events: int, data: int): int {
+    return _net_epoll_ctl(epfd, 3, fd, events, data);
+}
+
+/// Remove `fd` from `epfd`.
+func net_epoll_del(epfd: int, fd: int): int {
+    if (epfd < 0 || fd < 0) { return -9; }
+    return __ak_syscall6(233, epfd, 2, fd, 0, 0, 0);
+}
+
+/// Wait for a single ready event on `epfd` up to `timeout_ms` (-1 blocks indefinitely, 0 polls).
+/// If `out_data_ptr != 0`, stores the 64-bit event `data`; if `out_events_ptr != 0`, stores `events`.
+/// Returns 1 if an event fired, 0 on timeout, or <0 (-errno) on error.
+func net_epoll_wait_one(epfd: int, timeout_ms: int, out_data_ptr: int, out_events_ptr: int): int {
+    if (epfd < 0) { return -9; }
+    var ev = __ak_alloc(16);
+    var n = __ak_syscall6(232, epfd, ev, 1, timeout_ms, 0, 0);
+    if (n > 0) {
+        if (out_events_ptr != 0) {
+            __ak_mem_write64(out_events_ptr, 0, _net_read_u32(ev, 0));
+        }
+        if (out_data_ptr != 0) {
+            __ak_mem_write64(out_data_ptr, 0, _net_read_u64_unaligned(ev, 4));
+        }
+    }
+    __ak_free(ev);
+    return n;
+}
+
+/// Wait for up to `max_events` (clamped 1..64) into `out_data_vec` and `out_events_vec` (vec_new()).
+/// Returns number of ready events (>= 0) or <0 (-errno).
+func net_epoll_wait_batch(epfd: int, timeout_ms: int, max_events: int, out_data_vec: int, out_events_vec: int): int {
+    if (epfd < 0) { return -9; }
+    var cap = max_events;
+    if (cap < 1) { cap = 1; }
+    if (cap > 64) { cap = 64; }
+    var evs = __ak_alloc(cap * 12);
+    var n = __ak_syscall6(232, epfd, evs, cap, timeout_ms, 0, 0);
+    if (n > 0) {
+        var i = 0;
+        while (i < n) {
+            var base = i * 12;
+            if (out_events_vec != 0) {
+                vec_push(out_events_vec, _net_read_u32(evs, base));
+            }
+            if (out_data_vec != 0) {
+                vec_push(out_data_vec, _net_read_u64_unaligned(evs, base + 4));
+            }
+            i += 1;
+        }
+    }
+    __ak_free(evs);
+    return n;
+}
+
+func net_epoll_close(epfd: int): void {
+    net_close(epfd);
+}
+

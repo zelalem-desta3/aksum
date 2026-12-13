@@ -138,6 +138,74 @@ test('HTTP Package Registry E2E: Ed25519 publish, search, verified download, and
       }),
     });
     assert.equal(tamperRes.status, 400);
+
+    // 6. Immutability: republishing geez_vec@1.2.3 must return 409 Conflict
+    const dupRes = await fetch(`${regUrl}/api/v1/packages/publish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'geez_vec',
+        version: '1.2.3',
+        archiveBase64: archB64,
+        sigText,
+        pubText,
+      }),
+    });
+    assert.equal(dupRes.status, 409);
+
+    // 7. TOFU key continuity: publishing geez_vec@1.2.4 with a different Ed25519 key must return 403 Forbidden
+    await execFileAsync(aksumBin, ['pkg', 'keygen', '--name', 'attacker', '--keys-dir', keysDir], {
+      cwd: libDir,
+      encoding: 'utf8',
+    });
+    fs.writeFileSync(
+      path.join(libDir, 'aksum.toml'),
+      '[package]\nname = "geez_vec"\nversion = "1.2.4"\nentry = "src/lib.ak"\nlib = "src/lib.ak"\ndescription = "Vector helper package"\nlicense = "MIT"\n',
+      'utf8',
+    );
+    await assert.rejects(
+      execFileAsync(
+        aksumBin,
+        ['pkg', 'publish', '--registry', regUrl, '--key', path.join(keysDir, 'attacker.key'), '--keys-dir', keysDir],
+        { cwd: libDir, encoding: 'utf8' },
+      ),
+      /403|fingerprint mismatch/i,
+    );
+
+    // 8. Yanking geez_vec@1.2.3 omits it from search, updates metadata.json, returns 410 on download, and blocks CLI add
+    const yankRes = await fetch(`${regUrl}/api/v1/packages/geez_vec/1.2.3/yank`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ yanked: true }),
+    });
+    assert.equal(yankRes.status, 200);
+    const metaJson = JSON.parse(
+      fs.readFileSync(path.join(regDataDir, 'packages/geez_vec/1.2.3/metadata.json'), 'utf8'),
+    ) as { yanked?: boolean };
+    assert.equal(metaJson.yanked, true);
+
+    const searchDefault = await (await fetch(`${regUrl}/api/v1/packages?q=geez`)).json() as { count: number };
+    assert.equal(searchDefault.count, 0);
+    const searchAll = await (await fetch(`${regUrl}/api/v1/packages?q=geez&includeYanked=true`)).json() as { count: number };
+    assert.equal(searchAll.count, 1);
+
+    const dlYanked = await fetch(`${regUrl}/api/v1/packages/geez_vec/1.2.3/download`);
+    assert.equal(dlYanked.status, 410);
+
+    const appDir2 = path.join(rootTmp, 'consumer_yank');
+    fs.mkdirSync(path.join(appDir2, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(appDir2, 'aksum.toml'),
+      '[package]\nname = "consumer_yank"\nversion = "0.1.0"\nentry = "src/main.ak"\n',
+      'utf8',
+    );
+    await assert.rejects(
+      execFileAsync(
+        aksumBin,
+        ['pkg', 'add', 'geez_vec', '--registry', regUrl, '--keys-dir', keysDir],
+        { cwd: appDir2, encoding: 'utf8' },
+      ),
+    );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(rootTmp, { recursive: true, force: true });

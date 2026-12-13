@@ -1434,8 +1434,11 @@ static bool finalize_x64buf_to_elfobj(ElfObj *obj, X64Buf *code, const RodataBuf
     return true;
 }
 
-bool codegen_elf64_build_module_obj(const IRModule *mod, ElfObj *out_obj,
-                                    bool freestanding, DiagList *diags) {
+static bool codegen_elf64_build_module_obj_ex(const IRModule *mod, ElfObj *out_obj,
+                                              bool freestanding,
+                                              RawDbgLine **out_raw_lines, size_t *out_raw_line_count,
+                                              Elf64DbgVar **out_dbg_vars, size_t *out_dbg_var_count,
+                                              DiagList *diags) {
     if (!mod || !out_obj) return false;
     elf_obj_init(out_obj, "aksum_module");
 
@@ -1500,7 +1503,8 @@ bool codegen_elf64_build_module_obj(const IRModule *mod, ElfObj *out_obj,
 
     bool ok = emit_ir_module_code(mod, &code, str_ro_offs, NULL, freestanding, local_syscall6_lbl,
                                   fn_labels, fn_start_offs, fn_end_offs, exp_start_offs, exp_end_offs,
-                                  NULL, NULL, NULL, NULL, diags);
+                                  out_raw_lines, out_raw_line_count,
+                                  out_dbg_vars, out_dbg_var_count, diags);
     uint16_t sec_text = 0;
     if (ok) {
         ok = finalize_x64buf_to_elfobj(out_obj, &code, &ro, 0, &sec_text, diags);
@@ -1535,8 +1539,20 @@ bool codegen_elf64_build_module_obj(const IRModule *mod, ElfObj *out_obj,
     free(str_ro_offs);
     rodata_free(&ro);
     x64_buf_free(&code);
-    if (!ok) elf_obj_free(out_obj);
+    if (!ok) {
+        elf_obj_free(out_obj);
+        if (out_raw_lines) { free(*out_raw_lines); *out_raw_lines = NULL; }
+        if (out_raw_line_count) *out_raw_line_count = 0;
+        if (out_dbg_vars) { free(*out_dbg_vars); *out_dbg_vars = NULL; }
+        if (out_dbg_var_count) *out_dbg_var_count = 0;
+    }
     return ok;
+}
+
+bool codegen_elf64_build_module_obj(const IRModule *mod, ElfObj *out_obj,
+                                    bool freestanding, DiagList *diags) {
+    return codegen_elf64_build_module_obj_ex(mod, out_obj, freestanding,
+                                             NULL, NULL, NULL, NULL, diags);
 }
 
 bool codegen_elf64_build_runtime_obj(ElfObj *out_obj, bool include_start, DiagList *diags) {
@@ -1721,12 +1737,20 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
     }
 
     ElfObj mod_obj;
-    if (!codegen_elf64_build_module_obj(mod, &mod_obj, opts->freestanding, diags)) {
+    RawDbgLine *raw_lines = NULL;
+    size_t raw_line_count = 0;
+    Elf64DbgVar *dbg_vars = NULL;
+    size_t dbg_var_count = 0;
+    if (!codegen_elf64_build_module_obj_ex(mod, &mod_obj, opts->freestanding,
+                                           &raw_lines, &raw_line_count,
+                                           &dbg_vars, &dbg_var_count, diags)) {
         return false;
     }
 
     if (opts->emit_obj) {
         bool ok = elf_obj_write_rel(out_path, &mod_obj, diags);
+        free(raw_lines);
+        free(dbg_vars);
         elf_obj_free(&mod_obj);
         return ok;
     }
@@ -1734,6 +1758,8 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
     if (opts->emit_static_lib) {
         char tmp_dir[256] = {0};
         if (!toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), diags)) {
+            free(raw_lines);
+            free(dbg_vars);
             elf_obj_free(&mod_obj);
             return false;
         }
@@ -1746,6 +1772,8 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
         }
         const char *cleanup[1] = {tmp_o};
         toolchain_cleanup_temp_dir(tmp_dir, cleanup, 1);
+        free(raw_lines);
+        free(dbg_vars);
         elf_obj_free(&mod_obj);
         return ok;
     }
@@ -1769,6 +1797,8 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
     bool has_rt_obj = false;
     if (need_rt) {
         if (!codegen_elf64_build_runtime_obj(&rt_obj, include_start, diags)) {
+            free(raw_lines);
+            free(dbg_vars);
             elf_obj_free(&mod_obj);
             return false;
         }
@@ -1794,6 +1824,22 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
         lib_cnt = auto_lib_cnt;
     }
 
+    Elf64DbgLine *rel_lines = raw_line_count > 0
+                                  ? (Elf64DbgLine *)ak_malloc(raw_line_count * sizeof(Elf64DbgLine))
+                                  : NULL;
+    for (size_t i = 0; i < raw_line_count; i++) {
+        rel_lines[i].vaddr = (uint64_t)raw_lines[i].text_off;
+        rel_lines[i].line = raw_lines[i].line;
+        rel_lines[i].column = raw_lines[i].col;
+        rel_lines[i].fn_index = raw_lines[i].fn_idx;
+    }
+    const char **fn_names = mod->function_count > 0
+                                ? (const char **)ak_malloc(mod->function_count * sizeof(const char *))
+                                : NULL;
+    for (size_t f = 0; f < mod->function_count; f++) {
+        fn_names[f] = mod->functions[f].asm_name;
+    }
+
     LinkConfig lcfg = {0};
     lcfg.mem_objs = mem_objs;
     lcfg.mem_obj_count = mem_cnt;
@@ -1808,8 +1854,19 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
     lcfg.soname = opts->soname;
     lcfg.kind = opts->emit_shared ? LINK_SHARED_LIB
                 : (use_dynamic ? LINK_EXEC_DYNAMIC : LINK_EXEC_STATIC);
+    lcfg.dbg_lines = rel_lines;
+    lcfg.dbg_line_count = raw_line_count;
+    lcfg.dbg_vars = dbg_vars;
+    lcfg.dbg_var_count = dbg_var_count;
+    lcfg.dbg_fn_names = fn_names;
+    lcfg.dbg_fn_count = mod->function_count;
+    lcfg.dbg_source_file = mod->source_file;
 
     bool ok = aksum_link(&lcfg, diags);
+    free(fn_names);
+    free(rel_lines);
+    free(raw_lines);
+    free(dbg_vars);
     if (has_rt_obj) elf_obj_free(&rt_obj);
     elf_obj_free(&mod_obj);
     return ok;

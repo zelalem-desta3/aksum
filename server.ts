@@ -1123,17 +1123,28 @@ async function startServer() {
         args = ['pkg', 'list'];
       } else if (action === 'graph') {
         args = ['pkg', 'graph'];
+      } else if (action === 'audit') {
+        args = ['pkg', 'audit'];
+      } else if (action === 'remove') {
+        if (!name || !/^[a-zA-Z0-9_-]{1,64}$/.test(name)) {
+          res.status(400).json({ ok: false, error: 'Invalid package name' });
+          return;
+        }
+        args = ['pkg', 'remove', name];
       } else if (action === 'add') {
         if (!name || !/^[a-zA-Z0-9_-]{1,64}$/.test(name)) {
           res.status(400).json({ ok: false, error: 'Invalid package name' });
           return;
         }
-        const ver = version?.trim() || '0.1.0';
-        if (!/^[a-zA-Z0-9._-]{1,32}$/.test(ver)) {
-          res.status(400).json({ ok: false, error: 'Invalid package version' });
-          return;
+        args = ['pkg', 'add', name];
+        if (version && version.trim()) {
+          const ver = version.trim();
+          if (!/^[a-zA-Z0-9._^-]{1,32}$/.test(ver)) {
+            res.status(400).json({ ok: false, error: 'Invalid package version' });
+            return;
+          }
+          args.push('--version', ver);
         }
-        args = ['pkg', 'add', name, ver];
         if (localPath && localPath.trim()) {
           const absPkg = resolveConfinedPath(localPath.trim());
           args.push('--path', absPkg);

@@ -106,22 +106,30 @@ static char *dap_json_escape(const char *s) {
 }
 
 static void dap_send_response(const char *req_seq, const char *command, bool success, const char *body_json, const char *msg) {
-    char buf[32768];
     char *ecmd = dap_json_escape(command ? command : "");
+    const char *rseq = req_seq ? req_seq : "0";
     if (success) {
-        snprintf(buf, sizeof(buf),
+        size_t need = strlen(rseq) + strlen(ecmd) + (body_json ? strlen(body_json) : 0) + 128;
+        char *buf = (char *)ak_malloc(need);
+        snprintf(buf, need,
                  "{\"seq\":%d,\"type\":\"response\",\"request_seq\":%s,\"success\":true,\"command\":\"%s\"%s%s}",
-                 g_dap_seq++, req_seq ? req_seq : "0", ecmd,
+                 g_dap_seq++, rseq, ecmd,
                  body_json ? ",\"body\":" : "", body_json ? body_json : "");
+        free(ecmd);
+        dap_send_raw(buf);
+        free(buf);
     } else {
         char *emsg = dap_json_escape(msg ? msg : "error");
-        snprintf(buf, sizeof(buf),
+        size_t need = strlen(rseq) + strlen(ecmd) + strlen(emsg) + 128;
+        char *buf = (char *)ak_malloc(need);
+        snprintf(buf, need,
                  "{\"seq\":%d,\"type\":\"response\",\"request_seq\":%s,\"success\":false,\"command\":\"%s\",\"message\":\"%s\"}",
-                 g_dap_seq++, req_seq ? req_seq : "0", ecmd, emsg);
+                 g_dap_seq++, rseq, ecmd, emsg);
         free(emsg);
+        free(ecmd);
+        dap_send_raw(buf);
+        free(buf);
     }
-    free(ecmd);
-    dap_send_raw(buf);
 }
 
 static void dap_send_event(const char *event_name, const char *body_json) {
@@ -647,6 +655,12 @@ static void dap_continue_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, siz
                         *alive = false;
                         return;
                     }
+                    if (WIFSIGNALED(st)) {
+                        dap_send_event("exited", "{\"exitCode\":128}");
+                        dap_send_event("terminated", NULL);
+                        *alive = false;
+                        return;
+                    }
                     if (step_one) {
                         dap_send_event("stopped", "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
                         return;
@@ -736,47 +750,99 @@ static void dap_step_out_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, siz
                         *alive = false;
                         return;
                     }
+                    if (WIFSIGNALED(st)) {
+                        dap_send_event("exited", "{\"exitCode\":128}");
+                        dap_send_event("terminated", NULL);
+                        *alive = false;
+                        return;
+                    }
                     break;
                 }
             }
 
-            bool existing = false;
-            for (size_t i = 0; i < bp_cnt; i++) {
-                if (bps[i].enabled && bps[i].addr == ret_addr) { existing = true; break; }
-            }
-            DapBp temp_bp = {0};
-            if (!existing) {
-                temp_bp.addr = ret_addr;
-                dap_enable_bp(pid, &temp_bp);
-            }
-            ptrace(PTRACE_CONT, pid, NULL, NULL);
-            int st = 0;
-            if (waitpid(pid, &st, 0) < 0 || WIFEXITED(st)) {
-                int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-                char eb[128];
-                snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", code);
-                dap_send_event("exited", eb);
-                dap_send_event("terminated", NULL);
-                *alive = false;
-                return;
-            }
-            if (temp_bp.enabled) dap_disable_bp(pid, &temp_bp);
-            if (WIFSTOPPED(st) && WSTOPSIG(st) == SIGTRAP && ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0) {
-                uint64_t hit = regs.rip - 1;
-                if (hit == ret_addr) {
-                    regs.rip = ret_addr;
-                    ptrace(PTRACE_SETREGS, pid, NULL, &regs);
-                    dap_send_event("stopped", "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+            for (int iter = 0; iter < 1024; iter++) {
+                bool existing = false;
+                for (size_t i = 0; i < bp_cnt; i++) {
+                    if (bps[i].enabled && bps[i].addr == ret_addr) { existing = true; break; }
+                }
+                DapBp temp_bp = {0};
+                if (!existing) {
+                    temp_bp.addr = ret_addr;
+                    dap_enable_bp(pid, &temp_bp);
+                }
+                ptrace(PTRACE_CONT, pid, NULL, NULL);
+                int st = 0;
+                if (waitpid(pid, &st, 0) < 0 || WIFEXITED(st)) {
+                    int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                    char eb[128];
+                    snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", code);
+                    dap_send_event("exited", eb);
+                    dap_send_event("terminated", NULL);
+                    *alive = false;
                     return;
                 }
-                for (size_t i = 0; i < bp_cnt; i++) {
-                    if (bps[i].enabled && bps[i].addr == hit) {
-                        regs.rip = hit;
-                        ptrace(PTRACE_SETREGS, pid, NULL, &regs);
-                        dap_send_event("stopped", "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true}");
+                if (temp_bp.enabled) dap_disable_bp(pid, &temp_bp);
+                if (WIFSIGNALED(st)) {
+                    dap_send_event("exited", "{\"exitCode\":128}");
+                    dap_send_event("terminated", NULL);
+                    *alive = false;
+                    return;
+                }
+                if (WIFSTOPPED(st)) {
+                    int sig = WSTOPSIG(st);
+                    if (sig == SIGTRAP && ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0) {
+                        uint64_t hit = regs.rip - 1;
+                        if (hit == ret_addr) {
+                            regs.rip = ret_addr;
+                            ptrace(PTRACE_SETREGS, pid, NULL, &regs);
+                            dap_send_event("stopped", "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+                            return;
+                        }
+                        DapBp *hit_bp = NULL;
+                        for (size_t i = 0; i < bp_cnt; i++) {
+                            if (bps[i].enabled && bps[i].addr == hit) {
+                                hit_bp = &bps[i];
+                                break;
+                            }
+                        }
+                        if (hit_bp) {
+                            regs.rip = hit;
+                            ptrace(PTRACE_SETREGS, pid, NULL, &regs);
+                            if (hit_bp->condition[0] &&
+                                !dap_eval_condition(pid, dbg, &regs, hit_bp->condition)) {
+                                int pst = 0;
+                                dap_step_past_bp(pid, hit_bp, &pst);
+                                if (WIFEXITED(pst)) {
+                                    char eb[128];
+                                    snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", WEXITSTATUS(pst));
+                                    dap_send_event("exited", eb);
+                                    dap_send_event("terminated", NULL);
+                                    *alive = false;
+                                    return;
+                                }
+                                if (WIFSIGNALED(pst)) {
+                                    dap_send_event("exited", "{\"exitCode\":128}");
+                                    dap_send_event("terminated", NULL);
+                                    *alive = false;
+                                    return;
+                                }
+                                continue;
+                            }
+                            char sb[256];
+                            snprintf(sb, sizeof(sb),
+                                     "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true,\"hitBreakpointIds\":[%d]}",
+                                     hit_bp->id);
+                            dap_send_event("stopped", sb);
+                            return;
+                        }
+                    } else if (!break_on_exc && (sig == SIGSTOP || sig == SIGCHLD || sig == SIGCONT)) {
+                        continue;
+                    } else {
+                        dap_send_event("stopped", "{\"reason\":\"exception\",\"threadId\":1,\"allThreadsStopped\":true}");
                         return;
                     }
                 }
+                break;
             }
             dap_send_event("stopped", "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
             return;
@@ -855,42 +921,88 @@ static void dap_step_line(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, size_t b
             long ret_ip = ptrace(PTRACE_PEEKDATA, pid, (void *)(uintptr_t)(regs.rbp + 8), NULL);
             if (errno == 0 && (uint64_t)ret_ip >= 0x400000ULL) {
                 uint64_t ret_addr = (uint64_t)ret_ip;
-                bool existing = false;
-                for (size_t i = 0; i < bp_cnt; i++) {
-                    if (bps[i].enabled && bps[i].addr == ret_addr) { existing = true; break; }
-                }
-                DapBp tmp = {0};
-                if (!existing) {
-                    tmp.addr = ret_addr;
-                    dap_enable_bp(pid, &tmp);
-                }
-                ptrace(PTRACE_CONT, pid, NULL, NULL);
-                int cst = 0;
-                if (waitpid(pid, &cst, 0) < 0 || WIFEXITED(cst)) {
-                    int code = WIFEXITED(cst) ? WEXITSTATUS(cst) : -1;
-                    char eb[128];
-                    snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", code);
-                    dap_send_event("exited", eb);
-                    dap_send_event("terminated", NULL);
-                    *alive = false;
-                    return;
-                }
-                if (tmp.enabled) dap_disable_bp(pid, &tmp);
-                if (WIFSTOPPED(cst) && WSTOPSIG(cst) == SIGTRAP && ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0) {
-                    uint64_t hit = regs.rip - 1;
-                    if (hit == ret_addr) {
-                        regs.rip = ret_addr;
-                        ptrace(PTRACE_SETREGS, pid, NULL, &regs);
-                    } else {
-                        for (size_t i = 0; i < bp_cnt; i++) {
-                            if (bps[i].enabled && bps[i].addr == hit) {
+                for (int riter = 0; riter < 1024; riter++) {
+                    bool existing = false;
+                    for (size_t i = 0; i < bp_cnt; i++) {
+                        if (bps[i].enabled && bps[i].addr == ret_addr) { existing = true; break; }
+                    }
+                    DapBp tmp = {0};
+                    if (!existing) {
+                        tmp.addr = ret_addr;
+                        dap_enable_bp(pid, &tmp);
+                    }
+                    ptrace(PTRACE_CONT, pid, NULL, NULL);
+                    int cst = 0;
+                    if (waitpid(pid, &cst, 0) < 0 || WIFEXITED(cst)) {
+                        int code = WIFEXITED(cst) ? WEXITSTATUS(cst) : -1;
+                        char eb[128];
+                        snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", code);
+                        dap_send_event("exited", eb);
+                        dap_send_event("terminated", NULL);
+                        *alive = false;
+                        return;
+                    }
+                    if (tmp.enabled) dap_disable_bp(pid, &tmp);
+                    if (WIFSIGNALED(cst)) {
+                        dap_send_event("exited", "{\"exitCode\":128}");
+                        dap_send_event("terminated", NULL);
+                        *alive = false;
+                        return;
+                    }
+                    if (WIFSTOPPED(cst)) {
+                        int csig = WSTOPSIG(cst);
+                        if (csig == SIGTRAP && ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0) {
+                            uint64_t hit = regs.rip - 1;
+                            if (hit == ret_addr) {
+                                regs.rip = ret_addr;
+                                ptrace(PTRACE_SETREGS, pid, NULL, &regs);
+                                break;
+                            }
+                            DapBp *hit_bp = NULL;
+                            for (size_t i = 0; i < bp_cnt; i++) {
+                                if (bps[i].enabled && bps[i].addr == hit) {
+                                    hit_bp = &bps[i];
+                                    break;
+                                }
+                            }
+                            if (hit_bp) {
                                 regs.rip = hit;
                                 ptrace(PTRACE_SETREGS, pid, NULL, &regs);
-                                dap_send_event("stopped", "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true}");
+                                if (hit_bp->condition[0] &&
+                                    !dap_eval_condition(pid, dbg, &regs, hit_bp->condition)) {
+                                    int pst = 0;
+                                    dap_step_past_bp(pid, hit_bp, &pst);
+                                    if (WIFEXITED(pst)) {
+                                        char eb[128];
+                                        snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", WEXITSTATUS(pst));
+                                        dap_send_event("exited", eb);
+                                        dap_send_event("terminated", NULL);
+                                        *alive = false;
+                                        return;
+                                    }
+                                    if (WIFSIGNALED(pst)) {
+                                        dap_send_event("exited", "{\"exitCode\":128}");
+                                        dap_send_event("terminated", NULL);
+                                        *alive = false;
+                                        return;
+                                    }
+                                    continue;
+                                }
+                                char sb[256];
+                                snprintf(sb, sizeof(sb),
+                                         "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true,\"hitBreakpointIds\":[%d]}",
+                                         hit_bp->id);
+                                dap_send_event("stopped", sb);
                                 return;
                             }
+                        } else if (!break_on_exc && (csig == SIGSTOP || csig == SIGCHLD || csig == SIGCONT)) {
+                            continue;
+                        } else {
+                            dap_send_event("stopped", "{\"reason\":\"exception\",\"threadId\":1,\"allThreadsStopped\":true}");
+                            return;
                         }
                     }
+                    break;
                 }
             }
         }

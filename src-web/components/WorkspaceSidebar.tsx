@@ -29,7 +29,7 @@ interface WorkspaceSidebarProps {
   onJumpToLine: (line0: number, col0?: number) => void;
   onRefreshPkg: () => void;
   onPkgAction: (payload: {
-    action: 'install' | 'add';
+    action: 'install' | 'add' | 'remove' | 'audit';
     name?: string;
     version?: string;
     localPath?: string;
@@ -418,22 +418,34 @@ export function WorkspaceSidebar({
 
       {view === 'packages' && (
         <div className="flex-1 overflow-auto p-3 space-y-3 text-xs">
-          <div className="flex items-center justify-between gap-2">
-            <div>
+          <div className="space-y-1.5">
+            <div className="min-w-0">
               <div className="text-[11px] text-slate-400 mb-0.5">Project Root</div>
               <div className="font-mono text-amber-300 truncate">{pkgInfo?.projectDir || '.'}</div>
             </div>
-            <button
-              type="button"
-              onClick={async () => {
-                const msg = await onPkgAction({ action: 'install' });
-                setPkgStatus(msg);
-                onRefreshPkg();
-              }}
-              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 whitespace-nowrap shrink-0"
-            >
-              Install
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={async () => {
+                  const msg = await onPkgAction({ action: 'install' });
+                  setPkgStatus(msg);
+                  onRefreshPkg();
+                }}
+                className="flex-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 whitespace-nowrap shrink-0"
+              >
+                Install
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const msg = await onPkgAction({ action: 'audit' });
+                  setPkgStatus(msg);
+                }}
+                className="flex-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 whitespace-nowrap shrink-0"
+              >
+                Audit
+              </button>
+            </div>
           </div>
 
           <form
@@ -452,7 +464,7 @@ export function WorkspaceSidebar({
             }}
             className="space-y-1.5 border border-slate-800 bg-[#0B0F19] rounded p-2"
           >
-            <div className="text-[11px] text-slate-400 font-medium">Add Dependency</div>
+            <div className="text-[11px] text-slate-400 font-medium">Manage Dependency</div>
             <div className="grid grid-cols-2 gap-1.5">
               <input
                 type="text"
@@ -476,18 +488,81 @@ export function WorkspaceSidebar({
               placeholder="Optional workspace path"
               className="w-full px-2 py-1 text-[11px] font-mono bg-[#111827] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-amber-500"
             />
-            <button
-              type="submit"
-              className="w-full py-1 text-[11px] font-medium rounded bg-amber-600 hover:bg-amber-500 text-white"
-            >
-              Add to aksum.toml
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="submit"
+                className="flex-1 py-1 px-2 text-[11px] font-medium rounded bg-amber-600 hover:bg-amber-500 text-white whitespace-nowrap shrink-0"
+              >
+                Add
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!pkgName.trim()) return;
+                  const msg = await onPkgAction({
+                    action: 'remove',
+                    name: pkgName.trim(),
+                  });
+                  setPkgStatus(msg);
+                  setPkgName('');
+                  onRefreshPkg();
+                }}
+                className="py-1 px-2.5 text-[11px] font-medium rounded bg-slate-800 hover:bg-rose-900/60 border border-slate-700 text-rose-300 whitespace-nowrap shrink-0"
+              >
+                Remove
+              </button>
+            </div>
             {pkgStatus && (
-              <div className="text-[11px] font-mono text-slate-300 whitespace-pre-wrap pt-1">
+              <div className="text-[11px] font-mono text-slate-300 whitespace-pre-wrap pt-1 border-t border-slate-800/80">
                 {pkgStatus}
               </div>
             )}
           </form>
+
+          {(() => {
+            const deps: string[] = [];
+            let inDeps = false;
+            for (const rawLine of (pkgInfo?.manifest || '').split('\n')) {
+              const line = rawLine.trim();
+              if (line.startsWith('[')) {
+                inDeps = line === '[dependencies]';
+                continue;
+              }
+              if (inDeps && line && !line.startsWith('#')) {
+                const eqIdx = line.indexOf('=');
+                if (eqIdx > 0) {
+                  const depName = line.slice(0, eqIdx).trim();
+                  if (/^[a-zA-Z0-9_-]{1,64}$/.test(depName)) {
+                    deps.push(depName);
+                  }
+                }
+              }
+            }
+            if (deps.length === 0) return null;
+            return (
+              <div>
+                <div className="text-[11px] text-slate-400 mb-1">Declared Dependencies</div>
+                <div className="border border-slate-800 bg-[#0B0F19] rounded divide-y divide-slate-800">
+                  {deps.map((dep) => (
+                    <div key={dep} className="flex items-center justify-between px-2 py-1.5 gap-2">
+                      <span className="font-mono text-[11px] text-slate-200 truncate">{dep}</span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const msg = await onPkgAction({ action: 'remove', name: dep });
+                          setPkgStatus(msg);
+                          onRefreshPkg();
+                        }}
+                        className="px-2 py-0.5 text-[10px] rounded bg-slate-800 hover:bg-rose-900/60 border border-slate-700 text-rose-300 whitespace-nowrap shrink-0"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
 
           <div>
             <div className="text-[11px] text-slate-400 mb-1">aksum.toml</div>

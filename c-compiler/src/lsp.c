@@ -1,14 +1,16 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 #include "tools.h"
 #include "ast.h"
 #include "diag.h"
 #include "lexer.h"
 #include "mem.h"
+#include "module.h"
 #include "parser.h"
 #include "semantic.h"
 #include "utf8.h"
 #include <ctype.h>
 #include <dirent.h>
+#include <libgen.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +27,7 @@ typedef struct {
 static LspDoc *g_docs = NULL;
 static size_t g_doc_count = 0;
 static size_t g_doc_cap = 0;
+static char g_ws_root[1024] = "";
 
 typedef struct {
     char *data;
@@ -818,6 +821,218 @@ static void collect_doc_symbols(const ASTNode *prog, const char *target, size_t 
     }
 }
 
+static bool lsp_str_in_list(char *const *arr, size_t n, const char *s) {
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(arr[i], s) == 0) return true;
+    }
+    return false;
+}
+
+static void lsp_str_push(char ***arr, size_t *n, size_t *cap, const char *s) {
+    if (*n == *cap) {
+        *cap = (*cap == 0) ? 16 : (*cap) * 2;
+        *arr = (char **)ak_realloc(*arr, (*cap) * sizeof(char *));
+    }
+    (*arr)[(*n)++] = ak_strdup(s);
+}
+
+static void lsp_find_project_root(const char *uri, char *out, size_t cap) {
+    char doc_path[2048] = "";
+    if (lsp_uri_to_path(uri, doc_path, sizeof(doc_path))) {
+        char *dcopy = ak_strdup(doc_path);
+        char *dir = dirname(dcopy);
+        char cur[2048];
+        char *rp = realpath(dir, NULL);
+        snprintf(cur, sizeof(cur), "%s", rp ? rp : dir);
+        free(rp);
+        free(dcopy);
+
+        for (int depth = 0; depth < 16 && cur[0]; depth++) {
+            char manifest[2200];
+            if (strcmp(cur, "/") == 0) snprintf(manifest, sizeof(manifest), "/aksum.toml");
+            else snprintf(manifest, sizeof(manifest), "%s/aksum.toml", cur);
+            struct stat st;
+            if (stat(manifest, &st) == 0 && S_ISREG(st.st_mode)) {
+                snprintf(out, cap, "%s", cur);
+                return;
+            }
+            if (strcmp(cur, "/") == 0) break;
+            char *sl = strrchr(cur, '/');
+            if (!sl) break;
+            if (sl == cur) cur[1] = '\0';
+            else *sl = '\0';
+        }
+    }
+    snprintf(out, cap, "%s", g_ws_root[0] ? g_ws_root : ".");
+}
+
+static const char *lsp_get_doc_or_disk(const char *file_path, char **out_alloc) {
+    *out_alloc = NULL;
+    char *rp = realpath(file_path, NULL);
+    const char *canon = rp ? rp : file_path;
+    for (size_t i = 0; i < g_doc_count; i++) {
+        if (!g_docs[i].uri || !g_docs[i].text) continue;
+        char dp[2048];
+        if (lsp_uri_to_path(g_docs[i].uri, dp, sizeof(dp))) {
+            char *drp = realpath(dp, NULL);
+            const char *dc = drp ? drp : dp;
+            bool match = (strcmp(dc, canon) == 0);
+            free(drp);
+            if (match) {
+                free(rp);
+                return g_docs[i].text;
+            }
+        }
+    }
+    *out_alloc = lsp_read_file_text(canon);
+    free(rp);
+    return *out_alloc;
+}
+
+typedef struct {
+    ModuleSearchConfig cfg;
+    ASTNode *merged;
+    char **loaded;
+    size_t loaded_count;
+    size_t loaded_cap;
+    char **active;
+    size_t active_count;
+    size_t active_cap;
+    char **uris;
+    size_t uri_count;
+    size_t uri_cap;
+    DiagList *out_diags;
+    bool record_uris;
+} LspImportCtx;
+
+static void lsp_load_imports_rec(LspImportCtx *ctx, const ASTNode *prog, const char *from_file) {
+    if (!prog || prog->kind != AST_PROGRAM) return;
+    for (size_t i = 0; i < prog->as.program.import_count; i++) {
+        const char *spec = prog->as.program.imports[i];
+        if (!spec || !spec[0]) continue;
+        char resolved[4096];
+        if (!module_resolve_import(from_file, spec, &ctx->cfg, resolved, sizeof(resolved))) {
+            if (ctx->out_diags) {
+                diag_add(ctx->out_diags, DIAG_ERROR, STAGE_PARSER, 1, 1,
+                         "Cannot resolve import '%s'", spec);
+            }
+            continue;
+        }
+        if (lsp_str_in_list(ctx->active, ctx->active_count, resolved)) {
+            if (ctx->out_diags) {
+                diag_add(ctx->out_diags, DIAG_ERROR, STAGE_PARSER, 1, 1,
+                         "Circular import detected involving '%s'", spec);
+            }
+            continue;
+        }
+        if (lsp_str_in_list(ctx->loaded, ctx->loaded_count, resolved)) {
+            continue;
+        }
+
+        char *disk_buf = NULL;
+        const char *imp_src = lsp_get_doc_or_disk(resolved, &disk_buf);
+        if (!imp_src) {
+            if (ctx->out_diags) {
+                diag_add(ctx->out_diags, DIAG_ERROR, STAGE_PARSER, 1, 1,
+                         "Cannot read imported module '%s'", spec);
+            }
+            continue;
+        }
+
+        DiagList imp_diags;
+        diag_list_init(&imp_diags);
+        TokenList imp_toks = {0};
+        char *imp_norm = NULL;
+        ASTNode *sub = NULL;
+        bool imp_ok = lexer_tokenize(imp_src, strlen(imp_src), &imp_toks, &imp_diags, &imp_norm) &&
+                      !diag_has_errors(&imp_diags);
+        if (imp_ok) {
+            sub = parser_parse(&imp_toks, &imp_diags);
+            imp_ok = (sub != NULL && !diag_has_errors(&imp_diags));
+        }
+        token_list_free(&imp_toks);
+        free(imp_norm);
+        free(disk_buf);
+
+        if (!imp_ok) {
+            if (ctx->out_diags) {
+                const char *first_msg = (imp_diags.count > 0 && imp_diags.items[0].message)
+                                            ? imp_diags.items[0].message
+                                            : "syntax error";
+                diag_add(ctx->out_diags, DIAG_ERROR, STAGE_PARSER, 1, 1,
+                         "Error in imported module '%s': %s", spec, first_msg);
+            }
+            ast_free(sub);
+            diag_list_free(&imp_diags);
+            continue;
+        }
+        diag_list_free(&imp_diags);
+
+        lsp_str_push(&ctx->active, &ctx->active_count, &ctx->active_cap, resolved);
+        lsp_load_imports_rec(ctx, sub, resolved);
+        ctx->active_count--;
+        free(ctx->active[ctx->active_count]);
+
+        lsp_str_push(&ctx->loaded, &ctx->loaded_count, &ctx->loaded_cap, resolved);
+        if (ctx->record_uris) {
+            char furi[4120];
+            snprintf(furi, sizeof(furi), "file://%s", resolved);
+            if (!lsp_str_in_list(ctx->uris, ctx->uri_count, furi)) {
+                lsp_str_push(&ctx->uris, &ctx->uri_count, &ctx->uri_cap, furi);
+            }
+        }
+        module_merge_ast(ctx->merged, sub, false);
+    }
+}
+
+static ASTNode *lsp_merge_imports(const char *uri, ASTNode *root_prog, DiagList *out_diags,
+                                  char ***out_imp_uris, size_t *out_imp_uri_count) {
+    if (out_imp_uris) *out_imp_uris = NULL;
+    if (out_imp_uri_count) *out_imp_uri_count = 0;
+    if (!root_prog || root_prog->kind != AST_PROGRAM || root_prog->as.program.import_count == 0) {
+        return root_prog;
+    }
+
+    char proj_root[2048] = ".";
+    lsp_find_project_root(uri, proj_root, sizeof(proj_root));
+
+    char doc_path[2100] = "";
+    char *canon_doc = NULL;
+    if (lsp_uri_to_path(uri, doc_path, sizeof(doc_path))) {
+        canon_doc = realpath(doc_path, NULL);
+    } else {
+        snprintf(doc_path, sizeof(doc_path), "%s/__unsaved.ak", proj_root);
+    }
+    const char *from_path = canon_doc ? canon_doc : doc_path;
+
+    LspImportCtx ctx = {0};
+    ctx.cfg.project_root = proj_root;
+    ctx.merged = ast_new(AST_PROGRAM, 1, 1);
+    ctx.out_diags = out_diags;
+    ctx.record_uris = (out_imp_uris != NULL);
+    lsp_str_push(&ctx.active, &ctx.active_count, &ctx.active_cap, from_path);
+
+    lsp_load_imports_rec(&ctx, root_prog, from_path);
+
+    ctx.active_count--;
+    free(ctx.active[ctx.active_count]);
+    free(canon_doc);
+    for (size_t i = 0; i < ctx.loaded_count; i++) free(ctx.loaded[i]);
+    free(ctx.loaded);
+    free(ctx.active);
+
+    if (out_imp_uris && out_imp_uri_count) {
+        *out_imp_uris = ctx.uris;
+        *out_imp_uri_count = ctx.uri_count;
+    } else {
+        for (size_t i = 0; i < ctx.uri_count; i++) free(ctx.uris[i]);
+        free(ctx.uris);
+    }
+
+    module_merge_ast(ctx.merged, root_prog, true);
+    return ctx.merged;
+}
+
 static void publish_diagnostics(const char *uri, const char *src) {
     DiagList diags;
     diag_list_init(&diags);
@@ -826,9 +1041,12 @@ static void publish_diagnostics(const char *uri, const char *src) {
     if (lexer_tokenize(src, strlen(src), &tokens, &diags, &norm) && !diag_has_errors(&diags)) {
         ASTNode *prog = parser_parse(&tokens, &diags);
         if (prog && !diag_has_errors(&diags)) {
-            SemanticContext sctx = {0};
-            semantic_analyze(prog, &sctx, &diags);
-            semantic_context_free(&sctx);
+            prog = lsp_merge_imports(uri, prog, &diags, NULL, NULL);
+            if (!diag_has_errors(&diags)) {
+                SemanticContext sctx = {0};
+                semantic_analyze(prog, &sctx, &diags);
+                semantic_context_free(&sctx);
+            }
         }
         ast_free(prog);
     }
@@ -1001,6 +1219,7 @@ static bool find_enclosing_call(const char *src, size_t line0, size_t utf16_col0
 }
 
 int lsp_cmd(void) {
+    g_ws_root[0] = '\0';
     bool running = true;
     while (running) {
         char line[1024];
@@ -1035,8 +1254,16 @@ int lsp_cmd(void) {
             char ruri[1024] = "", rpath[1024] = "";
             if (find_json_field(body, "rootUri", ruri, sizeof(ruri)) && ruri[0]) {
                 char dir[1024];
-                if (lsp_uri_to_path(ruri, dir, sizeof(dir))) lsp_index_workspace_dir(dir, 0);
+                if (lsp_uri_to_path(ruri, dir, sizeof(dir))) {
+                    char *rp = realpath(dir, NULL);
+                    snprintf(g_ws_root, sizeof(g_ws_root), "%s", rp ? rp : dir);
+                    free(rp);
+                    lsp_index_workspace_dir(dir, 0);
+                }
             } else if (find_json_field(body, "rootPath", rpath, sizeof(rpath)) && rpath[0]) {
+                char *rp = realpath(rpath, NULL);
+                snprintf(g_ws_root, sizeof(g_ws_root), "%s", rp ? rp : rpath);
+                free(rp);
                 lsp_index_workspace_dir(rpath, 0);
             }
             LspStrBuf resp;
@@ -1108,6 +1335,7 @@ int lsp_cmd(void) {
                 if (lexer_tokenize(src, strlen(src), &toks, &diags, &norm)) {
                     ASTNode *prog = parser_parse(&toks, &diags);
                     if (prog) {
+                        prog = lsp_merge_imports(uri, prog, NULL, NULL, NULL);
                         SemanticContext sctx = {0};
                         semantic_analyze(prog, &sctx, &diags);
                         collect_doc_symbols(prog, NULL, 0, &syms);
@@ -1260,12 +1488,25 @@ int lsp_cmd(void) {
             TokenList toks = {0};
             char *norm = NULL;
             ASTNode *prog = NULL;
+            char **imp_uris = NULL;
+            size_t imp_uri_count = 0;
             DiagList diags; diag_list_init(&diags);
             if (src && lexer_tokenize(src, strlen(src), &toks, &diags, &norm)) {
                 const char *ref_src = norm ? norm : src;
                 const Token *tok = find_token_at_pos(ref_src, &toks, line0, col0);
                 if (tok && tok->lexeme) snprintf(sym_name, sizeof(sym_name), "%s", tok->lexeme);
                 prog = parser_parse(&toks, &diags);
+                if (prog && strcmp(method, "textDocument/definition") != 0 &&
+                    strcmp(method, "textDocument/declaration") != 0) {
+                    prog = lsp_merge_imports(uri, prog, NULL, NULL, NULL);
+                } else if (prog) {
+                    /* Keep root_prog unmerged for accurate local definition range; extract resolved import URIs */
+                    ASTNode *tmp = parser_parse(&toks, &diags);
+                    if (tmp) {
+                        tmp = lsp_merge_imports(uri, tmp, NULL, &imp_uris, &imp_uri_count);
+                        ast_free(tmp);
+                    }
+                }
                 if (prog) {
                     SemanticContext sctx = {0};
                     semantic_analyze(prog, &sctx, &diags);
@@ -1304,8 +1545,36 @@ int lsp_cmd(void) {
                        strcmp(method, "textDocument/declaration") == 0) {
                 LspSymVec syms; symvec_init(&syms);
                 if (prog && sym_name[0]) collect_doc_symbols(prog, sym_name, line0 + 1, &syms);
-                const char *def_uri = uri;
+                char def_uri_buf[4120] = "";
+                snprintf(def_uri_buf, sizeof(def_uri_buf), "%s", uri);
+                char *def_disk_alloc = NULL;
                 const char *def_src = norm ? norm : src;
+                if (syms.count == 0 && sym_name[0]) {
+                    for (size_t ii = 0; ii < imp_uri_count && syms.count == 0; ii++) {
+                        char ipath[2048];
+                        if (!lsp_uri_to_path(imp_uris[ii], ipath, sizeof(ipath))) continue;
+                        char *dalloc = NULL;
+                        const char *isrc = lsp_get_doc_or_disk(ipath, &dalloc);
+                        if (!isrc) continue;
+                        DiagList d2; diag_list_init(&d2);
+                        TokenList t2 = {0}; char *n2 = NULL;
+                        if (lexer_tokenize(isrc, strlen(isrc), &t2, &d2, &n2)) {
+                            ASTNode *p2 = parser_parse(&t2, &d2);
+                            if (p2) {
+                                collect_doc_symbols(p2, sym_name, 0, &syms);
+                                if (syms.count > 0) {
+                                    snprintf(def_uri_buf, sizeof(def_uri_buf), "%s", imp_uris[ii]);
+                                    def_disk_alloc = dalloc ? dalloc : ak_strdup(isrc);
+                                    dalloc = NULL;
+                                    def_src = def_disk_alloc;
+                                }
+                                ast_free(p2);
+                            }
+                        }
+                        free(dalloc);
+                        token_list_free(&t2); free(n2); diag_list_free(&d2);
+                    }
+                }
                 if (syms.count == 0 && sym_name[0]) {
                     for (size_t di = 0; di < g_doc_count && syms.count == 0; di++) {
                         if (strcmp(g_docs[di].uri, uri) == 0 || !g_docs[di].text) continue;
@@ -1316,7 +1585,7 @@ int lsp_cmd(void) {
                             if (p2) {
                                 collect_doc_symbols(p2, sym_name, 0, &syms);
                                 if (syms.count > 0) {
-                                    def_uri = g_docs[di].uri;
+                                    snprintf(def_uri_buf, sizeof(def_uri_buf), "%s", g_docs[di].uri);
                                     def_src = g_docs[di].text;
                                 }
                                 ast_free(p2);
@@ -1331,7 +1600,7 @@ int lsp_cmd(void) {
                     size_t dl = syms.items[0].line > 0 ? syms.items[0].line - 1 : 0;
                     size_t dc = lsp_col1_to_utf16(def_src, syms.items[0].line, syms.items[0].col);
                     lsb_printf(&resp, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"uri\":", has_id ? id_buf : "null");
-                    lsb_append_json_str(&resp, def_uri);
+                    lsb_append_json_str(&resp, def_uri_buf);
                     lsb_printf(&resp, ",\"range\":{\"start\":{\"line\":%zu,\"character\":%zu},\"end\":{\"line\":%zu,\"character\":%zu}}}}",
                                dl, dc, dl, dc + syms.items[0].len_u16);
                 } else {
@@ -1339,6 +1608,7 @@ int lsp_cmd(void) {
                 }
                 lsp_send_buf(&resp);
                 lsb_free(&resp);
+                free(def_disk_alloc);
                 symvec_free(&syms);
             } else if (strcmp(method, "textDocument/references") == 0) {
                 LspStrBuf resp;
@@ -1427,6 +1697,8 @@ int lsp_cmd(void) {
                 }
             }
 
+            for (size_t ii = 0; ii < imp_uri_count; ii++) free(imp_uris[ii]);
+            free(imp_uris);
             ast_free(prog);
             token_list_free(&toks);
             free(norm);
@@ -1449,6 +1721,7 @@ int lsp_cmd(void) {
                 if (lexer_tokenize(src, strlen(src), &dt, &dd, &dn)) {
                     ASTNode *dp = parser_parse(&dt, &dd);
                     if (dp) {
+                        dp = lsp_merge_imports(uri, dp, NULL, NULL, NULL);
                         collect_doc_symbols(dp, callee, 0, &matches);
                         ast_free(dp);
                     }

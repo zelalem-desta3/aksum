@@ -6,5 +6,6 @@ name = "mathlib"
 version = "1.0.0"
 source = "../mathlib/target/mathlib-1.0.0.akpkg"
 sha256 = "1b9733e0ead90fbca7ec743e9df42659e30d828ec5a6799f69292cd0d8d34130"
+tree_sha256 = "cc5260a63c853bb36fcb3c7be8d45bf4c7534fb290bb5cdca2c72713a192f713"
 sig_verified = false
 

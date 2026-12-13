@@ -40,7 +40,7 @@ def recv():
 send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
 r1 = recv()
 assert r1["result"]["capabilities"]["definitionProvider"] is True
-assert r1["result"]["capabilities"]["renameProvider"] is True
+assert r1["result"]["capabilities"]["renameProvider"] in (True, {"prepareProvider": True})
 assert r1["result"]["capabilities"]["hoverProvider"] is True
 
 src = "func compute(x: int): int {\n  var y = x + 1\n  return y\n}\nfunc main(): int { return compute(5); }\n"

@@ -62,6 +62,12 @@ void elf64_compute_layout(size_t text_size,
                           uint64_t *out_rodata_vaddr,
                           uint64_t *out_data_vaddr);
 
+void elf64_build_dwarf4_sections(const Elf64ImageSpec *spec,
+                                 uint8_t **out_dbg_str, size_t *out_dbg_str_len,
+                                 uint8_t **out_dbg_abbrev, size_t *out_dbg_abbrev_len,
+                                 uint8_t **out_dbg_info, size_t *out_dbg_info_len,
+                                 uint8_t **out_dbg_line, size_t *out_dbg_line_len);
+
 bool elf64_write_executable(const char *path, const Elf64ImageSpec *spec, DiagList *diags);
 
 #endif

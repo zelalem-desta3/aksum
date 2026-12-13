@@ -52,6 +52,27 @@ func main(): int {
     net_send(afd6, "PING_V6");
     test_check("poll_cancelable_readable", (net_poll_cancelable(cfd6, cpair, 1, 500) & 1) != 0);
     test_eq_s("ipv6_echo_recv", net_recv(cfd6, 64), "PING_V6");
+
+    // 3b. Linux epoll multiplexing over IPv6 loopback socket
+    var epfd = net_epoll_create();
+    test_check("epoll_create", epfd >= 0);
+    test_eq_i("epoll_add", net_epoll_add(epfd, cfd6, 1, 0xCAFE1234), 0);
+    var ep_data = __ak_alloc(8);
+    var ep_ev = __ak_alloc(8);
+    test_eq_i("epoll_wait_timeout", net_epoll_wait_one(epfd, 5, ep_data, ep_ev), 0);
+    net_send(afd6, "EPOLL_PING");
+    test_eq_i("epoll_wait_ready", net_epoll_wait_one(epfd, 500, ep_data, ep_ev), 1);
+    test_eq_i("epoll_ready_data", __ak_mem_read64(ep_data, 0), 0xCAFE1234);
+    test_check("epoll_ready_pollin", (__ak_mem_read64(ep_ev, 0) & 1) != 0);
+    test_eq_s("epoll_recv", net_recv(cfd6, 64), "EPOLL_PING");
+    test_eq_i("epoll_mod_out", net_epoll_mod(epfd, cfd6, 4, 0xBEEF), 0);
+    test_eq_i("epoll_wait_out", net_epoll_wait_one(epfd, 100, ep_data, ep_ev), 1);
+    test_eq_i("epoll_out_data", __ak_mem_read64(ep_data, 0), 0xBEEF);
+    test_eq_i("epoll_del", net_epoll_del(epfd, cfd6), 0);
+    __ak_free(ep_data);
+    __ak_free(ep_ev);
+    net_epoll_close(epfd);
+
     net_set_nonblock(cfd6, false);
 
     net_cancel_pair_free(cpair);
