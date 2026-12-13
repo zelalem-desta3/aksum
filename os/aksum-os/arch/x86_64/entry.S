@@ -46,6 +46,29 @@ _start:
     and rsp, -16
     xor rbp, rbp
 
+    /* Initialize COM1: 38400 baud, 8N1, FIFO enabled. */
+    mov dx, 0x3f9
+    xor al, al
+    out dx, al
+    mov dx, 0x3fb
+    mov al, 0x80
+    out dx, al
+    mov dx, 0x3f8
+    mov al, 0x03
+    out dx, al
+    mov dx, 0x3f9
+    xor al, al
+    out dx, al
+    mov dx, 0x3fb
+    mov al, 0x03
+    out dx, al
+    mov dx, 0x3fa
+    mov al, 0xc7
+    out dx, al
+    mov dx, 0x3fc
+    mov al, 0x0b
+    out dx, al
+
     lea rsi, [rip + boot_banner]
     call serial_write
 
@@ -79,7 +102,13 @@ serial_write:
     mov al, byte ptr [rbx]
     test al, al
     jz .Lserial_done
+.Lserial_wait:
+    mov dx, 0x3fd
+    in al, dx
+    test al, 0x20
+    jz .Lserial_wait
     mov dx, 0x3f8
+    mov al, byte ptr [rbx]
     out dx, al
     inc rbx
     jmp .Lserial_next
