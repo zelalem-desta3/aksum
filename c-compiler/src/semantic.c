@@ -57,6 +57,7 @@ typedef struct {
     size_t closure_counter;
     int unsafe_depth;
     int in_addr_of;
+    SemanticOpts opts;
 } Analyzer;
 
 static int current_caller_module_id(const Analyzer *a) {
@@ -210,6 +211,221 @@ static bool is_builtin_func(const char *name, DataType *out_ret, int *out_min_ar
     return false;
 }
 
+static bool is_host_only_builtin(const char *name) {
+    if (!name) return false;
+    return strcmp(name, "print") == 0 || strcmp(name, "println") == 0 ||
+           strcmp(name, "አትም") == 0 || strcmp(name, "aksum_print") == 0 ||
+           strcmp(name, "aksum_println") == 0 || strcmp(name, "aksum_print_int") == 0 ||
+           strcmp(name, "read_line") == 0 || strcmp(name, "አንብብ") == 0 ||
+           strcmp(name, "file_read") == 0 || strcmp(name, "file_write") == 0 ||
+           strcmp(name, "__ak_syscall6") == 0 || strcmp(name, "__ak_ccall") == 0 ||
+           strcmp(name, "__ak_thread_spawn") == 0 || strcmp(name, "__ak_thread_join") == 0 ||
+           strcmp(name, "__ak_argc") == 0 || strcmp(name, "__ak_argv") == 0 ||
+           strcmp(name, "__ak_alloc") == 0 || strcmp(name, "__ak_free") == 0 ||
+           strcmp(name, "__ak_mem_live_bytes") == 0 || strcmp(name, "__ak_mem_peak_bytes") == 0 ||
+           strcmp(name, "__ak_mem_alloc_count") == 0 || strcmp(name, "__ak_mem_free_count") == 0;
+}
+
+typedef enum {
+    BM_ARG_ANY = 0,
+    BM_ARG_PTR_OR_INT,
+    BM_ARG_U8,
+    BM_ARG_U16,
+    BM_ARG_U32,
+    BM_ARG_U64
+} BMArgKind;
+
+static bool is_baremetal_builtin(const char *name, DataType *out_ret, int *out_argc,
+                                 BMArgKind out_args[3]) {
+    if (!name) return false;
+    for (int i = 0; i < 3; i++) out_args[i] = BM_ARG_ANY;
+    if (strcmp(name, "volatile_read8") == 0 || strcmp(name, "volatile_read16") == 0 ||
+        strcmp(name, "volatile_read32") == 0 || strcmp(name, "volatile_read64") == 0) {
+        *out_argc = 1;
+        out_args[0] = BM_ARG_PTR_OR_INT;
+        if (strcmp(name, "volatile_read8") == 0) *out_ret = TYPE_U8;
+        else if (strcmp(name, "volatile_read16") == 0) *out_ret = TYPE_U16;
+        else if (strcmp(name, "volatile_read32") == 0) *out_ret = TYPE_U32;
+        else *out_ret = TYPE_U64;
+        return true;
+    }
+    if (strcmp(name, "volatile_write8") == 0 || strcmp(name, "volatile_write16") == 0 ||
+        strcmp(name, "volatile_write32") == 0 || strcmp(name, "volatile_write64") == 0) {
+        *out_argc = 2;
+        *out_ret = TYPE_VOID;
+        out_args[0] = BM_ARG_PTR_OR_INT;
+        if (strcmp(name, "volatile_write8") == 0) out_args[1] = BM_ARG_U8;
+        else if (strcmp(name, "volatile_write16") == 0) out_args[1] = BM_ARG_U16;
+        else if (strcmp(name, "volatile_write32") == 0) out_args[1] = BM_ARG_U32;
+        else out_args[1] = BM_ARG_U64;
+        return true;
+    }
+    if (strcmp(name, "inb") == 0 || strcmp(name, "inw") == 0 || strcmp(name, "inl") == 0) {
+        *out_argc = 1;
+        out_args[0] = BM_ARG_U16;
+        *out_ret = strcmp(name, "inb") == 0 ? TYPE_U8 : (strcmp(name, "inw") == 0 ? TYPE_U16 : TYPE_U32);
+        return true;
+    }
+    if (strcmp(name, "outb") == 0 || strcmp(name, "outw") == 0 || strcmp(name, "outl") == 0) {
+        *out_argc = 2;
+        *out_ret = TYPE_VOID;
+        out_args[0] = BM_ARG_U16;
+        out_args[1] = strcmp(name, "outb") == 0 ? BM_ARG_U8 : (strcmp(name, "outw") == 0 ? BM_ARG_U16 : BM_ARG_U32);
+        return true;
+    }
+    if (strcmp(name, "cli") == 0 || strcmp(name, "sti") == 0 || strcmp(name, "hlt") == 0 ||
+        strcmp(name, "pause") == 0 || strcmp(name, "nop") == 0 || strcmp(name, "mfence") == 0 ||
+        strcmp(name, "lfence") == 0 || strcmp(name, "sfence") == 0 || strcmp(name, "wbinvd") == 0 ||
+        strcmp(name, "swapgs") == 0 || strcmp(name, "int3") == 0) {
+        *out_argc = 0;
+        *out_ret = TYPE_VOID;
+        return true;
+    }
+    if (strcmp(name, "ud2") == 0 || strcmp(name, "iretq") == 0) {
+        *out_argc = 0;
+        *out_ret = TYPE_NEVER;
+        return true;
+    }
+    if (strcmp(name, "cpu_int") == 0) {
+        *out_argc = 1;
+        *out_ret = TYPE_VOID;
+        out_args[0] = BM_ARG_U8;
+        return true;
+    }
+    if (strcmp(name, "rdmsr") == 0) {
+        *out_argc = 1;
+        *out_ret = TYPE_U64;
+        out_args[0] = BM_ARG_U32;
+        return true;
+    }
+    if (strcmp(name, "wrmsr") == 0) {
+        *out_argc = 2;
+        *out_ret = TYPE_VOID;
+        out_args[0] = BM_ARG_U32;
+        out_args[1] = BM_ARG_U64;
+        return true;
+    }
+    if (strcmp(name, "read_cr0") == 0 || strcmp(name, "read_cr2") == 0 ||
+        strcmp(name, "read_cr3") == 0 || strcmp(name, "read_cr4") == 0 ||
+        strcmp(name, "rdtsc") == 0 || strcmp(name, "rflags_read") == 0) {
+        *out_argc = 0;
+        *out_ret = TYPE_U64;
+        return true;
+    }
+    if (strcmp(name, "write_cr0") == 0 || strcmp(name, "write_cr3") == 0 || strcmp(name, "write_cr4") == 0) {
+        *out_argc = 1;
+        *out_ret = TYPE_VOID;
+        out_args[0] = BM_ARG_U64;
+        return true;
+    }
+    if (strcmp(name, "invlpg") == 0 || strcmp(name, "lgdt") == 0 ||
+        strcmp(name, "lidt") == 0 || strcmp(name, "sgdt") == 0 || strcmp(name, "sidt") == 0) {
+        *out_argc = 1;
+        *out_ret = TYPE_VOID;
+        out_args[0] = BM_ARG_PTR_OR_INT;
+        return true;
+    }
+    if (strcmp(name, "ltr") == 0) {
+        *out_argc = 1;
+        *out_ret = TYPE_VOID;
+        out_args[0] = BM_ARG_U16;
+        return true;
+    }
+    if (strcmp(name, "cpuid_eax") == 0 || strcmp(name, "cpuid_ebx") == 0 ||
+        strcmp(name, "cpuid_ecx") == 0 || strcmp(name, "cpuid_edx") == 0) {
+        *out_argc = 2;
+        *out_ret = TYPE_U32;
+        out_args[0] = BM_ARG_U32;
+        out_args[1] = BM_ARG_U32;
+        return true;
+    }
+    if (strcmp(name, "atomic_load64") == 0) {
+        *out_argc = 1;
+        *out_ret = TYPE_U64;
+        out_args[0] = BM_ARG_PTR_OR_INT;
+        return true;
+    }
+    if (strcmp(name, "atomic_store64") == 0) {
+        *out_argc = 2;
+        *out_ret = TYPE_VOID;
+        out_args[0] = BM_ARG_PTR_OR_INT;
+        out_args[1] = BM_ARG_U64;
+        return true;
+    }
+    if (strcmp(name, "atomic_add64") == 0 || strcmp(name, "atomic_xchg64") == 0) {
+        *out_argc = 2;
+        *out_ret = TYPE_U64;
+        out_args[0] = BM_ARG_PTR_OR_INT;
+        out_args[1] = BM_ARG_U64;
+        return true;
+    }
+    if (strcmp(name, "atomic_cas64") == 0) {
+        *out_argc = 3;
+        *out_ret = TYPE_U64;
+        out_args[0] = BM_ARG_PTR_OR_INT;
+        out_args[1] = BM_ARG_U64;
+        out_args[2] = BM_ARG_U64;
+        return true;
+    }
+    return false;
+}
+
+static bool validate_inline_asm(const char *code, bool *out_diverges, char *err_tok, size_t err_cap) {
+    if (out_diverges) *out_diverges = false;
+    if (err_tok && err_cap > 0) err_tok[0] = '\0';
+    if (!code) return true;
+    const char *p = code;
+    while (*p) {
+        while (*p && (isspace((unsigned char)*p) || *p == ';')) p++;
+        if (!*p) break;
+        const char *seg_end = p;
+        while (*seg_end && *seg_end != ';' && *seg_end != '\n') seg_end++;
+        const char *tok_end = p;
+        while (tok_end < seg_end && !isspace((unsigned char)*tok_end)) tok_end++;
+        size_t len = (size_t)(tok_end - p);
+        char mnem[64];
+        if (len >= sizeof(mnem)) len = sizeof(mnem) - 1;
+        for (size_t i = 0; i < len; i++) mnem[i] = (char)tolower((unsigned char)p[i]);
+        mnem[len] = '\0';
+
+        const char *rest = tok_end;
+        while (rest < seg_end && isspace((unsigned char)*rest)) rest++;
+
+        if (strcmp(mnem, "cli") == 0 || strcmp(mnem, "sti") == 0 ||
+            strcmp(mnem, "hlt") == 0 || strcmp(mnem, "pause") == 0 ||
+            strcmp(mnem, "nop") == 0 || strcmp(mnem, "mfence") == 0 ||
+            strcmp(mnem, "lfence") == 0 || strcmp(mnem, "sfence") == 0 ||
+            strcmp(mnem, "wbinvd") == 0 || strcmp(mnem, "swapgs") == 0 ||
+            strcmp(mnem, "ud2") == 0 || strcmp(mnem, "iretq") == 0 ||
+            strcmp(mnem, "int3") == 0 || strcmp(mnem, "ret") == 0) {
+            if (rest != seg_end) {
+                if (err_tok && err_cap > 0) snprintf(err_tok, err_cap, "%s", mnem);
+                return false;
+            }
+            if ((strcmp(mnem, "ud2") == 0 || strcmp(mnem, "iretq") == 0) && out_diverges) {
+                *out_diverges = true;
+            }
+        } else if (strcmp(mnem, "int") == 0) {
+            if (rest == seg_end) {
+                if (err_tok && err_cap > 0) snprintf(err_tok, err_cap, "int");
+                return false;
+            }
+            char *endp = NULL;
+            long val = strtol(rest, &endp, 0);
+            while (endp && endp < seg_end && isspace((unsigned char)*endp)) endp++;
+            if (!endp || endp != seg_end || val < 0 || val > 255) {
+                if (err_tok && err_cap > 0) snprintf(err_tok, err_cap, "int");
+                return false;
+            }
+        } else {
+            if (err_tok && err_cap > 0) snprintf(err_tok, err_cap, "%s", mnem);
+            return false;
+        }
+        p = (*seg_end) ? (seg_end + 1) : seg_end;
+    }
+    return true;
+}
+
 const ASTNode *semantic_find_struct(const SemanticContext *ctx, const char *name) {
     if (!ctx || !name) return NULL;
     for (size_t i = 0; i < ctx->struct_count; i++) {
@@ -335,6 +551,10 @@ static void type_layout_rec(const SemanticContext *ctx, const TypeDesc *td, int 
             if (out_size) *out_size = 4;
             if (out_align) *out_align = 4;
             return;
+        case TYPE_USIZE:
+            if (out_size) *out_size = 8;
+            if (out_align) *out_align = 8;
+            return;
         case TYPE_ARRAY:
             if (td->array_len > 0 && td->inner) {
                 size_t es = 8, ea = 8;
@@ -372,14 +592,24 @@ static void type_layout_rec(const SemanticContext *ctx, const TypeDesc *td, int 
                     off = align_up_sz(off, fa);
                     off += fs;
                 }
-                size_t total = packed ? off : align_up_sz(off, max_align);
+                size_t eff_align = packed ? 1 : max_align;
+                if (st->as.struct_decl.align_bytes > eff_align) {
+                    eff_align = (size_t)st->as.struct_decl.align_bytes;
+                }
+                size_t total = align_up_sz(off, eff_align);
                 if (out_size) *out_size = total;
-                if (out_align) *out_align = packed ? 1 : max_align;
+                if (out_align) *out_align = eff_align;
                 return;
             }
             if (st) {
-                if (out_size) *out_size = st->as.struct_decl.field_count * 8;
-                if (out_align) *out_align = 8;
+                size_t sz = st->as.struct_decl.field_count * 8;
+                size_t al = 8;
+                if (st->as.struct_decl.align_bytes > al) {
+                    al = (size_t)st->as.struct_decl.align_bytes;
+                    sz = align_up_sz(sz, al);
+                }
+                if (out_size) *out_size = sz;
+                if (out_align) *out_align = al;
                 return;
             }
             if (out_size) *out_size = 8;
@@ -1075,7 +1305,7 @@ static void normalize_ast_types(Analyzer *a, ASTNode *n) {
 static bool td_compatible(const TypeDesc *expected, const TypeDesc *actual, bool actual_is_untyped) {
     if (!expected || !actual) return true;
     if (expected->kind == TYPE_ERROR || actual->kind == TYPE_ERROR) return true;
-    if (expected->kind == TYPE_NEVER || actual->kind == TYPE_NEVER) return true;
+    if (actual->kind == TYPE_NEVER) return true;
     if (actual_is_untyped) {
         if (actual->kind == TYPE_PTR && actual->inner && actual->inner->kind == TYPE_VOID &&
             expected->kind == TYPE_PTR) {
@@ -1096,6 +1326,10 @@ static bool td_compatible(const TypeDesc *expected, const TypeDesc *actual, bool
         return eq;
     }
     if (expected->kind == TYPE_ARRAY) {
+        if (expected->array_len > 0 && actual->array_len > 0 &&
+            expected->array_len != actual->array_len) {
+            return false;
+        }
         if (expected->inner && actual->inner &&
             !td_compatible(expected->inner, actual->inner, false)) {
             return false;
@@ -1165,6 +1399,7 @@ static DataType primitive_kind_from_name(const char *s) {
     if (strcmp(s, "i16") == 0) return TYPE_I16;
     if (strcmp(s, "i8") == 0) return TYPE_I8;
     if (strcmp(s, "u64") == 0) return TYPE_U64;
+    if (strcmp(s, "usize") == 0) return TYPE_USIZE;
     if (strcmp(s, "u32") == 0) return TYPE_U32;
     if (strcmp(s, "u16") == 0) return TYPE_U16;
     if (strcmp(s, "u8") == 0) return TYPE_U8;
@@ -1174,6 +1409,7 @@ static DataType primitive_kind_from_name(const char *s) {
     if (strcmp(s, "char") == 0 || strcmp(s, "ፊደል") == 0) return TYPE_CHAR;
     if (strcmp(s, "str") == 0 || strcmp(s, "ጽሑፍ") == 0) return TYPE_STRING;
     if (strcmp(s, "void") == 0 || strcmp(s, "ባዶ") == 0) return TYPE_VOID;
+    if (strcmp(s, "never") == 0) return TYPE_NEVER;
     return TYPE_STRUCT;
 }
 
@@ -2199,6 +2435,24 @@ static void collect_fn_var_states(Scope *top, VarState **out_arr, size_t *out_cn
     *out_cnt = cnt;
 }
 
+static bool stmt_can_break_outer(const ASTNode *n) {
+    if (!n) return false;
+    switch (n->kind) {
+        case AST_BREAK: return true;
+        case AST_BLOCK:
+        case AST_UNSAFE_BLOCK:
+            for (size_t i = 0; i < n->as.block.stmt_count; i++) {
+                if (stmt_can_break_outer(n->as.block.statements[i])) return true;
+            }
+            return false;
+        case AST_IF:
+            return stmt_can_break_outer(n->as.if_stmt.then_branch) ||
+                   stmt_can_break_outer(n->as.if_stmt.else_branch);
+        default:
+            return false;
+    }
+}
+
 static bool stmt_always_diverges(const ASTNode *n) {
     if (!n) return false;
     switch (n->kind) {
@@ -2206,6 +2460,13 @@ static bool stmt_always_diverges(const ASTNode *n) {
         case AST_BREAK:
         case AST_CONTINUE:
             return true;
+        case AST_CALL:
+            return n->inferred_type == TYPE_NEVER;
+        case AST_ASM: {
+            bool div = false;
+            validate_inline_asm(n->as.inline_asm.code, &div, NULL, 0);
+            return div;
+        }
         case AST_BLOCK:
         case AST_UNSAFE_BLOCK:
             for (size_t i = 0; i < n->as.block.stmt_count; i++) {
@@ -2216,6 +2477,11 @@ static bool stmt_always_diverges(const ASTNode *n) {
             return n->as.if_stmt.then_branch && n->as.if_stmt.else_branch &&
                    stmt_always_diverges(n->as.if_stmt.then_branch) &&
                    stmt_always_diverges(n->as.if_stmt.else_branch);
+        case AST_WHILE:
+            return n->as.while_stmt.condition &&
+                   n->as.while_stmt.condition->kind == AST_BOOL &&
+                   n->as.while_stmt.condition->as.bool_lit.value == true &&
+                   !stmt_can_break_outer(n->as.while_stmt.body);
         default:
             return false;
     }
@@ -3205,40 +3471,67 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
         case AST_INDEX_EXPR: {
             DataType obj_t = analyze_expr(a, node->as.index_expr.object, NULL);
             DataType idx_t = analyze_expr(a, node->as.index_expr.index, NULL);
-            if (obj_t != TYPE_ARRAY && obj_t != TYPE_STRING && obj_t != TYPE_ERROR) {
+            const TypeDesc *obj_td = node->as.index_expr.object->inferred_type_desc;
+            const TypeDesc *arr_td = obj_td;
+            if (obj_t == TYPE_REF && obj_td && obj_td->inner && obj_td->inner->kind == TYPE_ARRAY) {
+                arr_td = obj_td->inner;
+                obj_t = TYPE_ARRAY;
+            }
+            if (obj_t == TYPE_PTR) {
+                if (a->unsafe_depth == 0) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Indexing raw pointer requires an 'unsafe' block");
+                }
+                if (expr_is_known_null(a, node->as.index_expr.object)) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Null pointer dereference detected in indexing");
+                }
+            } else if (obj_t != TYPE_ARRAY && obj_t != TYPE_STRING && obj_t != TYPE_ERROR) {
                 diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
-                         "ስህተት: ኢንዴክስ በድርድር ወይም ጽሑፍ ላይ ብቻ ይሰራል (Indexing requires array or string)");
+                         "ስህተት: ኢንዴክስ በድርድር ወይም ጽሑፍ ላይ ብቻ ይሰራል (Indexing requires array, pointer, or string)");
             }
             if (!datatype_is_int(idx_t) && idx_t != TYPE_ERROR) {
                 diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                          "ስህተት: የድርድር ኢንዴክስ ቁጥር መሆን አለበት");
             }
-            const TypeDesc *obj_td = node->as.index_expr.object->inferred_type_desc;
             int64_t cidx = 0;
-            if (try_const_eval(a, node->as.index_expr.index, &cidx)) {
+            if (obj_t != TYPE_PTR && try_const_eval(a, node->as.index_expr.index, &cidx)) {
                 if (cidx < 0) {
                     diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                              "Array/string index %lld cannot be negative", (long long)cidx);
-                } else if (obj_td && obj_td->kind == TYPE_ARRAY && obj_td->array_len > 0 &&
-                           (size_t)cidx >= obj_td->array_len) {
+                } else if (arr_td && arr_td->kind == TYPE_ARRAY && arr_td->array_len > 0 &&
+                           (size_t)cidx >= arr_td->array_len) {
                     diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                              "Array index %lld out of bounds for fixed array of length %zu",
-                             (long long)cidx, obj_td->array_len);
+                             (long long)cidx, arr_td->array_len);
                 }
             }
             if (obj_t == TYPE_STRING) {
                 set_node_simple_type(node, TYPE_CHAR, NULL);
                 return TYPE_CHAR;
             }
-            if (obj_td && obj_td->kind == TYPE_ARRAY && obj_td->inner) {
+            if (obj_t == TYPE_PTR) {
+                if (!obj_td || !obj_td->inner || obj_td->inner->kind == TYPE_VOID) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Cannot index raw '*void' pointer");
+                    set_node_simple_type(node, TYPE_ERROR, NULL);
+                    return TYPE_ERROR;
+                }
                 set_node_type_from_td(node, obj_td->inner);
-                if (type_contains_ref_rec(a->ctx, obj_td->inner, 0)) {
+                if (out_struct_name && node->inferred_struct_name) {
+                    *out_struct_name = ak_strdup(node->inferred_struct_name);
+                }
+                return obj_td->inner->kind;
+            }
+            if (arr_td && arr_td->kind == TYPE_ARRAY && arr_td->inner) {
+                set_node_type_from_td(node, arr_td->inner);
+                if (type_contains_ref_rec(a->ctx, arr_td->inner, 0)) {
                     merge_borrow_meta(node, node->as.index_expr.object);
                 }
                 if (out_struct_name && node->inferred_struct_name) {
                     *out_struct_name = ak_strdup(node->inferred_struct_name);
                 }
-                return obj_td->inner->kind;
+                return arr_td->inner->kind;
             }
             set_node_simple_type(node, TYPE_I64, NULL);
             return TYPE_I64;
@@ -4539,10 +4832,57 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
                 return node->inferred_type;
             }
 
+            /* Bare-metal & volatile/MMIO/CPU builtins */
+            DataType bm_ret = TYPE_VOID;
+            int bm_argc = 0;
+            BMArgKind bm_args[3] = {BM_ARG_ANY, BM_ARG_ANY, BM_ARG_ANY};
+            if (is_baremetal_builtin(callee, &bm_ret, &bm_argc, bm_args)) {
+                if (a->unsafe_depth == 0) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Call to bare-metal hardware builtin '%s' requires an 'unsafe' block", callee);
+                }
+                for (size_t i = 0; i < node->as.call.arg_count; i++) {
+                    const TypeDesc *exp = NULL;
+                    TypeDesc *tmp_td = NULL;
+                    if ((int)i < bm_argc) {
+                        if (bm_args[i] == BM_ARG_U8) tmp_td = typedesc_new(TYPE_U8);
+                        else if (bm_args[i] == BM_ARG_U16) tmp_td = typedesc_new(TYPE_U16);
+                        else if (bm_args[i] == BM_ARG_U32) tmp_td = typedesc_new(TYPE_U32);
+                        else if (bm_args[i] == BM_ARG_U64) tmp_td = typedesc_new(TYPE_U64);
+                        exp = tmp_td;
+                    }
+                    DataType at = analyze_expr_ex(a, node->as.call.args[i], exp, NULL);
+                    if ((int)i < bm_argc && at != TYPE_ERROR) {
+                        if (bm_args[i] == BM_ARG_PTR_OR_INT) {
+                            if (at != TYPE_PTR && !datatype_is_int(at)) {
+                                diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                         "Argument #%zu of '%s' expects a pointer or integer address", i + 1, callee);
+                            }
+                        } else if (tmp_td && !td_compatible(tmp_td, node->as.call.args[i]->inferred_type_desc,
+                                                            node->as.call.args[i]->is_untyped_lit)) {
+                            diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                     "Argument #%zu type mismatch in '%s'", i + 1, callee);
+                        }
+                    }
+                    typedesc_free(tmp_td);
+                }
+                if ((int)node->as.call.arg_count != bm_argc) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Builtin '%s' expects %d argument(s), got %zu",
+                             callee, bm_argc, node->as.call.arg_count);
+                }
+                set_node_simple_type(node, bm_ret, NULL);
+                return bm_ret;
+            }
+
             /* Builtins */
             DataType bret = TYPE_VOID;
             int min_a = 0, max_a = 0;
             if (is_builtin_func(callee, &bret, &min_a, &max_a)) {
+                if (a->opts.is_bare_metal && is_host_only_builtin(callee)) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Host runtime builtin '%s' is not available on bare-metal target", callee);
+                }
                 for (size_t i = 0; i < node->as.call.arg_count; i++) {
                     analyze_expr(a, node->as.call.args[i], NULL);
                 }
@@ -4871,6 +5211,22 @@ static DataType analyze_expr_ex(Analyzer *a, ASTNode *node, const TypeDesc *expe
             return node->inferred_type;
         }
 
+        case AST_ASM: {
+            if (a->unsafe_depth == 0) {
+                diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                         "Inline assembly 'asm(...)' requires an 'unsafe' block");
+            }
+            bool asm_div = false;
+            char bad_tok[64] = {0};
+            if (!validate_inline_asm(node->as.inline_asm.code, &asm_div, bad_tok, sizeof(bad_tok))) {
+                diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                         "Unsupported inline assembly instruction '%s'", bad_tok);
+            }
+            DataType rdt = asm_div ? TYPE_NEVER : TYPE_VOID;
+            set_node_simple_type(node, rdt, NULL);
+            return rdt;
+        }
+
         default:
             set_node_simple_type(node, TYPE_VOID, NULL);
             return TYPE_VOID;
@@ -5048,6 +5404,16 @@ static void analyze_stmt(Analyzer *a, ASTNode *node) {
                     sym.const_int_val = cv;
                 }
             }
+            if (node->as.var_decl.section_name && node->as.var_decl.section_name[0] == '\0') {
+                diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                         "@section name cannot be empty");
+            }
+            if (a->in_function &&
+                (node->as.var_decl.section_name || node->as.var_decl.is_no_mangle ||
+                 node->as.var_decl.align_bytes > 0)) {
+                diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                         "@section/@no_mangle/@align on variables are only valid at module top level");
+            }
             scope_insert(a->scope, &sym);
             set_node_type_from_td(node, decl_td);
             free(sym.struct_name);
@@ -5134,20 +5500,53 @@ static void analyze_stmt(Analyzer *a, ASTNode *node) {
                                  "Cannot mutate element of '%s' while it is borrowed", bsym->name);
                     }
                 }
-                const TypeDesc *arr_td = node->as.assign.target_obj->inferred_type_desc;
+                const TypeDesc *obj_td = node->as.assign.target_obj->inferred_type_desc;
+                const TypeDesc *arr_td = obj_td;
+                const TypeDesc *elem_exp = NULL;
+                if (obj_td && obj_td->kind == TYPE_REF && obj_td->inner && obj_td->inner->kind == TYPE_ARRAY) {
+                    if (!obj_td->is_mut) {
+                        diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                 "Cannot assign through immutable array reference");
+                    }
+                    arr_td = obj_td->inner;
+                    elem_exp = arr_td->inner;
+                } else if (obj_td && obj_td->kind == TYPE_PTR) {
+                    if (a->unsafe_depth == 0) {
+                        diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                 "Assigning through indexed raw pointer requires an 'unsafe' block");
+                    }
+                    if (expr_is_known_null(a, node->as.assign.target_obj)) {
+                        diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                 "Null pointer dereference detected in indexed assignment");
+                    }
+                    if (!obj_td->inner || obj_td->inner->kind == TYPE_VOID) {
+                        diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                                 "Cannot assign through indexed '*void' pointer");
+                    } else {
+                        elem_exp = obj_td->inner;
+                    }
+                } else if (arr_td) {
+                    elem_exp = arr_td->inner;
+                }
                 int64_t cidx = 0;
-                if (try_const_eval(a, node->as.assign.target_index, &cidx)) {
+                if (arr_td && arr_td->kind != TYPE_PTR &&
+                    try_const_eval(a, node->as.assign.target_index, &cidx)) {
                     if (cidx < 0) {
                         diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                                  "Array index %lld cannot be negative", (long long)cidx);
-                    } else if (arr_td && arr_td->kind == TYPE_ARRAY && arr_td->array_len > 0 &&
+                    } else if (arr_td->kind == TYPE_ARRAY && arr_td->array_len > 0 &&
                                (size_t)cidx >= arr_td->array_len) {
                         diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                                  "Array index %lld out of bounds for fixed array of length %zu",
                                  (long long)cidx, arr_td->array_len);
                     }
                 }
-                analyze_expr_ex(a, node->as.assign.expr, arr_td ? arr_td->inner : NULL, NULL);
+                analyze_expr_ex(a, node->as.assign.expr, elem_exp, NULL);
+                if (elem_exp && !td_compatible(elem_exp, node->as.assign.expr->inferred_type_desc,
+                                                 node->as.assign.expr->is_untyped_lit)) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Type mismatch in indexed assignment");
+                }
                 maybe_move_expr(a, node->as.assign.expr);
             } else if (node->as.assign.target_kind == ASSIGN_TARGET_DEREF) {
                 DataType tt = analyze_expr(a, node->as.assign.target_obj, NULL);
@@ -5247,6 +5646,10 @@ static void analyze_stmt(Analyzer *a, ASTNode *node) {
                     a->current_return_td != NULL) {
                     diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
                              "ስህተት: ባዶ (void) ተግባር እሴት መመለስ አይችልም");
+                } else if (a->in_function && a->current_return_type == TYPE_NEVER &&
+                           rt != TYPE_NEVER && rt != TYPE_ERROR) {
+                    diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                             "Function returning 'never' cannot return a value");
                 } else if (a->in_function && a->current_return_td &&
                            !td_compatible(a->current_return_td, node->as.ret.expr->inferred_type_desc,
                                           node->as.ret.expr->is_untyped_lit)) {
@@ -5271,6 +5674,9 @@ static void analyze_stmt(Analyzer *a, ASTNode *node) {
                     }
                 }
                 maybe_move_expr(a, node->as.ret.expr);
+            } else if (a->in_function && a->current_return_type == TYPE_NEVER) {
+                diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, node->line, node->column,
+                         "Function returning 'never' cannot execute 'return'");
             }
             scope_release_borrows(a->scope, true);
             break;
@@ -5554,6 +5960,11 @@ static void analyze_concrete_function(Analyzer *a, ASTNode *fn) {
         a->current_return_type = fn->as.func.return_type;
     }
 
+    if (fn->as.func.section_name && fn->as.func.section_name[0] == '\0') {
+        diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, fn->line, fn->column,
+                 "@section name on function '%s' cannot be empty", fn->as.func.name);
+    }
+
     ASTNode *body = fn->as.func.body;
     if (body && (body->kind == AST_BLOCK || body->kind == AST_UNSAFE_BLOCK)) {
         bool body_unsafe = (body->kind == AST_UNSAFE_BLOCK);
@@ -5563,6 +5974,11 @@ static void analyze_concrete_function(Analyzer *a, ASTNode *fn) {
             scope_release_borrows(a->scope, true);
         }
         if (body_unsafe) a->unsafe_depth--;
+        if (fn->as.func.return_type == TYPE_NEVER && !stmt_always_diverges(body)) {
+            diag_add(a->diags, DIAG_ERROR, STAGE_SEMANTIC, fn->line, fn->column,
+                     "Function '%s' returning 'never' can fall off the end without diverging",
+                     fn->as.func.name);
+        }
     }
 
     a->unsafe_depth = prev_unsafe;
@@ -5665,7 +6081,8 @@ static void inject_prelude_enums(ASTNode *program) {
     }
 }
 
-bool semantic_analyze(ASTNode *program, SemanticContext *out_ctx, DiagList *diags) {
+bool semantic_analyze_with_opts(ASTNode *program, SemanticContext *out_ctx,
+                                const SemanticOpts *opts, DiagList *diags) {
     memset(out_ctx, 0, sizeof(*out_ctx));
     if (!program || program->kind != AST_PROGRAM) return false;
 
@@ -5676,6 +6093,8 @@ bool semantic_analyze(ASTNode *program, SemanticContext *out_ctx, DiagList *diag
     a.ctx = out_ctx;
     a.diags = diags;
     a.scope = scope_create(NULL, "global");
+    if (opts) a.opts = *opts;
+    out_ctx->opts = a.opts;
 
     /* Partition structs, enums, traits, impls, functions into concrete vs generic templates */
     for (size_t i = 0; i < program->as.program.struct_count; i++) {
@@ -5894,13 +6313,16 @@ bool semantic_analyze(ASTNode *program, SemanticContext *out_ctx, DiagList *diag
     bool has_export_or_start = false;
     for (size_t i = 0; i < out_ctx->function_count; i++) {
         const ASTNode *fn = out_ctx->functions[i];
-        if (fn->as.func.export_name || strcmp(fn->as.func.name, "_start") == 0) {
+        if (fn->as.func.export_name || fn->as.func.is_entry || fn->as.func.is_no_mangle ||
+            strcmp(fn->as.func.name, "_start") == 0) {
             has_export_or_start = true;
             break;
         }
     }
     if (program->as.program.function_count > 0 &&
         !has_export_or_start &&
+        !a.opts.freestanding &&
+        !a.opts.is_bare_metal &&
         !semantic_find_func(out_ctx, "main") &&
         !semantic_find_func(out_ctx, "ዋና")) {
         diag_add(diags, DIAG_WARNING, STAGE_SEMANTIC, 1, 1,
@@ -5926,6 +6348,10 @@ bool semantic_analyze(ASTNode *program, SemanticContext *out_ctx, DiagList *diag
     free(a.pending_mono_fns);
     free(a.closure_stack);
     return !diag_has_errors(diags);
+}
+
+bool semantic_analyze(ASTNode *program, SemanticContext *out_ctx, DiagList *diags) {
+    return semantic_analyze_with_opts(program, out_ctx, NULL, diags);
 }
 
 void semantic_context_free(SemanticContext *ctx) {

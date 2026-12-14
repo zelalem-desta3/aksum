@@ -29,6 +29,7 @@ static bool is_pure_instruction(IROpcode op) {
 static bool inst_writes_dest_op(const IRInst *ins) {
     switch (ins->opcode) {
         case IR_STORE:
+        case IR_VSTORE:
         case IR_ARRAY_SET:
         case IR_STRUCT_SET:
         case IR_GLOBAL_SET:
@@ -46,7 +47,7 @@ static bool inst_writes_dest_op(const IRInst *ins) {
 }
 
 static bool inst_reads_dest_op(IROpcode op) {
-    return op == IR_STORE || op == IR_ARRAY_SET || op == IR_STRUCT_SET;
+    return op == IR_STORE || op == IR_VSTORE || op == IR_ARRAY_SET || op == IR_STRUCT_SET;
 }
 
 static void free_operand_var(IROperand *o) {
@@ -526,7 +527,8 @@ static void fold_constants_and_copies_in_fn(IRFunction *fn, bool algebraic_and_c
 
             /* Local non-address-taken variable value forwarding (non-SSA only) */
             if (!fn->in_ssa && algebraic_and_copies && ins->opcode != IR_ADDR_OF &&
-                ins->opcode != IR_ARRAY_SET && ins->opcode != IR_STRUCT_SET && ins->opcode != IR_STORE) {
+                ins->opcode != IR_ARRAY_SET && ins->opcode != IR_STRUCT_SET &&
+                ins->opcode != IR_STORE && ins->opcode != IR_VSTORE) {
                 if (ins->src1.kind == OP_VAR && ins->src1.as.var.slot_id >= 0 &&
                     ins->src1.as.var.slot_id < fn->local_count &&
                     !addr_taken[ins->src1.as.var.slot_id]) {
@@ -1087,7 +1089,7 @@ static void eliminate_dead_temps_and_locals_in_fn(IRFunction *fn) {
 
 /* Tail-Call Optimization for self-recursive tail calls */
 static void tco_in_fn(IRFunction *fn) {
-    if (!fn->asm_name || strcmp(fn->name, "_start") == 0) return;
+    if (!fn->asm_name || strcmp(fn->name, "_start") == 0 || fn->is_entry || fn->is_naked) return;
     bool cfg_changed = false;
 
     for (size_t b = 0; b < fn->block_count; b++) {
@@ -1199,13 +1201,13 @@ static void tco_in_fn(IRFunction *fn) {
 /* Inline small single-basic-block non-recursive functions */
 static bool fn_is_inline_candidate(const IRFunction *fn, size_t max_insts) {
     if (!fn || fn->block_count != 1) return false;
-    if (fn->export_name && fn->export_name[0]) return false;
+    if ((fn->export_name && fn->export_name[0]) || fn->is_entry || fn->is_naked || fn->section_name) return false;
     if (strcmp(fn->asm_name, "aksum_entry") == 0 || strcmp(fn->name, "_start") == 0) return false;
     const IRBasicBlock *bb = &fn->blocks[0];
     if (bb->inst_count == 0 || bb->inst_count > max_insts) return false;
     if (bb->insts[bb->inst_count - 1].opcode != IR_RET) return false;
     for (size_t k = 0; k < bb->inst_count; k++) {
-        if (bb->insts[k].opcode == IR_ADDR_OF) return false;
+        if (bb->insts[k].opcode == IR_ADDR_OF || bb->insts[k].opcode == IR_STACK_ALLOC) return false;
     }
     return true;
 }
@@ -1227,6 +1229,7 @@ static void inline_small_functions(IRModule *mod, size_t max_insts) {
 
     for (size_t f = 0; f < mod->function_count; f++) {
         IRFunction *caller = &mod->functions[f];
+        if (caller->is_naked) continue;
         int inlines_done = 0;
         for (size_t b = 0; b < caller->block_count && inlines_done < 8; b++) {
             IRBasicBlock *bb = &caller->blocks[b];

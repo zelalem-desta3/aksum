@@ -22,7 +22,11 @@ typedef struct {
     int opt_level;
     bool opt_size;
     bool freestanding;
+    bool no_stdlib;
     char *target;
+    char *linker_script;
+    char *entry_symbol;
+    uint64_t stack_size;
     char *test_dir;
     AksumDep *deps;
     size_t dep_count;
@@ -34,6 +38,11 @@ typedef struct {
     int opt_level;
     bool opt_size;
     bool freestanding;
+    bool no_stdlib;
+    const char *target;
+    const char *linker_script;
+    const char *entry_symbol;
+    uint64_t stack_size;
     const char *compiler_version;
     const char *std_dir;
     const char *const *extra_dirs;

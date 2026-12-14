@@ -11,6 +11,8 @@ typedef struct {
     const char *std_dir;
     const char * const *extra_dirs;
     size_t extra_dir_count;
+    bool no_stdlib;
+    bool bare_metal;
 } ModuleSearchConfig;
 
 bool module_find_std_dir(const ModuleSearchConfig *cfg, char *out, size_t out_sz);

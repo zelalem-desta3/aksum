@@ -10,8 +10,10 @@ static bool is_terminator(IROpcode op) {
 static bool inst_writes_dest(const IRInst *ins) {
     switch (ins->opcode) {
         case IR_STORE:
+        case IR_VSTORE:
         case IR_ARRAY_SET:
         case IR_STRUCT_SET:
+        case IR_GLOBAL_SET:
         case IR_ARG:
         case IR_PRINT_VAL:
         case IR_PRINT_SPACE:
@@ -26,7 +28,7 @@ static bool inst_writes_dest(const IRInst *ins) {
 }
 
 static bool inst_reads_dest(IROpcode op) {
-    return op == IR_STORE || op == IR_ARRAY_SET || op == IR_STRUCT_SET;
+    return op == IR_STORE || op == IR_VSTORE || op == IR_ARRAY_SET || op == IR_STRUCT_SET;
 }
 
 static bool is_int_or_cmp_ir_op(IROpcode op) {
@@ -577,17 +579,42 @@ bool ir_verify(const IRModule *mod, DiagList *diags) {
                              fn->name, bb->label ? bb->label : "<anon>");
                     return false;
                 }
-                if (ins->opcode == IR_LOAD &&
+                if ((ins->opcode == IR_LOAD || ins->opcode == IR_VLOAD) &&
                     (ins->src1.kind == OP_NONE || (ins->dest.kind != OP_TEMP && ins->dest.kind != OP_VAR))) {
                     diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
-                             "IR verification failed: malformed IR_LOAD in '%s:%s'",
+                             "IR verification failed: malformed %s in '%s:%s'",
+                             ins->opcode == IR_VLOAD ? "IR_VLOAD" : "IR_LOAD",
                              fn->name, bb->label ? bb->label : "<anon>");
                     return false;
                 }
-                if (ins->opcode == IR_STORE &&
+                if ((ins->opcode == IR_STORE || ins->opcode == IR_VSTORE) &&
                     (ins->dest.kind == OP_NONE || ins->src2.kind == OP_NONE)) {
                     diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
-                             "IR verification failed: malformed IR_STORE in '%s:%s'",
+                             "IR verification failed: malformed %s in '%s:%s'",
+                             ins->opcode == IR_VSTORE ? "IR_VSTORE" : "IR_STORE",
+                             fn->name, bb->label ? bb->label : "<anon>");
+                    return false;
+                }
+                if (ins->opcode == IR_STACK_ALLOC &&
+                    (ins->src1.kind != OP_IMM_I64 || ins->src1.as.imm_i64 <= 0 ||
+                     (ins->dest.kind != OP_TEMP && ins->dest.kind != OP_VAR))) {
+                    diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                             "IR verification failed: malformed IR_STACK_ALLOC in '%s:%s'",
+                             fn->name, bb->label ? bb->label : "<anon>");
+                    return false;
+                }
+                if (ins->opcode == IR_GLOBAL_ADDR &&
+                    (ins->src1.kind != OP_IMM_I64 || ins->src1.as.imm_i64 < 0 ||
+                     (size_t)ins->src1.as.imm_i64 >= mod->global_count ||
+                     (ins->dest.kind != OP_TEMP && ins->dest.kind != OP_VAR))) {
+                    diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                             "IR verification failed: malformed IR_GLOBAL_ADDR in '%s:%s'",
+                             fn->name, bb->label ? bb->label : "<anon>");
+                    return false;
+                }
+                if (ins->opcode == IR_HW_OP && !ins->call_target) {
+                    diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                             "IR verification failed: malformed IR_HW_OP in '%s:%s'",
                              fn->name, bb->label ? bb->label : "<anon>");
                     return false;
                 }

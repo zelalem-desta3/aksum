@@ -6,6 +6,12 @@
 #include <stdbool.h>
 
 typedef struct {
+    bool freestanding;
+    bool no_stdlib;
+    bool is_bare_metal;
+} SemanticOpts;
+
+typedef struct {
     const ASTNode **structs;
     size_t struct_count;
     const ASTNode **enums;
@@ -22,9 +28,12 @@ typedef struct {
     size_t lifted_closure_count;
     ASTNode **owned_nodes;
     size_t owned_node_count;
+    SemanticOpts opts;
 } SemanticContext;
 
 bool semantic_analyze(ASTNode *program, SemanticContext *out_ctx, DiagList *diags);
+bool semantic_analyze_with_opts(ASTNode *program, SemanticContext *out_ctx,
+                                const SemanticOpts *opts, DiagList *diags);
 void semantic_context_free(SemanticContext *ctx);
 
 const ASTNode *semantic_find_struct(const SemanticContext *ctx, const char *name);

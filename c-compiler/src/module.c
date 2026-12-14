@@ -127,12 +127,14 @@ bool module_resolve_import(const char *from_file,
         }
     }
 
-    /* 3. Standard library */
-    char std_dir[4096];
-    if (module_find_std_dir(cfg, std_dir, sizeof(std_dir))) {
-        const char *sub = spec;
-        if (strncmp(spec, "std/", 4) == 0) sub = spec + 4;
-        if (try_with_exts(std_dir, sub, out, out_sz)) return true;
+    /* 3. Standard library (skipped under --no-stdlib) */
+    if (!cfg || !cfg->no_stdlib) {
+        char std_dir[4096];
+        if (module_find_std_dir(cfg, std_dir, sizeof(std_dir))) {
+            const char *sub = spec;
+            if (strncmp(spec, "std/", 4) == 0) sub = spec + 4;
+            if (try_with_exts(std_dir, sub, out, out_sz)) return true;
+        }
     }
 
     /* 4. Project src/ and .aksum/pkgs/ */
@@ -518,8 +520,25 @@ static bool load_recursive(ModLoader *ml, const char *file_path, bool is_root) {
         const char *imp = sub->as.program.imports[i];
         char resolved[4096];
         if (!module_resolve_import(canon, imp, ml->cfg, resolved, sizeof(resolved))) {
-            diag_add(ml->diags, DIAG_ERROR, STAGE_PARSER, 1, 1,
-                     "Cannot resolve import '%s' from '%s'", imp, file_path);
+            bool rejected_std = false;
+            if (ml->cfg && ml->cfg->no_stdlib) {
+                if (strncmp(imp, "std/", 4) == 0) {
+                    rejected_std = true;
+                } else {
+                    char std_dir[4096], dummy[4096];
+                    if (module_find_std_dir(ml->cfg, std_dir, sizeof(std_dir)) &&
+                        try_with_exts(std_dir, imp, dummy, sizeof(dummy))) {
+                        rejected_std = true;
+                    }
+                }
+            }
+            if (rejected_std) {
+                diag_add(ml->diags, DIAG_ERROR, STAGE_PARSER, 1, 1,
+                         "Import '%s' rejected: standard library is disabled (--no-stdlib)", imp);
+            } else {
+                diag_add(ml->diags, DIAG_ERROR, STAGE_PARSER, 1, 1,
+                         "Cannot resolve import '%s' from '%s'", imp, file_path);
+            }
             ast_free(sub);
             ml->active_count--;
             free(ml->active[ml->active_count]);

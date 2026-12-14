@@ -82,7 +82,7 @@ static void build_regalloc_plan(const IRFunction *fn, bool enable_regalloc, RegA
 
     plan->vreg_reg = (int *)ak_malloc((size_t)plan->total_vregs * sizeof(int));
     for (int i = 0; i < plan->total_vregs; i++) plan->vreg_reg[i] = -1;
-    if (!enable_regalloc || fn->block_count == 0) return;
+    if (!enable_regalloc || fn->is_naked || fn->block_count == 0) return;
 
     bool *addr_taken = (bool *)ak_calloc((size_t)plan->total_vregs, sizeof(bool));
     int *start = (int *)ak_malloc((size_t)plan->total_vregs * sizeof(int));
@@ -115,9 +115,13 @@ static void build_regalloc_plan(const IRFunction *fn, bool enable_regalloc, RegA
                 int av = vreg_index_of(fn, &ins->src1);
                 if (av >= 0 && av < plan->total_vregs) addr_taken[av] = true;
             }
-            if (ins->opcode != IR_STORE && ins->opcode != IR_ARRAY_SET && ins->opcode != IR_STRUCT_SET &&
-                ins->opcode != IR_ARG && ins->opcode != IR_PRINT_VAL && ins->opcode != IR_PRINT_SPACE &&
-                ins->opcode != IR_PRINT_NL && ins->opcode != IR_JMP && ins->opcode != IR_BR && ins->opcode != IR_RET) {
+            if (ins->opcode != IR_STORE && ins->opcode != IR_VSTORE &&
+                ins->opcode != IR_GLOBAL_SET && ins->opcode != IR_ARRAY_SET &&
+                ins->opcode != IR_STRUCT_SET && ins->opcode != IR_ARG &&
+                ins->opcode != IR_PRINT_VAL && ins->opcode != IR_PRINT_SPACE &&
+                ins->opcode != IR_PRINT_NL && ins->opcode != IR_JMP &&
+                ins->opcode != IR_BR && ins->opcode != IR_RET &&
+                !(ins->opcode == IR_HW_OP && ins->dest.kind == OP_NONE)) {
                 int dv = vreg_index_of(fn, &ins->dest);
                 if (dv >= 0 && dv < plan->total_vregs) defs[dv]++;
             }
@@ -356,13 +360,19 @@ static void emit_to_str_rax(X64Buf *b, const IRFunction *fn, const RegAllocPlan 
     }
 }
 
-static uint32_t find_fn_label(const IRModule *mod, const uint32_t *fn_labels, const char *asm_name) {
+static int find_fn_idx(const IRModule *mod, const char *asm_name) {
+    if (!mod || !asm_name) return -1;
     for (size_t f = 0; f < mod->function_count; f++) {
         if (strcmp(mod->functions[f].asm_name, asm_name) == 0) {
-            return fn_labels[f];
+            return (int)f;
         }
     }
-    return UINT32_MAX;
+    return -1;
+}
+
+static uint32_t find_fn_label(const IRModule *mod, const uint32_t *fn_labels, const char *asm_name) {
+    int f = find_fn_idx(mod, asm_name);
+    return f >= 0 ? fn_labels[f] : UINT32_MAX;
 }
 
 static const IRExternFn *find_extern_fn(const IRModule *mod, const char *name) {
@@ -521,8 +531,44 @@ static void emit_export_c_wrapper(X64Buf *code, const IRFunction *fn, uint32_t f
     x64_ret(code);
 }
 
-static bool emit_ir_module_code(const IRModule *mod, X64Buf *code, const uint32_t *str_ro_offs,
-                                const RTLabels *inline_rt, bool freestanding,
+typedef struct {
+    char *name;
+    X64Buf buf;
+    uint64_t max_align;
+    uint16_t elf_sec_idx;
+} CodeSecBuf;
+
+static void emit_width_load(X64Buf *code, X64Reg base, int32_t disp, IRType ty) {
+    switch (ty) {
+        case IR_TY_I8:   x64_mov_mem8_load_s_disp(code, X64_RAX, base, disp); break;
+        case IR_TY_U8:
+        case IR_TY_BOOL: x64_mov_mem8_load_z_disp(code, X64_RAX, base, disp); break;
+        case IR_TY_I16:  x64_mov_mem16_load_s(code, X64_RAX, base, disp); break;
+        case IR_TY_U16:  x64_mov_mem16_load_z(code, X64_RAX, base, disp); break;
+        case IR_TY_I32:  x64_mov_mem32_load_s(code, X64_RAX, base, disp); break;
+        case IR_TY_U32:
+        case IR_TY_F32:  x64_mov_mem32_load_z(code, X64_RAX, base, disp); break;
+        default:         x64_mov_mem_load(code, X64_RAX, base, disp); break;
+    }
+}
+
+static void emit_width_store(X64Buf *code, X64Reg base, int32_t disp, X64Reg val_reg, IRType ty) {
+    switch (ty) {
+        case IR_TY_I8:
+        case IR_TY_U8:
+        case IR_TY_BOOL: x64_mov_mem8_store_disp(code, base, disp, val_reg); break;
+        case IR_TY_I16:
+        case IR_TY_U16:  x64_mov_mem16_store(code, base, disp, val_reg); break;
+        case IR_TY_I32:
+        case IR_TY_U32:
+        case IR_TY_F32:  x64_mov_mem32_store(code, base, disp, val_reg); break;
+        default:         x64_mov_mem_store(code, base, disp, val_reg); break;
+    }
+}
+
+static bool emit_ir_module_code(const IRModule *mod, CodeSecBuf *code_secs, const size_t *fn_sec_idx,
+                                const uint32_t *str_ro_offs,
+                                const RTLabels *inline_rt, bool freestanding, bool bare_metal,
                                 uint32_t local_syscall6_lbl,
                                 const uint32_t *fn_labels,
                                 size_t *fn_start_offs, size_t *fn_end_offs,
@@ -537,6 +583,18 @@ static bool emit_ir_module_code(const IRModule *mod, X64Buf *code, const uint32_
 
     for (size_t f = 0; f < mod->function_count; f++) {
         const IRFunction *fn = &mod->functions[f];
+        size_t cur_sec = fn_sec_idx ? fn_sec_idx[f] : 0;
+        X64Buf *code = &code_secs[cur_sec].buf;
+
+        if (fn->align_bytes > 1) {
+            while ((code->len % fn->align_bytes) != 0) {
+                x64_nop(code);
+            }
+            if (fn->align_bytes > code_secs[cur_sec].max_align) {
+                code_secs[cur_sec].max_align = fn->align_bytes;
+            }
+        }
+
         fn_start_offs[f] = code->len;
         x64_bind_label(code, fn_labels[f]);
 
@@ -553,34 +611,56 @@ static bool emit_ir_module_code(const IRModule *mod, X64Buf *code, const uint32_
                 used_callee_cnt++;
             }
         }
-        int32_t raw_bytes = (fn->local_count + fn->temp_count + 2 + used_callee_cnt) * 8;
-        int32_t frame_size = ((raw_bytes + 15) / 16) * 16;
-        if (frame_size < 16) frame_size = 16;
 
-        x64_push(code, X64_RBP);
-        x64_mov_rr(code, X64_RBP, X64_RSP);
-        x64_sub_ri32(code, X64_RSP, frame_size);
-
-        for (int c = 0; c < 5; c++) {
-            if (plan.used_callee[c]) {
-                x64_mov_rbp_store(code, plan.callee_save_off[c], callee_regs[c]);
+        size_t total_insts = 0;
+        for (size_t b = 0; b < fn->block_count; b++) total_insts += fn->blocks[b].inst_count;
+        int32_t *sa_rbp_offs = total_insts > 0 ? (int32_t *)ak_calloc(total_insts, sizeof(int32_t)) : NULL;
+        uint64_t cur_bytes = (uint64_t)(fn->local_count + fn->temp_count + 2 + used_callee_cnt) * 8ULL;
+        size_t inst_seq = 0;
+        for (size_t b = 0; b < fn->block_count; b++) {
+            const IRBasicBlock *bb = &fn->blocks[b];
+            for (size_t k = 0; k < bb->inst_count; k++, inst_seq++) {
+                const IRInst *ins = &bb->insts[k];
+                if (ins->opcode == IR_STACK_ALLOC) {
+                    uint64_t sz = (ins->src1.kind == OP_IMM_I64 && ins->src1.as.imm_i64 > 0)
+                                      ? (uint64_t)ins->src1.as.imm_i64 : 8ULL;
+                    uint64_t al = (ins->src2.kind == OP_IMM_I64 && ins->src2.as.imm_i64 > 0)
+                                      ? (uint64_t)ins->src2.as.imm_i64 : 8ULL;
+                    if (al < 8ULL) al = 8ULL;
+                    cur_bytes = ((cur_bytes + sz + al - 1ULL) / al) * al;
+                    sa_rbp_offs[inst_seq] = -(int32_t)cur_bytes;
+                }
             }
         }
+        int32_t frame_size = (int32_t)(((cur_bytes + 15ULL) / 16ULL) * 16ULL);
+        if (frame_size < 16) frame_size = 16;
 
-        for (int i = 0; i < fn->param_count; i++) {
-            int slot_id = fn->param_slots[i];
-            int preg = (slot_id >= 0 && slot_id < plan.total_vregs) ? plan.vreg_reg[slot_id] : -1;
-            int32_t slot_off = -8 * (slot_id + 1);
-            if (i < 6) {
-                if (preg >= 0) x64_mov_rr(code, (X64Reg)preg, arg_regs[i]);
-                else x64_mov_rbp_store(code, slot_off, arg_regs[i]);
-            } else {
-                int32_t stack_off = 16 + (i - 6) * 8;
-                if (preg >= 0) {
-                    x64_mov_rbp_load(code, (X64Reg)preg, stack_off);
+        if (!fn->is_naked) {
+            x64_push(code, X64_RBP);
+            x64_mov_rr(code, X64_RBP, X64_RSP);
+            x64_sub_ri32(code, X64_RSP, frame_size);
+
+            for (int c = 0; c < 5; c++) {
+                if (plan.used_callee[c]) {
+                    x64_mov_rbp_store(code, plan.callee_save_off[c], callee_regs[c]);
+                }
+            }
+
+            for (int i = 0; i < fn->param_count; i++) {
+                int slot_id = fn->param_slots[i];
+                int preg = (slot_id >= 0 && slot_id < plan.total_vregs) ? plan.vreg_reg[slot_id] : -1;
+                int32_t slot_off = -8 * (slot_id + 1);
+                if (i < 6) {
+                    if (preg >= 0) x64_mov_rr(code, (X64Reg)preg, arg_regs[i]);
+                    else x64_mov_rbp_store(code, slot_off, arg_regs[i]);
                 } else {
-                    x64_mov_rbp_load(code, X64_RAX, stack_off);
-                    x64_mov_rbp_store(code, slot_off, X64_RAX);
+                    int32_t stack_off = 16 + (i - 6) * 8;
+                    if (preg >= 0) {
+                        x64_mov_rbp_load(code, (X64Reg)preg, stack_off);
+                    } else {
+                        x64_mov_rbp_load(code, X64_RAX, stack_off);
+                        x64_mov_rbp_store(code, slot_off, X64_RAX);
+                    }
                 }
             }
         }
@@ -641,14 +721,15 @@ static bool emit_ir_module_code(const IRModule *mod, X64Buf *code, const uint32_
 
         IROperand *pending_args = NULL;
         int pending_count = 0, pending_cap = 0;
+        inst_seq = 0;
 
         for (size_t b = 0; b < fn->block_count; b++) {
             const IRBasicBlock *bb = &fn->blocks[b];
             x64_bind_label(code, bb_labels[b]);
 
-            for (size_t k = 0; k < bb->inst_count; k++) {
+            for (size_t k = 0; k < bb->inst_count; k++, inst_seq++) {
                 const IRInst *ins = &bb->insts[k];
-                if (ins->line > 0) {
+                if (ins->line > 0 && cur_sec == 0) {
                     if (raw_line_count == raw_line_cap) {
                         raw_line_cap = raw_line_cap == 0 ? 64 : raw_line_cap * 2;
                         raw_lines = (RawDbgLine *)ak_realloc(raw_lines, raw_line_cap * sizeof(RawDbgLine));
@@ -1153,21 +1234,233 @@ static bool emit_ir_module_code(const IRModule *mod, X64Buf *code, const uint32_
                         break;
                     }
 
+                    case IR_STACK_ALLOC:
+                        x64_lea_rbp(code, X64_RAX, sa_rbp_offs[inst_seq]);
+                        emit_store(code, fn, &ins->dest, X64_RAX);
+                        break;
+
+                    case IR_GLOBAL_ADDR: {
+                        size_t gid = (size_t)ins->src1.as.imm_i64;
+                        if (gid < mod->global_count && mod->globals[gid].is_static_data &&
+                            mod->globals[gid].asm_name) {
+                            x64_lea_ext_pc32(code, X64_RAX, mod->globals[gid].asm_name);
+                        } else {
+                            uint32_t bss_off = (inline_rt ? (uint32_t)inline_rt->bss_size : 0u) +
+                                               (uint32_t)gid * 8u;
+                            x64_lea_data(code, X64_RAX, bss_off);
+                        }
+                        emit_store(code, fn, &ins->dest, X64_RAX);
+                        break;
+                    }
+
                     case IR_GLOBAL_GET: {
-                        uint32_t gid = (uint32_t)ins->src1.as.imm_i64;
-                        uint32_t bss_off = (inline_rt ? (uint32_t)inline_rt->bss_size : 0u) + gid * 8u;
-                        x64_lea_data(code, X64_RCX, bss_off);
-                        x64_mov_mem_load(code, X64_RAX, X64_RCX, 0);
+                        size_t gid = (size_t)ins->src1.as.imm_i64;
+                        if (gid < mod->global_count && mod->globals[gid].is_static_data &&
+                            mod->globals[gid].asm_name) {
+                            IRType lty = ins->dest.type != IR_TY_VOID ? ins->dest.type : mod->globals[gid].type;
+                            x64_lea_ext_pc32(code, X64_RCX, mod->globals[gid].asm_name);
+                            emit_width_load(code, X64_RCX, 0, lty);
+                        } else {
+                            uint32_t bss_off = (inline_rt ? (uint32_t)inline_rt->bss_size : 0u) +
+                                               (uint32_t)gid * 8u;
+                            x64_lea_data(code, X64_RCX, bss_off);
+                            x64_mov_mem_load(code, X64_RAX, X64_RCX, 0);
+                        }
                         emit_store(code, fn, &ins->dest, X64_RAX);
                         break;
                     }
 
                     case IR_GLOBAL_SET: {
-                        uint32_t gid = (uint32_t)ins->src1.as.imm_i64;
-                        uint32_t bss_off = (inline_rt ? (uint32_t)inline_rt->bss_size : 0u) + gid * 8u;
+                        size_t gid = (size_t)ins->src1.as.imm_i64;
                         emit_load(code, fn, &ins->src2, str_ro_offs, X64_RAX);
-                        x64_lea_data(code, X64_RCX, bss_off);
-                        x64_mov_mem_store(code, X64_RCX, 0, X64_RAX);
+                        if (gid < mod->global_count && mod->globals[gid].is_static_data &&
+                            mod->globals[gid].asm_name) {
+                            IRType sty = mod->globals[gid].type != IR_TY_VOID ? mod->globals[gid].type : ins->src2.type;
+                            x64_lea_ext_pc32(code, X64_RCX, mod->globals[gid].asm_name);
+                            emit_width_store(code, X64_RCX, 0, X64_RAX, sty);
+                        } else {
+                            uint32_t bss_off = (inline_rt ? (uint32_t)inline_rt->bss_size : 0u) +
+                                               (uint32_t)gid * 8u;
+                            x64_lea_data(code, X64_RCX, bss_off);
+                            x64_mov_mem_store(code, X64_RCX, 0, X64_RAX);
+                        }
+                        break;
+                    }
+
+                    case IR_VLOAD: {
+                        emit_load(code, fn, &ins->src1, str_ro_offs, X64_RAX);
+                        int32_t disp = 0;
+                        if (ins->src2.kind == OP_IMM_I64 &&
+                            ins->src2.as.imm_i64 >= INT32_MIN && ins->src2.as.imm_i64 <= INT32_MAX) {
+                            disp = (int32_t)ins->src2.as.imm_i64;
+                        } else if (ins->src2.kind != OP_NONE) {
+                            emit_load(code, fn, &ins->src2, str_ro_offs, X64_RCX);
+                            x64_add_rr(code, X64_RAX, X64_RCX);
+                        }
+                        emit_width_load(code, X64_RAX, disp, ins->dest.type);
+                        emit_store(code, fn, &ins->dest, X64_RAX);
+                        break;
+                    }
+
+                    case IR_VSTORE: {
+                        emit_load(code, fn, &ins->dest, str_ro_offs, X64_RDX);
+                        int32_t disp = 0;
+                        if (ins->src1.kind == OP_IMM_I64 &&
+                            ins->src1.as.imm_i64 >= INT32_MIN && ins->src1.as.imm_i64 <= INT32_MAX) {
+                            disp = (int32_t)ins->src1.as.imm_i64;
+                        } else if (ins->src1.kind != OP_NONE) {
+                            emit_load(code, fn, &ins->src1, str_ro_offs, X64_RCX);
+                            x64_add_rr(code, X64_RDX, X64_RCX);
+                        }
+                        emit_load(code, fn, &ins->src2, str_ro_offs, X64_RAX);
+                        emit_width_store(code, X64_RDX, disp, X64_RAX, ins->src2.type);
+                        break;
+                    }
+
+                    case IR_HW_OP: {
+                        int use_argc = ins->call_argc < pending_count ? ins->call_argc : pending_count;
+                        int start = pending_count - use_argc;
+                        const IROperand *hw_args = use_argc > 0 ? &pending_args[start] : NULL;
+                        const char *op = ins->call_target ? ins->call_target : "";
+                        if (strcmp(op, "cli") == 0) { x64_cli(code); }
+                        else if (strcmp(op, "sti") == 0) { x64_sti(code); }
+                        else if (strcmp(op, "hlt") == 0) { x64_hlt(code); }
+                        else if (strcmp(op, "pause") == 0) { x64_pause(code); }
+                        else if (strcmp(op, "nop") == 0) { x64_nop(code); }
+                        else if (strcmp(op, "mfence") == 0) { x64_mfence(code); }
+                        else if (strcmp(op, "lfence") == 0) { x64_lfence(code); }
+                        else if (strcmp(op, "sfence") == 0) { x64_sfence(code); }
+                        else if (strcmp(op, "wbinvd") == 0) { x64_wbinvd(code); }
+                        else if (strcmp(op, "swapgs") == 0) { x64_swapgs(code); }
+                        else if (strcmp(op, "int3") == 0) { x64_int3(code); }
+                        else if (strcmp(op, "ud2") == 0) { x64_ud2(code); }
+                        else if (strcmp(op, "iretq") == 0) { x64_iretq(code); }
+                        else if (strcmp(op, "ret") == 0) { x64_ret(code); }
+                        else if (strcmp(op, "int") == 0) {
+                            if (use_argc >= 1 && hw_args[0].kind == OP_IMM_I64) {
+                                x64_int_imm8(code, (uint8_t)(hw_args[0].as.imm_i64 & 0xFF));
+                            } else {
+                                x64_int3(code);
+                            }
+                        } else if (strcmp(op, "inb") == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RDX);
+                            x64_xor_rr32(code, X64_RAX, X64_RAX);
+                            x64_in_al_dx(code);
+                            emit_store(code, fn, &ins->dest, X64_RAX);
+                        } else if (strcmp(op, "inw") == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RDX);
+                            x64_xor_rr32(code, X64_RAX, X64_RAX);
+                            x64_in_ax_dx(code);
+                            emit_store(code, fn, &ins->dest, X64_RAX);
+                        } else if (strcmp(op, "inl") == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RDX);
+                            x64_xor_rr32(code, X64_RAX, X64_RAX);
+                            x64_in_eax_dx(code);
+                            emit_store(code, fn, &ins->dest, X64_RAX);
+                        } else if (strcmp(op, "outb") == 0 && use_argc >= 2) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RDX);
+                            emit_load(code, fn, &hw_args[1], str_ro_offs, X64_RAX);
+                            x64_out_dx_al(code);
+                        } else if (strcmp(op, "outw") == 0 && use_argc >= 2) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RDX);
+                            emit_load(code, fn, &hw_args[1], str_ro_offs, X64_RAX);
+                            x64_out_dx_ax(code);
+                        } else if (strcmp(op, "outl") == 0 && use_argc >= 2) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RDX);
+                            emit_load(code, fn, &hw_args[1], str_ro_offs, X64_RAX);
+                            x64_out_dx_eax(code);
+                        } else if (strcmp(op, "rdmsr") == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RCX);
+                            x64_rdmsr(code);
+                            x64_mov_imm32(code, X64_RCX, 32);
+                            x64_shl_cl(code, X64_RDX);
+                            x64_mov_rr32(code, X64_RAX, X64_RAX);
+                            x64_or_rr(code, X64_RAX, X64_RDX);
+                            emit_store(code, fn, &ins->dest, X64_RAX);
+                        } else if (strcmp(op, "wrmsr") == 0 && use_argc >= 2) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RCX);
+                            emit_load(code, fn, &hw_args[1], str_ro_offs, X64_RAX);
+                            x64_mov_rr(code, X64_RDX, X64_RAX);
+                            x64_mov_rr(code, X64_R8, X64_RCX);
+                            x64_mov_imm32(code, X64_RCX, 32);
+                            x64_shr_cl(code, X64_RDX);
+                            x64_mov_rr(code, X64_RCX, X64_R8);
+                            x64_wrmsr(code);
+                        } else if (strcmp(op, "read_cr0") == 0) {
+                            x64_mov_r_cr(code, X64_RAX, 0); emit_store(code, fn, &ins->dest, X64_RAX);
+                        } else if (strcmp(op, "read_cr2") == 0) {
+                            x64_mov_r_cr(code, X64_RAX, 2); emit_store(code, fn, &ins->dest, X64_RAX);
+                        } else if (strcmp(op, "read_cr3") == 0) {
+                            x64_mov_r_cr(code, X64_RAX, 3); emit_store(code, fn, &ins->dest, X64_RAX);
+                        } else if (strcmp(op, "read_cr4") == 0) {
+                            x64_mov_r_cr(code, X64_RAX, 4); emit_store(code, fn, &ins->dest, X64_RAX);
+                        } else if (strcmp(op, "write_cr0") == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RAX); x64_mov_cr_r(code, 0, X64_RAX);
+                        } else if (strcmp(op, "write_cr3") == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RAX); x64_mov_cr_r(code, 3, X64_RAX);
+                        } else if (strcmp(op, "write_cr4") == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RAX); x64_mov_cr_r(code, 4, X64_RAX);
+                        } else if (strcmp(op, "invlpg") == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RAX); x64_invlpg_r(code, X64_RAX);
+                        } else if (strcmp(op, "lgdt") == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RAX); x64_lgdt_r(code, X64_RAX);
+                        } else if (strcmp(op, "lidt") == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RAX); x64_lidt_r(code, X64_RAX);
+                        } else if (strcmp(op, "sgdt") == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RAX); x64_sgdt_r(code, X64_RAX);
+                        } else if (strcmp(op, "sidt") == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RAX); x64_sidt_r(code, X64_RAX);
+                        } else if (strcmp(op, "ltr") == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RAX); x64_ltr_r(code, X64_RAX);
+                        } else if (strncmp(op, "cpuid_", 6) == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RAX);
+                            if (use_argc >= 2) emit_load(code, fn, &hw_args[1], str_ro_offs, X64_RCX);
+                            else x64_xor_rr32(code, X64_RCX, X64_RCX);
+                            x64_push(code, X64_RBX);
+                            x64_cpuid(code);
+                            if (strcmp(op, "cpuid_ebx") == 0) x64_mov_rr32(code, X64_RAX, X64_RBX);
+                            else if (strcmp(op, "cpuid_ecx") == 0) x64_mov_rr32(code, X64_RAX, X64_RCX);
+                            else if (strcmp(op, "cpuid_edx") == 0) x64_mov_rr32(code, X64_RAX, X64_RDX);
+                            else x64_mov_rr32(code, X64_RAX, X64_RAX);
+                            x64_pop(code, X64_RBX);
+                            emit_store(code, fn, &ins->dest, X64_RAX);
+                        } else if (strcmp(op, "rdtsc") == 0) {
+                            x64_rdtsc(code);
+                            x64_mov_imm32(code, X64_RCX, 32);
+                            x64_shl_cl(code, X64_RDX);
+                            x64_mov_rr32(code, X64_RAX, X64_RAX);
+                            x64_or_rr(code, X64_RAX, X64_RDX);
+                            emit_store(code, fn, &ins->dest, X64_RAX);
+                        } else if (strcmp(op, "rflags_read") == 0) {
+                            x64_pushfq(code);
+                            x64_pop(code, X64_RAX);
+                            emit_store(code, fn, &ins->dest, X64_RAX);
+                        } else if (strcmp(op, "atomic_load64") == 0 && use_argc >= 1) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RCX);
+                            x64_mov_mem_load(code, X64_RAX, X64_RCX, 0);
+                            emit_store(code, fn, &ins->dest, X64_RAX);
+                        } else if (strcmp(op, "atomic_store64") == 0 && use_argc >= 2) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RCX);
+                            emit_load(code, fn, &hw_args[1], str_ro_offs, X64_RAX);
+                            x64_lock_xchg(code, X64_RCX, X64_RAX);
+                        } else if (strcmp(op, "atomic_add64") == 0 && use_argc >= 2) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RCX);
+                            emit_load(code, fn, &hw_args[1], str_ro_offs, X64_RAX);
+                            x64_lock_xadd(code, X64_RCX, X64_RAX);
+                            emit_store(code, fn, &ins->dest, X64_RAX);
+                        } else if (strcmp(op, "atomic_xchg64") == 0 && use_argc >= 2) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RCX);
+                            emit_load(code, fn, &hw_args[1], str_ro_offs, X64_RAX);
+                            x64_lock_xchg(code, X64_RCX, X64_RAX);
+                            emit_store(code, fn, &ins->dest, X64_RAX);
+                        } else if (strcmp(op, "atomic_cas64") == 0 && use_argc >= 3) {
+                            emit_load(code, fn, &hw_args[0], str_ro_offs, X64_RDX);
+                            emit_load(code, fn, &hw_args[1], str_ro_offs, X64_RAX);
+                            emit_load(code, fn, &hw_args[2], str_ro_offs, X64_RCX);
+                            x64_lock_cmpxchg(code, X64_RDX, X64_RCX);
+                            emit_store(code, fn, &ins->dest, X64_RAX);
+                        }
+                        pending_count = start;
                         break;
                     }
 
@@ -1187,21 +1480,28 @@ static bool emit_ir_module_code(const IRModule *mod, X64Buf *code, const uint32_
                         }
 
                         uint32_t target_lbl = inline_rt ? rt_x86_64_lookup(inline_rt, ins->call_target) : UINT32_MAX;
+                        const char *ext_sym = ins->call_target;
                         if (target_lbl == UINT32_MAX && freestanding &&
                             local_syscall6_lbl != UINT32_MAX &&
                             strcmp(ins->call_target, "aksum_rt_syscall6") == 0) {
-                            target_lbl = local_syscall6_lbl;
+                            if (cur_sec == 0) target_lbl = local_syscall6_lbl;
+                            else ext_sym = "__ak_local_syscall6";
                         }
                         if (target_lbl == UINT32_MAX) {
-                            target_lbl = find_fn_label(mod, fn_labels, ins->call_target);
-                        }
-                        if (target_lbl == UINT32_MAX && inline_rt) {
-                            diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, ins->line, ins->column,
-                                     "Undefined symbol '%s' during ELF64 codegen", ins->call_target);
-                            free(plan.vreg_reg);
-                            free(pending_args); free(bb_labels);
-                            free(raw_lines); free(dbg_vars);
-                            return false;
+                            int cfi = find_fn_idx(mod, ins->call_target);
+                            if (cfi >= 0) {
+                                size_t csec = fn_sec_idx ? fn_sec_idx[cfi] : 0;
+                                if (csec == cur_sec) target_lbl = fn_labels[cfi];
+                                else ext_sym = mod->functions[cfi].asm_name;
+                            } else if (inline_rt) {
+                                diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, ins->line, ins->column,
+                                         "Undefined symbol '%s' during ELF64 codegen", ins->call_target);
+                                free(sa_rbp_offs);
+                                free(plan.vreg_reg);
+                                free(pending_args); free(bb_labels);
+                                free(raw_lines); free(dbg_vars);
+                                return false;
+                            }
                         }
 
                         int stack_args = pending_count > 6 ? pending_count - 6 : 0;
@@ -1218,7 +1518,7 @@ static bool emit_ir_module_code(const IRModule *mod, X64Buf *code, const uint32_
                         if (target_lbl != UINT32_MAX) {
                             x64_call_lbl(code, target_lbl);
                         } else {
-                            x64_call_ext(code, ins->call_target);
+                            x64_call_ext(code, ext_sym);
                         }
                         if (stack_args > 0 || stack_pad > 0) {
                             x64_add_ri32(code, X64_RSP, stack_args * 8 + stack_pad);
@@ -1251,21 +1551,33 @@ static bool emit_ir_module_code(const IRModule *mod, X64Buf *code, const uint32_
                     }
 
                     case IR_FN_ADDR: {
-                        uint32_t target_lbl = find_fn_label(mod, fn_labels, ins->call_target);
-                        if (target_lbl == UINT32_MAX && inline_rt) {
-                            target_lbl = rt_x86_64_lookup(inline_rt, ins->call_target);
-                        }
-                        if (target_lbl != UINT32_MAX) {
-                            x64_lea_lbl(code, X64_RAX, target_lbl);
-                        } else if (!inline_rt) {
-                            x64_mov_ext_got(code, X64_RAX, ins->call_target);
+                        int cfi = find_fn_idx(mod, ins->call_target);
+                        if (cfi >= 0) {
+                            size_t csec = fn_sec_idx ? fn_sec_idx[cfi] : 0;
+                            if (csec == cur_sec) {
+                                x64_lea_lbl(code, X64_RAX, fn_labels[cfi]);
+                            } else {
+                                x64_lea_ext_pc32(code, X64_RAX, mod->functions[cfi].asm_name);
+                            }
                         } else {
-                            diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, ins->line, ins->column,
-                                     "Undefined function '%s' in address-of expression", ins->call_target);
-                            free(plan.vreg_reg);
-                            free(pending_args); free(bb_labels);
-                            free(raw_lines); free(dbg_vars);
-                            return false;
+                            uint32_t target_lbl = inline_rt ? rt_x86_64_lookup(inline_rt, ins->call_target) : UINT32_MAX;
+                            if (target_lbl != UINT32_MAX && cur_sec == 0) {
+                                x64_lea_lbl(code, X64_RAX, target_lbl);
+                            } else if (!inline_rt) {
+                                if (bare_metal || freestanding) {
+                                    x64_lea_ext_pc32(code, X64_RAX, ins->call_target);
+                                } else {
+                                    x64_mov_ext_got(code, X64_RAX, ins->call_target);
+                                }
+                            } else {
+                                diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, ins->line, ins->column,
+                                         "Undefined function '%s' in address-of expression", ins->call_target);
+                                free(sa_rbp_offs);
+                                free(plan.vreg_reg);
+                                free(pending_args); free(bb_labels);
+                                free(raw_lines); free(dbg_vars);
+                                return false;
+                            }
                         }
                         emit_store(code, fn, &ins->dest, X64_RAX);
                         break;
@@ -1331,12 +1643,14 @@ static bool emit_ir_module_code(const IRModule *mod, X64Buf *code, const uint32_
                         break;
 
                     case IR_RET:
-                        if (ins->src1.kind != OP_NONE) {
-                            emit_load(code, fn, &ins->src1, str_ro_offs, X64_RAX);
-                        } else {
-                            x64_xor_rr32(code, X64_RAX, X64_RAX);
+                        if (!fn->is_naked) {
+                            if (ins->src1.kind != OP_NONE) {
+                                emit_load(code, fn, &ins->src1, str_ro_offs, X64_RAX);
+                            } else {
+                                x64_xor_rr32(code, X64_RAX, X64_RAX);
+                            }
+                            x64_jmp_lbl(code, lbl_ret);
                         }
-                        x64_jmp_lbl(code, lbl_ret);
                         break;
 
                     case IR_PHI:
@@ -1345,18 +1659,21 @@ static bool emit_ir_module_code(const IRModule *mod, X64Buf *code, const uint32_
             }
         }
 
+        free(sa_rbp_offs);
         free(pending_args);
         free(bb_labels);
 
         x64_bind_label(code, lbl_ret);
-        for (int c = 4; c >= 0; c--) {
-            if (plan.used_callee[c]) {
-                x64_mov_rbp_load(code, callee_regs[c], plan.callee_save_off[c]);
+        if (!fn->is_naked) {
+            for (int c = 4; c >= 0; c--) {
+                if (plan.used_callee[c]) {
+                    x64_mov_rbp_load(code, callee_regs[c], plan.callee_save_off[c]);
+                }
             }
+            x64_leave(code);
+            x64_ret(code);
         }
         free(plan.vreg_reg);
-        x64_leave(code);
-        x64_ret(code);
         fn_end_offs[f] = code->len;
 
         if (export_start_offs && export_end_offs && fn->export_name && fn->export_name[0]) {
@@ -1379,6 +1696,63 @@ static uint32_t obj_get_or_add_undef_sym(ElfObj *obj, const char *name, uint8_t 
     int idx = elf_obj_find_sym(obj, name);
     if (idx >= 0) return (uint32_t)idx;
     return elf_obj_add_sym(obj, name, AK_STB_GLOBAL, type, AK_SHN_UNDEF, 0, 0);
+}
+
+static uint32_t obj_define_sym(ElfObj *obj, const char *name, uint8_t bind, uint8_t type,
+                               uint16_t sec_index, uint64_t value, uint64_t size) {
+    int idx = elf_obj_find_sym(obj, name);
+    if (idx > 0 && obj->syms[idx].sec_index == AK_SHN_UNDEF) {
+        obj->syms[idx].bind = bind;
+        obj->syms[idx].type = type;
+        obj->syms[idx].sec_index = sec_index;
+        obj->syms[idx].value = value;
+        obj->syms[idx].size = size;
+        return (uint32_t)idx;
+    }
+    return elf_obj_add_sym(obj, name, bind, type, sec_index, value, size);
+}
+
+static bool emit_x64_fixups_for_sec(ElfObj *obj, uint16_t sec_idx, X64Buf *code,
+                                    uint32_t sym_ro, uint32_t sym_bss, DiagList *diags) {
+    for (size_t i = 0; i < code->fixup_count; i++) {
+        const X64Fixup *fx = &code->fixups[i];
+        switch (fx->kind) {
+            case X64_FIXUP_LABEL_REL32:
+                break;
+            case X64_FIXUP_RODATA_REL32:
+                if (sym_ro == 0) {
+                    diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0, "Internal error: missing .rodata section");
+                    return false;
+                }
+                elf_obj_add_rela(obj, sec_idx, fx->patch_offset, sym_ro,
+                                 AK_R_X86_64_PC32, (int64_t)fx->target - 4);
+                break;
+            case X64_FIXUP_DATA_REL32:
+                if (sym_bss == 0) {
+                    diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0, "Internal error: missing .bss section");
+                    return false;
+                }
+                elf_obj_add_rela(obj, sec_idx, fx->patch_offset, sym_bss,
+                                 AK_R_X86_64_PC32, (int64_t)fx->target - 4);
+                break;
+            case X64_FIXUP_EXT_PLT32: {
+                uint32_t s = obj_get_or_add_undef_sym(obj, fx->sym_name, AK_STT_FUNC);
+                elf_obj_add_rela(obj, sec_idx, fx->patch_offset, s, AK_R_X86_64_PLT32, -4);
+                break;
+            }
+            case X64_FIXUP_EXT_PC32: {
+                uint32_t s = obj_get_or_add_undef_sym(obj, fx->sym_name, AK_STT_NOTYPE);
+                elf_obj_add_rela(obj, sec_idx, fx->patch_offset, s, AK_R_X86_64_PC32, -4);
+                break;
+            }
+            case X64_FIXUP_EXT_GOTPCREL: {
+                uint32_t s = obj_get_or_add_undef_sym(obj, fx->sym_name, AK_STT_FUNC);
+                elf_obj_add_rela(obj, sec_idx, fx->patch_offset, s, AK_R_X86_64_GOTPCREL, -4);
+                break;
+            }
+        }
+    }
+    return true;
 }
 
 static bool finalize_x64buf_to_elfobj(ElfObj *obj, X64Buf *code, const RodataBuf *ro,
@@ -1409,59 +1783,108 @@ static bool finalize_x64buf_to_elfobj(ElfObj *obj, X64Buf *code, const RodataBuf
         sym_bss = elf_obj_add_sym(obj, ".bss", AK_STB_LOCAL, AK_STT_SECTION, sec_bss, 0, 0);
     }
 
-    for (size_t i = 0; i < code->fixup_count; i++) {
-        const X64Fixup *fx = &code->fixups[i];
-        switch (fx->kind) {
-            case X64_FIXUP_LABEL_REL32:
-                break;
-            case X64_FIXUP_RODATA_REL32:
-                if (sec_ro == 0) {
-                    diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0, "Internal error: missing .rodata section");
-                    return false;
-                }
-                elf_obj_add_rela(obj, sec_text, fx->patch_offset, sym_ro,
-                                 AK_R_X86_64_PC32, (int64_t)fx->target - 4);
-                break;
-            case X64_FIXUP_DATA_REL32:
-                if (sec_bss == 0) {
-                    diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0, "Internal error: missing .bss section");
-                    return false;
-                }
-                elf_obj_add_rela(obj, sec_text, fx->patch_offset, sym_bss,
-                                 AK_R_X86_64_PC32, (int64_t)fx->target - 4);
-                break;
-            case X64_FIXUP_EXT_PLT32: {
-                uint32_t s = obj_get_or_add_undef_sym(obj, fx->sym_name, AK_STT_FUNC);
-                elf_obj_add_rela(obj, sec_text, fx->patch_offset, s, AK_R_X86_64_PLT32, -4);
-                break;
-            }
-            case X64_FIXUP_EXT_PC32: {
-                uint32_t s = obj_get_or_add_undef_sym(obj, fx->sym_name, AK_STT_NOTYPE);
-                elf_obj_add_rela(obj, sec_text, fx->patch_offset, s, AK_R_X86_64_PC32, -4);
-                break;
-            }
-            case X64_FIXUP_EXT_GOTPCREL: {
-                uint32_t s = obj_get_or_add_undef_sym(obj, fx->sym_name, AK_STT_FUNC);
-                elf_obj_add_rela(obj, sec_text, fx->patch_offset, s, AK_R_X86_64_GOTPCREL, -4);
-                break;
-            }
-        }
-    }
-
+    if (!emit_x64_fixups_for_sec(obj, sec_text, code, sym_ro, sym_bss, diags)) return false;
     if (out_sec_text) *out_sec_text = sec_text;
     return true;
 }
 
+static size_t find_or_add_code_sec(CodeSecBuf **secs, size_t *cnt, size_t *cap, const char *name) {
+    const char *eff = (name && name[0]) ? name : ".text";
+    for (size_t i = 0; i < *cnt; i++) {
+        if (strcmp((*secs)[i].name, eff) == 0) return i;
+    }
+    if (*cnt == *cap) {
+        *cap = (*cap == 0) ? 4 : (*cap * 2);
+        *secs = (CodeSecBuf *)ak_realloc(*secs, *cap * sizeof(CodeSecBuf));
+    }
+    size_t idx = (*cnt)++;
+    (*secs)[idx].name = ak_strdup(eff);
+    x64_buf_init(&(*secs)[idx].buf);
+    (*secs)[idx].max_align = 16;
+    (*secs)[idx].elf_sec_idx = 0;
+    return idx;
+}
+
+typedef struct {
+    char *name;
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+    uint64_t max_align;
+    bool all_nobits;
+    bool is_ro;
+    uint16_t elf_sec_idx;
+} DataSecBuf;
+
+static size_t find_or_add_data_sec(DataSecBuf **secs, size_t *cnt, size_t *cap, const char *name) {
+    for (size_t i = 0; i < *cnt; i++) {
+        if (strcmp((*secs)[i].name, name) == 0) return i;
+    }
+    if (*cnt == *cap) {
+        *cap = (*cap == 0) ? 4 : (*cap * 2);
+        *secs = (DataSecBuf *)ak_realloc(*secs, *cap * sizeof(DataSecBuf));
+    }
+    size_t idx = (*cnt)++;
+    memset(&(*secs)[idx], 0, sizeof(DataSecBuf));
+    (*secs)[idx].name = ak_strdup(name);
+    (*secs)[idx].max_align = 8;
+    (*secs)[idx].all_nobits = (strcmp(name, ".bss") == 0 || strncmp(name, ".bss.", 5) == 0);
+    (*secs)[idx].is_ro = (strncmp(name, ".rodata", 7) == 0);
+    return idx;
+}
+
+static size_t data_sec_append(DataSecBuf *ds, const uint8_t *bytes, size_t sz, uint64_t align) {
+    if (align < 1) align = 1;
+    if (align > ds->max_align) ds->max_align = align;
+    size_t rem = ds->len % align;
+    size_t off = rem == 0 ? ds->len : ds->len + (align - rem);
+    size_t need = off + (sz > 0 ? sz : 1);
+    if (!ds->all_nobits) {
+        if (need > ds->cap) {
+            size_t nc = ds->cap == 0 ? 64 : ds->cap * 2;
+            while (nc < need) nc *= 2;
+            ds->buf = (uint8_t *)ak_realloc(ds->buf, nc);
+            ds->cap = nc;
+        }
+        if (off > ds->len) memset(ds->buf + ds->len, 0, off - ds->len);
+        if (bytes && sz > 0) memcpy(ds->buf + off, bytes, sz);
+        else if (sz > 0) memset(ds->buf + off, 0, sz);
+        if (sz == 0) memset(ds->buf + off, 0, 1);
+    }
+    ds->len = off + sz;
+    return off;
+}
+
+static uint32_t rodata_add_aligned(RodataBuf *ro, const uint8_t *bytes, size_t sz, uint64_t align) {
+    if (align < 1) align = 1;
+    size_t rem = ro->len % align;
+    size_t off = rem == 0 ? ro->len : ro->len + (align - rem);
+    size_t need = off + (sz > 0 ? sz : 1);
+    if (need > ro->cap) {
+        size_t nc = ro->cap == 0 ? 256 : ro->cap * 2;
+        while (nc < need) nc *= 2;
+        ro->buf = (uint8_t *)ak_realloc(ro->buf, nc);
+        ro->cap = nc;
+    }
+    if (off > ro->len) memset(ro->buf + ro->len, 0, off - ro->len);
+    if (bytes && sz > 0) memcpy(ro->buf + off, bytes, sz);
+    else if (sz > 0) memset(ro->buf + off, 0, sz);
+    ro->len = off + sz;
+    return (uint32_t)off;
+}
+
 static bool codegen_elf64_build_module_obj_ex(const IRModule *mod, ElfObj *out_obj,
-                                              bool freestanding,
+                                              bool freestanding, bool bare_metal,
                                               RawDbgLine **out_raw_lines, size_t *out_raw_line_count,
                                               Elf64DbgVar **out_dbg_vars, size_t *out_dbg_var_count,
                                               DiagList *diags) {
     if (!mod || !out_obj) return false;
     elf_obj_init(out_obj, "aksum_module");
 
-    X64Buf code;
-    x64_buf_init(&code);
+    CodeSecBuf *code_secs = NULL;
+    size_t code_sec_count = 0, code_sec_cap = 0;
+    find_or_add_code_sec(&code_secs, &code_sec_count, &code_sec_cap, ".text");
+
     RodataBuf ro = {0};
 
     uint32_t *str_ro_offs = mod->string_count > 0
@@ -1471,47 +1894,61 @@ static bool codegen_elf64_build_module_obj_ex(const IRModule *mod, ElfObj *out_o
         str_ro_offs[i] = rodata_add_cstr(&ro, mod->strings[i]);
     }
 
+    size_t *fn_sec_idx = mod->function_count > 0
+                             ? (size_t *)ak_calloc(mod->function_count, sizeof(size_t))
+                             : NULL;
     uint32_t *fn_labels = mod->function_count > 0
                               ? (uint32_t *)ak_malloc(mod->function_count * sizeof(uint32_t))
                               : NULL;
     uint32_t entry_fn_lbl = UINT32_MAX;
+    size_t entry_fn_sec = 0;
     bool has_user_start = false;
     for (size_t f = 0; f < mod->function_count; f++) {
-        fn_labels[f] = x64_new_label(&code);
-        if (strcmp(mod->functions[f].asm_name, "aksum_entry") == 0) {
+        const IRFunction *fn = &mod->functions[f];
+        size_t sidx = find_or_add_code_sec(&code_secs, &code_sec_count, &code_sec_cap, fn->section_name);
+        fn_sec_idx[f] = sidx;
+        fn_labels[f] = x64_new_label(&code_secs[sidx].buf);
+        if (strcmp(fn->asm_name, "aksum_entry") == 0) {
             entry_fn_lbl = fn_labels[f];
+            entry_fn_sec = sidx;
         }
-        if (strcmp(mod->functions[f].name, "_start") == 0) {
+        if (strcmp(fn->name, "_start") == 0 || strcmp(fn->asm_name, "_start") == 0) {
             has_user_start = true;
         }
     }
 
     uint32_t local_syscall6_lbl = UINT32_MAX;
-    if (freestanding) {
-        local_syscall6_lbl = x64_new_label(&code);
-        x64_bind_label(&code, local_syscall6_lbl);
-        x64_mov_rr(&code, X64_RAX, X64_RDI);
-        x64_mov_rr(&code, X64_RDI, X64_RSI);
-        x64_mov_rr(&code, X64_RSI, X64_RDX);
-        x64_mov_rr(&code, X64_RDX, X64_RCX);
-        x64_mov_rr(&code, X64_R10, X64_R8);
-        x64_mov_rr(&code, X64_R8, X64_R9);
-        x64_mov_mem_load(&code, X64_R9, X64_RSP, 8);
-        x64_syscall(&code);
-        x64_ret(&code);
+    size_t local_syscall6_off = 0, local_syscall6_end = 0;
+    if (freestanding && !bare_metal) {
+        X64Buf *tbuf = &code_secs[0].buf;
+        local_syscall6_lbl = x64_new_label(tbuf);
+        local_syscall6_off = tbuf->len;
+        x64_bind_label(tbuf, local_syscall6_lbl);
+        x64_mov_rr(tbuf, X64_RAX, X64_RDI);
+        x64_mov_rr(tbuf, X64_RDI, X64_RSI);
+        x64_mov_rr(tbuf, X64_RSI, X64_RDX);
+        x64_mov_rr(tbuf, X64_RDX, X64_RCX);
+        x64_mov_rr(tbuf, X64_R10, X64_R8);
+        x64_mov_rr(tbuf, X64_R8, X64_R9);
+        x64_mov_mem_load(tbuf, X64_R9, X64_RSP, 8);
+        x64_syscall(tbuf);
+        x64_ret(tbuf);
+        local_syscall6_end = tbuf->len;
     }
 
     size_t fs_start_off = 0, fs_start_end = 0;
-    bool emit_fs_start = (freestanding && !has_user_start && entry_fn_lbl != UINT32_MAX);
+    bool emit_fs_start = (freestanding && !bare_metal && !has_user_start &&
+                          entry_fn_lbl != UINT32_MAX && entry_fn_sec == 0);
     if (emit_fs_start) {
-        fs_start_off = code.len;
-        x64_xor_rr32(&code, X64_RBP, X64_RBP);
-        x64_and_ri32(&code, X64_RSP, -16);
-        x64_call_lbl(&code, entry_fn_lbl);
-        x64_mov_rr(&code, X64_RDI, X64_RAX);
-        x64_mov_imm32(&code, X64_RAX, 231); /* sys_exit_group */
-        x64_syscall(&code);
-        fs_start_end = code.len;
+        X64Buf *tbuf = &code_secs[0].buf;
+        fs_start_off = tbuf->len;
+        x64_xor_rr32(tbuf, X64_RBP, X64_RBP);
+        x64_and_ri32(tbuf, X64_RSP, -16);
+        x64_call_lbl(tbuf, entry_fn_lbl);
+        x64_mov_rr(tbuf, X64_RDI, X64_RAX);
+        x64_mov_imm32(tbuf, X64_RAX, 231); /* sys_exit_group */
+        x64_syscall(tbuf);
+        fs_start_end = tbuf->len;
     }
 
     size_t *fn_start_offs = mod->function_count > 0 ? (size_t *)ak_calloc(mod->function_count, sizeof(size_t)) : NULL;
@@ -1519,36 +1956,173 @@ static bool codegen_elf64_build_module_obj_ex(const IRModule *mod, ElfObj *out_o
     size_t *exp_start_offs = mod->function_count > 0 ? (size_t *)ak_calloc(mod->function_count, sizeof(size_t)) : NULL;
     size_t *exp_end_offs = mod->function_count > 0 ? (size_t *)ak_calloc(mod->function_count, sizeof(size_t)) : NULL;
 
-    bool ok = emit_ir_module_code(mod, &code, str_ro_offs, NULL, freestanding, local_syscall6_lbl,
-                                  fn_labels, fn_start_offs, fn_end_offs, exp_start_offs, exp_end_offs,
-                                  out_raw_lines, out_raw_line_count,
+    bool ok = emit_ir_module_code(mod, code_secs, fn_sec_idx, str_ro_offs, NULL, freestanding, bare_metal,
+                                  local_syscall6_lbl, fn_labels, fn_start_offs, fn_end_offs,
+                                  exp_start_offs, exp_end_offs, out_raw_lines, out_raw_line_count,
                                   out_dbg_vars, out_dbg_var_count, diags);
-    uint16_t sec_text = 0;
-    if (ok) {
-        ok = finalize_x64buf_to_elfobj(out_obj, &code, &ro, mod->global_count * 8u, &sec_text, diags);
+
+    DataSecBuf *data_secs = NULL;
+    size_t data_sec_count = 0, data_sec_cap = 0;
+    typedef struct {
+        bool in_ro;
+        bool in_bss;
+        size_t dsec_idx;
+        size_t offset;
+        uint16_t elf_sec;
+    } GlobalPlace;
+    GlobalPlace *gplace = mod->global_count > 0
+                              ? (GlobalPlace *)ak_calloc(mod->global_count, sizeof(GlobalPlace))
+                              : NULL;
+
+    size_t legacy_bss_count = 0;
+    for (size_t g = 0; g < mod->global_count; g++) {
+        if (!mod->globals[g].is_static_data) legacy_bss_count = g + 1;
+    }
+    size_t bss_size = legacy_bss_count * 8u;
+
+    for (size_t g = 0; g < mod->global_count; g++) {
+        const IRGlobal *gv = &mod->globals[g];
+        if (!gv->is_static_data) continue;
+        size_t sz = gv->byte_size > 0 ? gv->byte_size : 8u;
+        size_t copy_sz = gv->byte_size;
+        uint64_t al = gv->align_bytes > 0 ? gv->align_bytes : 8ULL;
+        const char *sname = gv->section_name;
+        if (!sname || !sname[0]) {
+            if (gv->init_bytes) sname = gv->is_const ? ".rodata" : ".data";
+            else sname = ".bss";
+        }
+        if (strcmp(sname, ".rodata") == 0) {
+            gplace[g].in_ro = true;
+            gplace[g].offset = rodata_add_aligned(&ro, gv->init_bytes, gv->init_bytes ? copy_sz : sz, al);
+        } else if (strcmp(sname, ".bss") == 0 && !gv->init_bytes) {
+            gplace[g].in_bss = true;
+            size_t rem = bss_size % al;
+            if (rem != 0) bss_size += (al - rem);
+            gplace[g].offset = bss_size;
+            bss_size += sz;
+        } else {
+            size_t di = find_or_add_data_sec(&data_secs, &data_sec_count, &data_sec_cap, sname);
+            if (gv->init_bytes) data_secs[di].all_nobits = false;
+            gplace[g].dsec_idx = di;
+            gplace[g].offset = data_sec_append(&data_secs[di], gv->init_bytes, gv->init_bytes ? copy_sz : sz, al);
+        }
     }
 
     if (ok) {
+        for (size_t c = 0; c < code_sec_count; c++) {
+            if (!x64_patch_local_labels(&code_secs[c].buf)) {
+                diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0,
+                         "Failed to resolve local x86-64 branch labels in '%s'", code_secs[c].name);
+                ok = false;
+                break;
+            }
+            code_secs[c].elf_sec_idx = elf_obj_add_section(out_obj, code_secs[c].name, AK_SHT_PROGBITS,
+                                                           AK_SHF_ALLOC | AK_SHF_EXECINSTR,
+                                                           code_secs[c].max_align,
+                                                           code_secs[c].buf.code, code_secs[c].buf.len);
+        }
+    }
+
+    uint16_t sec_ro = 0;
+    uint32_t sym_ro = 0;
+    if (ok && ro.len > 0) {
+        sec_ro = elf_obj_add_section(out_obj, ".rodata", AK_SHT_PROGBITS,
+                                     AK_SHF_ALLOC, 16, ro.buf, ro.len);
+        sym_ro = elf_obj_add_sym(out_obj, ".rodata", AK_STB_LOCAL, AK_STT_SECTION, sec_ro, 0, 0);
+    }
+
+    uint16_t sec_bss = 0;
+    uint32_t sym_bss = 0;
+    if (ok && bss_size > 0) {
+        sec_bss = elf_obj_add_section(out_obj, ".bss", AK_SHT_NOBITS,
+                                      AK_SHF_ALLOC | AK_SHF_WRITE, 16, NULL, bss_size);
+        sym_bss = elf_obj_add_sym(out_obj, ".bss", AK_STB_LOCAL, AK_STT_SECTION, sec_bss, 0, 0);
+    }
+
+    if (ok) {
+        for (size_t di = 0; di < data_sec_count; di++) {
+            DataSecBuf *ds = &data_secs[di];
+            uint32_t stype = ds->all_nobits ? AK_SHT_NOBITS : AK_SHT_PROGBITS;
+            uint64_t sflags = ds->is_ro ? AK_SHF_ALLOC : (AK_SHF_ALLOC | AK_SHF_WRITE);
+            ds->elf_sec_idx = elf_obj_add_section(out_obj, ds->name, stype, sflags, ds->max_align,
+                                                  ds->all_nobits ? NULL : ds->buf, ds->len);
+        }
+
         if (emit_fs_start) {
-            elf_obj_add_sym(out_obj, "_start", AK_STB_GLOBAL, AK_STT_FUNC,
-                            sec_text, fs_start_off, fs_start_end - fs_start_off);
+            obj_define_sym(out_obj, "_start", AK_STB_GLOBAL, AK_STT_FUNC,
+                           code_secs[0].elf_sec_idx, fs_start_off, fs_start_end - fs_start_off);
+        }
+        if (local_syscall6_lbl != UINT32_MAX && local_syscall6_end > local_syscall6_off) {
+            obj_define_sym(out_obj, "__ak_local_syscall6", AK_STB_LOCAL, AK_STT_FUNC,
+                           code_secs[0].elf_sec_idx, local_syscall6_off,
+                           local_syscall6_end - local_syscall6_off);
         }
         for (size_t f = 0; f < mod->function_count; f++) {
             const IRFunction *fn = &mod->functions[f];
-            elf_obj_add_sym(out_obj, fn->asm_name, AK_STB_GLOBAL, AK_STT_FUNC,
-                            sec_text, fn_start_offs[f], fn_end_offs[f] - fn_start_offs[f]);
-            if (strcmp(fn->name, "_start") == 0) {
-                elf_obj_add_sym(out_obj, "_start", AK_STB_GLOBAL, AK_STT_FUNC,
-                                sec_text, fn_start_offs[f], fn_end_offs[f] - fn_start_offs[f]);
+            uint16_t fsec = code_secs[fn_sec_idx[f]].elf_sec_idx;
+            obj_define_sym(out_obj, fn->asm_name, AK_STB_GLOBAL, AK_STT_FUNC,
+                           fsec, fn_start_offs[f], fn_end_offs[f] - fn_start_offs[f]);
+            if (strcmp(fn->name, "_start") == 0 && strcmp(fn->asm_name, "_start") != 0) {
+                obj_define_sym(out_obj, "_start", AK_STB_GLOBAL, AK_STT_FUNC,
+                               fsec, fn_start_offs[f], fn_end_offs[f] - fn_start_offs[f]);
             }
             if (fn->export_name && fn->export_name[0] &&
                 strcmp(fn->export_name, fn->asm_name) != 0) {
-                elf_obj_add_sym(out_obj, fn->export_name, AK_STB_GLOBAL, AK_STT_FUNC,
-                                sec_text, exp_start_offs[f], exp_end_offs[f] - exp_start_offs[f]);
+                obj_define_sym(out_obj, fn->export_name, AK_STB_GLOBAL, AK_STT_FUNC,
+                               fsec, exp_start_offs[f], exp_end_offs[f] - exp_start_offs[f]);
+            }
+        }
+        for (size_t g = 0; g < mod->global_count; g++) {
+            const IRGlobal *gv = &mod->globals[g];
+            if (!gv->is_static_data || !gv->asm_name) continue;
+            uint16_t gsec = gplace[g].in_ro ? sec_ro :
+                            (gplace[g].in_bss ? sec_bss : data_secs[gplace[g].dsec_idx].elf_sec_idx);
+            gplace[g].elf_sec = gsec;
+            obj_define_sym(out_obj, gv->asm_name, AK_STB_GLOBAL, AK_STT_OBJECT,
+                           gsec, gplace[g].offset, gv->byte_size);
+        }
+
+        for (size_t c = 0; c < code_sec_count && ok; c++) {
+            ok = emit_x64_fixups_for_sec(out_obj, code_secs[c].elf_sec_idx, &code_secs[c].buf,
+                                         sym_ro, sym_bss, diags);
+        }
+        for (size_t g = 0; g < mod->global_count && ok; g++) {
+            const IRGlobal *gv = &mod->globals[g];
+            if (!gv->is_static_data || gv->reloc_count == 0) continue;
+            for (size_t ri = 0; ri < gv->reloc_count; ri++) {
+                const IRGlobalReloc *rel = &gv->relocs[ri];
+                if (!rel->sym_name) continue;
+                if (strncmp(rel->sym_name, "__ak_str_", 9) == 0) {
+                    size_t sid = (size_t)strtoul(rel->sym_name + 9, NULL, 10);
+                    if (sid >= mod->string_count || sym_ro == 0) {
+                        diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0,
+                                 "Invalid string literal relocation '%s' in static global", rel->sym_name);
+                        ok = false;
+                        break;
+                    }
+                    elf_obj_add_rela(out_obj, gplace[g].elf_sec, gplace[g].offset + rel->byte_offset,
+                                     sym_ro, AK_R_X86_64_64, (int64_t)str_ro_offs[sid] + rel->addend);
+                } else {
+                    uint32_t tsym = obj_get_or_add_undef_sym(out_obj, rel->sym_name, AK_STT_NOTYPE);
+                    elf_obj_add_rela(out_obj, gplace[g].elf_sec, gplace[g].offset + rel->byte_offset,
+                                     tsym, AK_R_X86_64_64, rel->addend);
+                }
             }
         }
     }
 
+    for (size_t c = 0; c < code_sec_count; c++) {
+        free(code_secs[c].name);
+        x64_buf_free(&code_secs[c].buf);
+    }
+    free(code_secs);
+    for (size_t di = 0; di < data_sec_count; di++) {
+        free(data_secs[di].name);
+        free(data_secs[di].buf);
+    }
+    free(data_secs);
+    free(gplace);
+    free(fn_sec_idx);
     free(fn_start_offs);
     free(fn_end_offs);
     free(exp_start_offs);
@@ -1556,7 +2130,6 @@ static bool codegen_elf64_build_module_obj_ex(const IRModule *mod, ElfObj *out_o
     free(fn_labels);
     free(str_ro_offs);
     rodata_free(&ro);
-    x64_buf_free(&code);
     if (!ok) {
         elf_obj_free(out_obj);
         if (out_raw_lines) { free(*out_raw_lines); *out_raw_lines = NULL; }
@@ -1569,7 +2142,13 @@ static bool codegen_elf64_build_module_obj_ex(const IRModule *mod, ElfObj *out_o
 
 bool codegen_elf64_build_module_obj(const IRModule *mod, ElfObj *out_obj,
                                     bool freestanding, DiagList *diags) {
-    return codegen_elf64_build_module_obj_ex(mod, out_obj, freestanding,
+    return codegen_elf64_build_module_obj_ex(mod, out_obj, freestanding, false,
+                                             NULL, NULL, NULL, NULL, diags);
+}
+
+bool codegen_elf64_build_module_obj_with_opts(const IRModule *mod, ElfObj *out_obj,
+                                              bool freestanding, bool bare_metal, DiagList *diags) {
+    return codegen_elf64_build_module_obj_ex(mod, out_obj, freestanding, bare_metal,
                                              NULL, NULL, NULL, NULL, diags);
 }
 
@@ -1629,8 +2208,11 @@ static bool obj_defines_sym(const ElfObj *obj, const char *name) {
 }
 
 static bool codegen_build_direct_static_exe(const IRModule *mod, const char *exe_path, DiagList *diags) {
-    X64Buf code;
-    x64_buf_init(&code);
+    CodeSecBuf cs = {0};
+    cs.name = (char *)(uintptr_t)".text";
+    x64_buf_init(&cs.buf);
+    cs.max_align = 16;
+    X64Buf *code_ptr = &cs.buf;
     RodataBuf ro = {0};
 
     uint32_t *str_ro_offs = mod->string_count > 0
@@ -1646,7 +2228,7 @@ static bool codegen_build_direct_static_exe(const IRModule *mod, const char *exe
     uint32_t entry_fn_lbl = UINT32_MAX;
     bool has_entry = false;
     for (size_t f = 0; f < mod->function_count; f++) {
-        fn_labels[f] = x64_new_label(&code);
+        fn_labels[f] = x64_new_label(code_ptr);
         if (strcmp(mod->functions[f].asm_name, "aksum_entry") == 0) {
             entry_fn_lbl = fn_labels[f];
             has_entry = true;
@@ -1654,7 +2236,7 @@ static bool codegen_build_direct_static_exe(const IRModule *mod, const char *exe
     }
 
     RTLabels rt;
-    rt_x86_64_emit(&code, &ro, &rt, entry_fn_lbl, has_entry);
+    rt_x86_64_emit(code_ptr, &ro, &rt, entry_fn_lbl, has_entry);
 
     size_t *fn_start_offs = mod->function_count > 0 ? (size_t *)ak_calloc(mod->function_count, sizeof(size_t)) : NULL;
     size_t *fn_end_offs = mod->function_count > 0 ? (size_t *)ak_calloc(mod->function_count, sizeof(size_t)) : NULL;
@@ -1663,9 +2245,10 @@ static bool codegen_build_direct_static_exe(const IRModule *mod, const char *exe
     Elf64DbgVar *dbg_vars = NULL;
     size_t dbg_var_count = 0;
 
-    bool ok = emit_ir_module_code(mod, &code, str_ro_offs, &rt, false, UINT32_MAX,
+    bool ok = emit_ir_module_code(mod, &cs, NULL, str_ro_offs, &rt, false, false, UINT32_MAX,
                                   fn_labels, fn_start_offs, fn_end_offs, NULL, NULL,
                                   &raw_lines, &raw_line_count, &dbg_vars, &dbg_var_count, diags);
+    X64Buf code = cs.buf;
     if (!ok) goto cleanup;
 
     uint64_t text_vaddr = 0, rodata_vaddr = 0, data_vaddr = 0;
@@ -1738,6 +2321,29 @@ cleanup:
     return ok;
 }
 
+static bool mod_needs_general_elf_path(const IRModule *mod) {
+    if (!mod) return false;
+    for (size_t f = 0; f < mod->function_count; f++) {
+        const IRFunction *fn = &mod->functions[f];
+        if (fn->is_entry || fn->is_naked || fn->section_name || fn->align_bytes > 16) {
+            return true;
+        }
+        for (size_t b = 0; b < fn->block_count; b++) {
+            for (size_t k = 0; k < fn->blocks[b].inst_count; k++) {
+                IROpcode op = fn->blocks[b].insts[k].opcode;
+                if (op == IR_STACK_ALLOC || op == IR_GLOBAL_ADDR ||
+                    op == IR_VLOAD || op == IR_VSTORE || op == IR_HW_OP) {
+                    return true;
+                }
+            }
+        }
+    }
+    for (size_t g = 0; g < mod->global_count; g++) {
+        if (mod->globals[g].is_static_data) return true;
+    }
+    return false;
+}
+
 bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
                                    const CodegenBuildOpts *opts, DiagList *diags) {
     if (!mod || !out_path) {
@@ -1749,8 +2355,10 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
     if (!opts) opts = &dflt;
 
     if (!opts->emit_obj && !opts->emit_shared && !opts->emit_static_lib &&
-        !opts->freestanding && opts->extra_input_count == 0 &&
-        opts->shared_lib_count == 0 && mod->extern_fn_count == 0) {
+        !opts->freestanding && !opts->bare_metal && opts->extra_input_count == 0 &&
+        opts->shared_lib_count == 0 && mod->extern_fn_count == 0 &&
+        !opts->linker_script && !opts->entry_symbol && opts->stack_size == 0 &&
+        !mod_needs_general_elf_path(mod)) {
         return codegen_build_direct_static_exe(mod, out_path, diags);
     }
 
@@ -1759,7 +2367,8 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
     size_t raw_line_count = 0;
     Elf64DbgVar *dbg_vars = NULL;
     size_t dbg_var_count = 0;
-    if (!codegen_elf64_build_module_obj_ex(mod, &mod_obj, opts->freestanding,
+    bool eff_freestanding = opts->freestanding || opts->bare_metal;
+    if (!codegen_elf64_build_module_obj_ex(mod, &mod_obj, eff_freestanding, opts->bare_metal,
                                            &raw_lines, &raw_line_count,
                                            &dbg_vars, &dbg_var_count, diags)) {
         return false;
@@ -1798,7 +2407,7 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
 
     bool need_rt = false;
     bool include_start = false;
-    if (!opts->freestanding) {
+    if (!eff_freestanding) {
         if (opts->emit_shared) {
             need_rt = obj_has_undef_prefix(&mod_obj, "aksum_rt_");
             include_start = false;
@@ -1806,7 +2415,7 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
             include_start = !obj_defines_sym(&mod_obj, "_start");
             need_rt = include_start || obj_has_undef_prefix(&mod_obj, "aksum_rt_");
         }
-    } else {
+    } else if (!opts->bare_metal) {
         need_rt = obj_has_undef_prefix(&mod_obj, "aksum_rt_");
         include_start = false;
     }
@@ -1833,7 +2442,7 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
     const char *const *libs = opts->shared_libs;
     size_t lib_cnt = opts->shared_lib_count;
     bool auto_dyn_c = (mod->extern_fn_count > 0 && opts->extra_input_count == 0 &&
-                       opts->shared_lib_count == 0 && !opts->freestanding);
+                       opts->shared_lib_count == 0 && !eff_freestanding);
     bool use_dynamic = (opts->shared_lib_count > 0 || auto_dyn_c);
     if (auto_dyn_c) {
         auto_libs[auto_lib_cnt++] = "c";
@@ -1858,6 +2467,17 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
         fn_names[f] = mod->functions[f].asm_name;
     }
 
+    const char *entry_sym = (opts->entry_symbol && opts->entry_symbol[0]) ? opts->entry_symbol : NULL;
+    if (!entry_sym) {
+        for (size_t f = 0; f < mod->function_count; f++) {
+            if (mod->functions[f].is_entry && mod->functions[f].asm_name) {
+                entry_sym = mod->functions[f].asm_name;
+                break;
+            }
+        }
+    }
+    if (!entry_sym) entry_sym = "_start";
+
     LinkConfig lcfg = {0};
     lcfg.mem_objs = mem_objs;
     lcfg.mem_obj_count = mem_cnt;
@@ -1868,7 +2488,9 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
     lcfg.lib_dirs = opts->lib_dirs;
     lcfg.lib_dir_count = opts->lib_dir_count;
     lcfg.output_path = out_path;
-    lcfg.entry_symbol = "_start";
+    lcfg.entry_symbol = entry_sym;
+    lcfg.linker_script = opts->linker_script;
+    lcfg.stack_size = opts->stack_size;
     lcfg.soname = opts->soname;
     lcfg.kind = opts->emit_shared ? LINK_SHARED_LIB
                 : (use_dynamic ? LINK_EXEC_DYNAMIC : LINK_EXEC_STATIC);

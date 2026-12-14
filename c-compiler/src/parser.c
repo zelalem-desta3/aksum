@@ -231,6 +231,22 @@ static TypeDesc *parse_type_desc(Parser *p) {
         }
         return fn;
     }
+    if (is_tok_ident(peek(p), "asm", NULL) && peek_n(p, 1)->type == TOKEN_LPAREN) {
+        const Token *at = advance_tok(p);
+        advance_tok(p); /* ( */
+        ASTNode *n = ast_new(AST_ASM, at->line, at->column);
+        if (match_tok(p, TOKEN_STRING)) {
+            const Token *s = previous(p);
+            n->as.inline_asm.code = ak_strdup(s->string_value ? s->string_value : "");
+        } else {
+            const Token *bad = peek(p);
+            diag_add(p->diags, DIAG_ERROR, STAGE_PARSER, bad->line, bad->column,
+                     "Expected string literal inside asm(\"...\")");
+            n->as.inline_asm.code = ak_strdup("");
+        }
+        consume(p, TOKEN_RPAREN, "')' ተጠበቀ (Expected ')')");
+        return n;
+    }
     if (match_tok(p, TOKEN_IDENTIFIER)) {
         const Token *id = previous(p);
         TypeDesc *td = map_builtin_type_desc(p, id->lexeme);
@@ -1637,12 +1653,13 @@ static void parse_type_params_ex(Parser *p, char ***out_params, char ***out_boun
     consume_gt_in_type(p);
 }
 
-static ASTNode *parse_struct_decl(Parser *p, const Token *st, bool is_packed, bool is_repr_c) {
+static ASTNode *parse_struct_decl(Parser *p, const Token *st, bool is_packed, bool is_repr_c, uint64_t align_bytes) {
     const Token *name = consume(p, TOKEN_IDENTIFIER, "የመዋቅር ስም ተጠበቀ");
     ASTNode *n = ast_new(AST_STRUCT_DECL, st->line, st->column);
     n->as.struct_decl.name = ak_strdup(name ? name->lexeme : "_Anon");
     n->as.struct_decl.is_packed = is_packed;
     n->as.struct_decl.is_repr_c = is_repr_c;
+    n->as.struct_decl.align_bytes = align_bytes;
     parse_type_params_ex(p, &n->as.struct_decl.type_params, &n->as.struct_decl.type_bounds,
                          &n->as.struct_decl.type_param_count,
                          &n->as.struct_decl.lifetime_params, &n->as.struct_decl.lifetime_param_count);
@@ -1968,13 +1985,47 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
         }
 
         bool attr_packed = false, attr_repr_c = false, attr_inline = false;
+        bool attr_no_mangle = false, attr_entry = false, attr_naked = false;
+        uint64_t attr_align = 0;
         char *attr_export = NULL;
+        char *attr_section = NULL;
         while (match_tok(&p, TOKEN_AT)) {
             const Token *an = consume(&p, TOKEN_IDENTIFIER, "Attribute name expected after '@'");
             if (an) {
                 if (strcmp(an->lexeme, "packed") == 0) attr_packed = true;
                 else if (strcmp(an->lexeme, "inline") == 0) attr_inline = true;
-                else if (strcmp(an->lexeme, "repr") == 0 && match_tok(&p, TOKEN_LPAREN)) {
+                else if (strcmp(an->lexeme, "no_mangle") == 0) attr_no_mangle = true;
+                else if (strcmp(an->lexeme, "entry") == 0) { attr_entry = true; attr_no_mangle = true; }
+                else if (strcmp(an->lexeme, "naked") == 0) attr_naked = true;
+                else if (strcmp(an->lexeme, "section") == 0) {
+                    consume(&p, TOKEN_LPAREN, "'(' expected after @section");
+                    if (match_tok(&p, TOKEN_STRING)) {
+                        free(attr_section);
+                        attr_section = ak_strdup(previous(&p)->string_value ? previous(&p)->string_value : "");
+                    } else {
+                        const Token *bad = peek(&p);
+                        diag_add(p.diags, DIAG_ERROR, STAGE_PARSER, bad->line, bad->column,
+                                 "Expected string literal inside @section(\"...\")");
+                    }
+                    consume(&p, TOKEN_RPAREN, "')' expected after @section");
+                } else if (strcmp(an->lexeme, "align") == 0) {
+                    consume(&p, TOKEN_LPAREN, "'(' expected after @align");
+                    if (match_tok(&p, TOKEN_INTEGER)) {
+                        int64_t av = previous(&p)->int_value;
+                        if (av <= 0 || (av & (av - 1)) != 0) {
+                            const Token *pt = previous(&p);
+                            diag_add(p.diags, DIAG_ERROR, STAGE_PARSER, pt->line, pt->column,
+                                     "@align argument must be a positive power of two");
+                        } else {
+                            attr_align = (uint64_t)av;
+                        }
+                    } else {
+                        const Token *bad = peek(&p);
+                        diag_add(p.diags, DIAG_ERROR, STAGE_PARSER, bad->line, bad->column,
+                                 "Expected integer power of two inside @align(...)");
+                    }
+                    consume(&p, TOKEN_RPAREN, "')' expected after @align");
+                } else if (strcmp(an->lexeme, "repr") == 0 && match_tok(&p, TOKEN_LPAREN)) {
                     const Token *rk = consume(&p, TOKEN_IDENTIFIER, "Expected repr kind");
                     if (rk && strcmp(rk->lexeme, "C") == 0) attr_repr_c = true;
                     consume(&p, TOKEN_RPAREN, "')' expected");
@@ -2000,7 +2051,7 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
                  peek_n(&p, 1)->type == TOKEN_KW_ENUM || peek_n(&p, 1)->type == TOKEN_KW_VAR ||
                  peek_n(&p, 1)->type == TOKEN_KW_CONST || is_tok_ident(peek_n(&p, 1), "trait", "ባህሪ") ||
                  is_tok_ident(peek_n(&p, 1), "inline", "ውስጠ_መስመር") ||
-                 is_tok_ident(peek_n(&p, 1)->type == TOKEN_KW_FUNC ? peek_n(&p, 1) : peek_n(&p, 1), "unsafe", "ያልተጠበቀ") ||
+                 is_tok_ident(peek_n(&p, 1), "unsafe", "ያልተጠበቀ") ||
                  is_tok_ident(peek_n(&p, 1), "async", "ያልተመሳሰለ"))) {
                 if (match_ctx_kw(&p, "pub", "ይፋ")) mod_pub = true;
                 else if (match_ctx_kw(&p, "private", "ግል")) mod_priv = true;
@@ -2028,6 +2079,12 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
             fn->as.func.is_inline = mod_inline;
             fn->as.func.is_unsafe = mod_unsafe;
             fn->as.func.is_async = mod_async;
+            fn->as.func.is_no_mangle = attr_no_mangle;
+            fn->as.func.is_entry = attr_entry;
+            fn->as.func.is_naked = attr_naked;
+            fn->as.func.section_name = attr_section;
+            fn->as.func.align_bytes = attr_align;
+            attr_section = NULL;
             if (attr_export && attr_export[0] == '\0') {
                 free(attr_export);
                 attr_export = ak_strdup(fn->as.func.name);
@@ -2042,7 +2099,8 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
             prog->as.program.functions[prog->as.program.function_count++] = fn;
         } else if (match_tok(&p, TOKEN_KW_STRUCT)) {
             free(attr_export);
-            ASTNode *st = parse_struct_decl(&p, previous(&p), attr_packed, attr_repr_c);
+            free(attr_section);
+            ASTNode *st = parse_struct_decl(&p, previous(&p), attr_packed, attr_repr_c, attr_align);
             st->is_pub = mod_pub;
             st->is_private = mod_priv;
             if (prog->as.program.struct_count == scap) {
@@ -2053,6 +2111,7 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
             prog->as.program.structs[prog->as.program.struct_count++] = st;
         } else if (match_tok(&p, TOKEN_KW_ENUM)) {
             free(attr_export);
+            free(attr_section);
             ASTNode *en = parse_enum_decl(&p, previous(&p));
             en->is_pub = mod_pub;
             en->is_private = mod_priv;
@@ -2064,6 +2123,7 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
             prog->as.program.enums[prog->as.program.enum_count++] = en;
         } else if (match_ctx_kw(&p, "trait", "ባህሪ")) {
             free(attr_export);
+            free(attr_section);
             ASTNode *tr = parse_trait_decl(&p, previous(&p));
             tr->is_pub = mod_pub;
             tr->is_private = mod_priv;
@@ -2075,6 +2135,7 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
             prog->as.program.traits[prog->as.program.trait_count++] = tr;
         } else if (match_ctx_kw(&p, "impl", "ትግበራ")) {
             free(attr_export);
+            free(attr_section);
             ASTNode *im = parse_impl_block(&p, previous(&p));
             if (prog->as.program.impl_count == mcap) {
                 mcap = mcap == 0 ? 4 : mcap * 2;
@@ -2084,6 +2145,7 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
             prog->as.program.impls[prog->as.program.impl_count++] = im;
         } else if (match_ctx_kw(&p, "extern", "ውጭ")) {
             free(attr_export);
+            free(attr_section);
             if (match_tok(&p, TOKEN_STRING)) { /* e.g. "C" */ }
             if (match_tok(&p, TOKEN_LBRACE)) {
                 while (!check(&p, TOKEN_RBRACE) && !is_at_end(&p)) {
@@ -2113,6 +2175,7 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
             }
         } else if (match_tok(&p, TOKEN_KW_TYPE)) {
             free(attr_export);
+            free(attr_section);
             const Token *nm = consume(&p, TOKEN_IDENTIFIER, "የአይነት ስም ተጠበቀ");
             consume(&p, TOKEN_EQUAL, "'=' ተጠበቀ");
             char *sname = NULL;
@@ -2132,6 +2195,7 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
             consume_optional_semi(&p);
         } else if (match_tok(&p, TOKEN_KW_IMPORT)) {
             free(attr_export);
+            free(attr_section);
             if (match_tok(&p, TOKEN_STRING) || match_tok(&p, TOKEN_IDENTIFIER)) {
                 const Token *it = previous(&p);
                 if (prog->as.program.import_count == icap) {
@@ -2145,9 +2209,11 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
             consume_optional_semi(&p);
         } else if (match_tok(&p, TOKEN_SEMICOLON)) {
             free(attr_export);
+            free(attr_section);
             continue;
         } else if (check(&p, TOKEN_ERROR)) {
             free(attr_export);
+            free(attr_section);
             advance_tok(&p);
         } else {
             free(attr_export);
@@ -2156,6 +2222,12 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
                 if (stmt->kind == AST_VAR_DECL) {
                     stmt->is_pub = mod_pub;
                     stmt->is_private = mod_priv;
+                    stmt->as.var_decl.is_no_mangle = attr_no_mangle;
+                    stmt->as.var_decl.section_name = attr_section;
+                    stmt->as.var_decl.align_bytes = attr_align;
+                    attr_section = NULL;
+                } else {
+                    free(attr_section);
                 }
                 if (prog->as.program.stmt_count == stcap) {
                     stcap = stcap == 0 ? 4 : stcap * 2;
@@ -2163,6 +2235,8 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
                         prog->as.program.statements, stcap * sizeof(ASTNode *));
                 }
                 prog->as.program.statements[prog->as.program.stmt_count++] = stmt;
+            } else {
+                free(attr_section);
             }
         }
     }

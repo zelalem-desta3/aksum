@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "linker.h"
 #include "mem.h"
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -222,6 +223,1406 @@ static bool is_ar_file(const char *path) {
     return got == 8 && memcmp(hdr, "!<arch>\n", 8) == 0;
 }
 
+typedef struct {
+    ElfObj obj;
+    bool owned;
+    const ElfObj *ptr;
+} LinkActiveObj;
+
+/* ==================== GNU LD Script Engine (-T) ==================== */
+
+typedef enum {
+    LD_TOK_EOF = 0,
+    LD_TOK_IDENT,
+    LD_TOK_NUM,
+    LD_TOK_LBRACE,
+    LD_TOK_RBRACE,
+    LD_TOK_LPAREN,
+    LD_TOK_RPAREN,
+    LD_TOK_SEMI,
+    LD_TOK_COLON,
+    LD_TOK_COMMA,
+    LD_TOK_EQ,
+    LD_TOK_PLUS,
+    LD_TOK_MINUS,
+    LD_TOK_STAR,
+    LD_TOK_SLASH,
+    LD_TOK_AMP,
+    LD_TOK_PIPE,
+    LD_TOK_TILDE,
+    LD_TOK_LSH,
+    LD_TOK_RSH
+} LdTokKind;
+
+typedef struct {
+    LdTokKind kind;
+    char *text;
+    uint64_t num_val;
+    int line;
+} LdTok;
+
+typedef struct {
+    LdTok *toks;
+    size_t count;
+    size_t pos;
+} LdTokStream;
+
+static void ld_tok_stream_free(LdTokStream *ts) {
+    if (!ts) return;
+    for (size_t i = 0; i < ts->count; i++) free(ts->toks[i].text);
+    free(ts->toks);
+    memset(ts, 0, sizeof(*ts));
+}
+
+static bool ld_is_ident_char(unsigned char c) {
+    return isalnum(c) || c == '_' || c == '.' || c == '$' || c == '/' || c == '?' || c == '[' || c == ']' || c == '-';
+}
+
+static bool ld_tokenize(const char *src, LdTokStream *out, DiagList *diags) {
+    memset(out, 0, sizeof(*out));
+    size_t cap = 128;
+    out->toks = (LdTok *)ak_malloc(cap * sizeof(LdTok));
+    size_t i = 0, len = strlen(src);
+    int line = 1;
+
+    while (i < len) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '\n') { line++; i++; continue; }
+        if (isspace(c)) { i++; continue; }
+        if (c == '#') {
+            while (i < len && src[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < len && !(src[i] == '*' && src[i + 1] == '/')) {
+                if (src[i] == '\n') line++;
+                i++;
+            }
+            if (i + 1 < len) i += 2;
+            else {
+                diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, (size_t)line, 0,
+                         "Unterminated comment in linker script");
+                return false;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < len && src[i + 1] == '/') {
+            while (i < len && src[i] != '\n') i++;
+            continue;
+        }
+
+        if (out->count + 2 >= cap) {
+            cap *= 2;
+            out->toks = (LdTok *)ak_realloc(out->toks, cap * sizeof(LdTok));
+        }
+        LdTok *tk = &out->toks[out->count];
+        memset(tk, 0, sizeof(*tk));
+        tk->line = line;
+
+        if (c == '<' && i + 1 < len && src[i + 1] == '<') {
+            tk->kind = LD_TOK_LSH; i += 2; out->count++; continue;
+        }
+        if (c == '>' && i + 1 < len && src[i + 1] == '>') {
+            tk->kind = LD_TOK_RSH; i += 2; out->count++; continue;
+        }
+        if (c == '{') { tk->kind = LD_TOK_LBRACE; i++; out->count++; continue; }
+        if (c == '}') { tk->kind = LD_TOK_RBRACE; i++; out->count++; continue; }
+        if (c == '(') { tk->kind = LD_TOK_LPAREN; i++; out->count++; continue; }
+        if (c == ')') { tk->kind = LD_TOK_RPAREN; i++; out->count++; continue; }
+        if (c == ';') { tk->kind = LD_TOK_SEMI; i++; out->count++; continue; }
+        if (c == ':') { tk->kind = LD_TOK_COLON; i++; out->count++; continue; }
+        if (c == ',') { tk->kind = LD_TOK_COMMA; i++; out->count++; continue; }
+        if (c == '=') { tk->kind = LD_TOK_EQ; i++; out->count++; continue; }
+        if (c == '+') { tk->kind = LD_TOK_PLUS; i++; out->count++; continue; }
+        if (c == '&') { tk->kind = LD_TOK_AMP; i++; out->count++; continue; }
+        if (c == '|') { tk->kind = LD_TOK_PIPE; i++; out->count++; continue; }
+        if (c == '~') { tk->kind = LD_TOK_TILDE; i++; out->count++; continue; }
+
+        if (c == '*') {
+            if (i + 1 < len && (ld_is_ident_char((unsigned char)src[i + 1]) || src[i + 1] == '*')) {
+                size_t start = i;
+                while (i < len && (ld_is_ident_char((unsigned char)src[i]) || src[i] == '*')) i++;
+                tk->kind = LD_TOK_IDENT;
+                tk->text = (char *)ak_malloc(i - start + 1);
+                memcpy(tk->text, src + start, i - start);
+                tk->text[i - start] = '\0';
+                out->count++;
+                continue;
+            }
+            tk->kind = LD_TOK_STAR; i++; out->count++; continue;
+        }
+        if (c == '/') {
+            if (i + 1 < len && strncmp(src + i, "/DISCARD/", 9) == 0) {
+                tk->kind = LD_TOK_IDENT;
+                tk->text = ak_strdup("/DISCARD/");
+                i += 9;
+                out->count++;
+                continue;
+            }
+            tk->kind = LD_TOK_SLASH; i++; out->count++; continue;
+        }
+        if (c == '-') {
+            tk->kind = LD_TOK_MINUS; i++; out->count++; continue;
+        }
+        if (c == '"') {
+            i++;
+            size_t start = i;
+            while (i < len && src[i] != '"') {
+                if (src[i] == '\n') line++;
+                i++;
+            }
+            tk->kind = LD_TOK_IDENT;
+            tk->text = (char *)ak_malloc(i - start + 1);
+            memcpy(tk->text, src + start, i - start);
+            tk->text[i - start] = '\0';
+            if (i < len && src[i] == '"') i++;
+            out->count++;
+            continue;
+        }
+        if (isdigit(c)) {
+            char *endp = NULL;
+            uint64_t val = strtoull(src + i, &endp, 0);
+            i = (size_t)(endp - src);
+            if (i < len && (src[i] == 'K' || src[i] == 'k')) { val *= 1024ULL; i++; }
+            else if (i < len && (src[i] == 'M' || src[i] == 'm')) { val *= 1024ULL * 1024ULL; i++; }
+            else if (i < len && (src[i] == 'G' || src[i] == 'g')) { val *= 1024ULL * 1024ULL * 1024ULL; i++; }
+            tk->kind = LD_TOK_NUM;
+            tk->num_val = val;
+            out->count++;
+            continue;
+        }
+        if (ld_is_ident_char(c)) {
+            size_t start = i;
+            while (i < len && (ld_is_ident_char((unsigned char)src[i]) || src[i] == '*')) {
+                if (src[i] == '-' && (i + 1 >= len || !ld_is_ident_char((unsigned char)src[i + 1]))) break;
+                i++;
+            }
+            tk->kind = LD_TOK_IDENT;
+            tk->text = (char *)ak_malloc(i - start + 1);
+            memcpy(tk->text, src + start, i - start);
+            tk->text[i - start] = '\0';
+            out->count++;
+            continue;
+        }
+        diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, (size_t)line, 0,
+                 "Unexpected character '%c' in linker script", (char)c);
+        return false;
+    }
+
+    LdTok *eof = &out->toks[out->count++];
+    memset(eof, 0, sizeof(*eof));
+    eof->kind = LD_TOK_EOF;
+    eof->line = line;
+    return true;
+}
+
+static bool ld_wildcard_match(const char *pat, const char *str) {
+    if (!pat || !str) return false;
+    if (strcmp(pat, "*") == 0) return true;
+    const char *star = NULL, *ss = NULL;
+    while (*str) {
+        if (*pat == '?' || *pat == *str) { pat++; str++; }
+        else if (*pat == '*') { star = pat++; ss = str; }
+        else if (star) { pat = star + 1; str = ++ss; }
+        else return false;
+    }
+    while (*pat == '*') pat++;
+    return *pat == '\0';
+}
+
+typedef struct {
+    char *name;
+    uint32_t p_type;
+    uint32_t p_flags;
+    bool has_flags;
+} LdPhdrDef;
+
+typedef struct {
+    char *name;
+    uint64_t value;
+    bool defined;
+} LdSymVal;
+
+typedef struct {
+    char *name;
+    uint64_t vaddr;
+    uint64_t lma;
+    uint64_t file_off;
+    uint64_t size;
+    uint64_t align;
+    uint64_t flags;
+    bool is_nobits;
+    bool is_discard;
+    bool phdr_assigned;
+    char *phdr_name;
+    LVec data;
+} LdOutSec;
+
+typedef struct {
+    size_t out_sec_idx;
+    size_t offset;
+    bool placed;
+} LdSecPlace;
+
+typedef struct {
+    LdPhdrDef *phdrs;
+    size_t phdr_count;
+    LdSymVal *syms;
+    size_t sym_count;
+    size_t sym_cap;
+    LdOutSec *out_secs;
+    size_t out_sec_count;
+    size_t out_sec_cap;
+    uint64_t dot;
+    uint64_t sizeof_headers;
+    uint64_t stack_size;
+    const GlobalSym *gsyms;
+    size_t gsym_count;
+    const LinkActiveObj *objs;
+    LdSecPlace **places;
+} LdEvalCtx;
+
+static void ld_set_sym(LdEvalCtx *ctx, const char *name, uint64_t val, bool is_provide) {
+    if (!name || !name[0]) return;
+    if (is_provide) {
+        int gi = find_gsym(ctx->gsyms, ctx->gsym_count, name);
+        if (gi >= 0 && ctx->gsyms[gi].defined) return;
+    }
+    for (size_t i = 0; i < ctx->sym_count; i++) {
+        if (strcmp(ctx->syms[i].name, name) == 0) {
+            if (!is_provide) ctx->syms[i].value = val;
+            return;
+        }
+    }
+    if (ctx->sym_count == ctx->sym_cap) {
+        ctx->sym_cap = ctx->sym_cap == 0 ? 32 : ctx->sym_cap * 2;
+        ctx->syms = (LdSymVal *)ak_realloc(ctx->syms, ctx->sym_cap * sizeof(LdSymVal));
+    }
+    ctx->syms[ctx->sym_count].name = ak_strdup(name);
+    ctx->syms[ctx->sym_count].value = val;
+    ctx->syms[ctx->sym_count].defined = true;
+    ctx->sym_count++;
+}
+
+static bool ld_lookup_sym(const LdEvalCtx *ctx, const char *name, uint64_t *out) {
+    if (!name) return false;
+    if (strcmp(name, ".") == 0) { *out = ctx->dot; return true; }
+    if (strcmp(name, "SIZEOF_HEADERS") == 0) { *out = ctx->sizeof_headers; return true; }
+    if (strcmp(name, "__stack_size") == 0) { *out = ctx->stack_size; return true; }
+    for (size_t i = 0; i < ctx->sym_count; i++) {
+        if (strcmp(ctx->syms[i].name, name) == 0) { *out = ctx->syms[i].value; return true; }
+    }
+    int gi = find_gsym(ctx->gsyms, ctx->gsym_count, name);
+    if (gi >= 0 && ctx->gsyms[gi].defined) {
+        const GlobalSym *g = &ctx->gsyms[gi];
+        if (g->sec_idx == AK_SHN_ABS) { *out = g->value; return true; }
+        if (g->sec_idx > 0 && g->sec_idx < ctx->objs[g->obj_idx].ptr->sec_count) {
+            const LdSecPlace *pl = &ctx->places[g->obj_idx][g->sec_idx];
+            if (pl->placed) {
+                *out = ctx->out_secs[pl->out_sec_idx].vaddr + pl->offset + g->value;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static const LdTok *ld_peek(const LdTokStream *ts, size_t ahead) {
+    size_t idx = ts->pos + ahead;
+    if (idx >= ts->count) return &ts->toks[ts->count - 1];
+    return &ts->toks[idx];
+}
+
+static bool ld_eval_expr(LdTokStream *ts, LdEvalCtx *ctx, int depth, uint64_t *out, DiagList *diags);
+
+static bool ld_eval_primary(LdTokStream *ts, LdEvalCtx *ctx, int depth, uint64_t *out, DiagList *diags) {
+    if (depth > 32) {
+        diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0, "Linker script expression too deeply nested");
+        return false;
+    }
+    const LdTok *tk = ld_peek(ts, 0);
+    if (tk->kind == LD_TOK_NUM) {
+        *out = tk->num_val;
+        ts->pos++;
+        return true;
+    }
+    if (tk->kind == LD_TOK_LPAREN) {
+        ts->pos++;
+        if (!ld_eval_expr(ts, ctx, depth + 1, out, diags)) return false;
+        if (ld_peek(ts, 0)->kind == LD_TOK_RPAREN) ts->pos++;
+        return true;
+    }
+    if (tk->kind == LD_TOK_MINUS) {
+        ts->pos++;
+        uint64_t v = 0;
+        if (!ld_eval_primary(ts, ctx, depth + 1, &v, diags)) return false;
+        *out = (uint64_t)(-(int64_t)v);
+        return true;
+    }
+    if (tk->kind == LD_TOK_TILDE) {
+        ts->pos++;
+        uint64_t v = 0;
+        if (!ld_eval_primary(ts, ctx, depth + 1, &v, diags)) return false;
+        *out = ~v;
+        return true;
+    }
+    if (tk->kind == LD_TOK_IDENT && tk->text) {
+        const char *id = tk->text;
+        ts->pos++;
+        if (ld_peek(ts, 0)->kind == LD_TOK_LPAREN) {
+            ts->pos++;
+            if (strcmp(id, "ALIGN") == 0) {
+                uint64_t a = 0, b = 0;
+                if (!ld_eval_expr(ts, ctx, depth + 1, &a, diags)) return false;
+                if (ld_peek(ts, 0)->kind == LD_TOK_COMMA) {
+                    ts->pos++;
+                    if (!ld_eval_expr(ts, ctx, depth + 1, &b, diags)) return false;
+                    if (ld_peek(ts, 0)->kind == LD_TOK_RPAREN) ts->pos++;
+                    *out = b > 1 ? ((a + b - 1ULL) & ~(b - 1ULL)) : a;
+                    return true;
+                }
+                if (ld_peek(ts, 0)->kind == LD_TOK_RPAREN) ts->pos++;
+                *out = a > 1 ? ((ctx->dot + a - 1ULL) & ~(a - 1ULL)) : ctx->dot;
+                return true;
+            }
+            if (strcmp(id, "CONSTANT") == 0) {
+                const LdTok *arg = ld_peek(ts, 0);
+                uint64_t val = 0x1000ULL;
+                if (arg->kind == LD_TOK_IDENT && arg->text) {
+                    if (strcmp(arg->text, "MAXPAGESIZE") == 0 || strcmp(arg->text, "COMMONPAGESIZE") == 0) val = 0x1000ULL;
+                    ts->pos++;
+                }
+                if (ld_peek(ts, 0)->kind == LD_TOK_RPAREN) ts->pos++;
+                *out = val;
+                return true;
+            }
+            if (strcmp(id, "ADDR") == 0 || strcmp(id, "LOADADDR") == 0) {
+                bool is_lma = (strcmp(id, "LOADADDR") == 0);
+                const LdTok *arg = ld_peek(ts, 0);
+                uint64_t val = 0;
+                if (arg->kind == LD_TOK_IDENT && arg->text) {
+                    for (size_t i = 0; i < ctx->out_sec_count; i++) {
+                        if (strcmp(ctx->out_secs[i].name, arg->text) == 0) {
+                            val = is_lma ? ctx->out_secs[i].lma : ctx->out_secs[i].vaddr;
+                            break;
+                        }
+                    }
+                    ts->pos++;
+                }
+                if (ld_peek(ts, 0)->kind == LD_TOK_RPAREN) ts->pos++;
+                *out = val;
+                return true;
+            }
+            if (strcmp(id, "SIZEOF") == 0) {
+                const LdTok *arg = ld_peek(ts, 0);
+                uint64_t val = 0;
+                if (arg->kind == LD_TOK_IDENT && arg->text) {
+                    for (size_t i = 0; i < ctx->out_sec_count; i++) {
+                        if (strcmp(ctx->out_secs[i].name, arg->text) == 0) {
+                            val = ctx->out_secs[i].size;
+                            break;
+                        }
+                    }
+                    ts->pos++;
+                }
+                if (ld_peek(ts, 0)->kind == LD_TOK_RPAREN) ts->pos++;
+                *out = val;
+                return true;
+            }
+            uint64_t fallback = 0;
+            if (ld_peek(ts, 0)->kind != LD_TOK_RPAREN) ld_eval_expr(ts, ctx, depth + 1, &fallback, diags);
+            if (ld_peek(ts, 0)->kind == LD_TOK_RPAREN) ts->pos++;
+            *out = fallback;
+            return true;
+        }
+        uint64_t val = 0;
+        if (ld_lookup_sym(ctx, id, &val)) {
+            *out = val;
+            return true;
+        }
+        diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, (size_t)tk->line, 0,
+                 "Undefined symbol '%s' in linker script expression", id);
+        return false;
+    }
+    diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, (size_t)tk->line, 0,
+             "Expected linker script expression");
+    return false;
+}
+
+static bool ld_eval_mul(LdTokStream *ts, LdEvalCtx *ctx, int depth, uint64_t *out, DiagList *diags) {
+    if (!ld_eval_primary(ts, ctx, depth, out, diags)) return false;
+    for (;;) {
+        LdTokKind k = ld_peek(ts, 0)->kind;
+        if (k != LD_TOK_STAR && k != LD_TOK_SLASH) break;
+        ts->pos++;
+        uint64_t rhs = 0;
+        if (!ld_eval_primary(ts, ctx, depth, &rhs, diags)) return false;
+        if (k == LD_TOK_STAR) *out *= rhs;
+        else *out = rhs ? (*out / rhs) : 0;
+    }
+    return true;
+}
+
+static bool ld_eval_add(LdTokStream *ts, LdEvalCtx *ctx, int depth, uint64_t *out, DiagList *diags) {
+    if (!ld_eval_mul(ts, ctx, depth, out, diags)) return false;
+    for (;;) {
+        LdTokKind k = ld_peek(ts, 0)->kind;
+        if (k != LD_TOK_PLUS && k != LD_TOK_MINUS) break;
+        ts->pos++;
+        uint64_t rhs = 0;
+        if (!ld_eval_mul(ts, ctx, depth, &rhs, diags)) return false;
+        if (k == LD_TOK_PLUS) *out += rhs;
+        else *out -= rhs;
+    }
+    return true;
+}
+
+static bool ld_eval_shift(LdTokStream *ts, LdEvalCtx *ctx, int depth, uint64_t *out, DiagList *diags) {
+    if (!ld_eval_add(ts, ctx, depth, out, diags)) return false;
+    for (;;) {
+        LdTokKind k = ld_peek(ts, 0)->kind;
+        if (k != LD_TOK_LSH && k != LD_TOK_RSH) break;
+        ts->pos++;
+        uint64_t rhs = 0;
+        if (!ld_eval_add(ts, ctx, depth, &rhs, diags)) return false;
+        if (k == LD_TOK_LSH) *out <<= (rhs & 63u);
+        else *out >>= (rhs & 63u);
+    }
+    return true;
+}
+
+static bool ld_eval_expr(LdTokStream *ts, LdEvalCtx *ctx, int depth, uint64_t *out, DiagList *diags) {
+    if (!ld_eval_shift(ts, ctx, depth, out, diags)) return false;
+    for (;;) {
+        LdTokKind k = ld_peek(ts, 0)->kind;
+        if (k != LD_TOK_AMP && k != LD_TOK_PIPE) break;
+        ts->pos++;
+        uint64_t rhs = 0;
+        if (!ld_eval_shift(ts, ctx, depth, &rhs, diags)) return false;
+        if (k == LD_TOK_AMP) *out &= rhs;
+        else *out |= rhs;
+    }
+    return true;
+}
+
+static void ld_skip_parens(LdTokStream *ts) {
+    if (ld_peek(ts, 0)->kind != LD_TOK_LPAREN) return;
+    int depth = 0;
+    while (ld_peek(ts, 0)->kind != LD_TOK_EOF) {
+        LdTokKind k = ld_peek(ts, 0)->kind;
+        ts->pos++;
+        if (k == LD_TOK_LPAREN) depth++;
+        else if (k == LD_TOK_RPAREN && --depth <= 0) break;
+    }
+}
+
+static void ld_pad_outsec_to(LdOutSec *os, uint64_t target_vaddr) {
+    if (target_vaddr <= os->vaddr + os->size) return;
+    uint64_t gap = target_vaddr - (os->vaddr + os->size);
+    if (!os->is_nobits && !os->is_discard) {
+        uint8_t zeros[256] = {0};
+        while (gap > 0) {
+            size_t ch = gap > sizeof(zeros) ? sizeof(zeros) : (size_t)gap;
+            lv_append(&os->data, zeros, ch);
+            gap -= ch;
+        }
+    }
+    os->size = target_vaddr - os->vaddr;
+}
+
+static bool link_with_script(const LinkConfig *cfg,
+                             const LinkActiveObj *objs, size_t obj_count,
+                             uint16_t eff_machine,
+                             GlobalSym *gsyms, size_t gsym_count,
+                             const char *default_entry,
+                             DiagList *diags) {
+    FILE *sf = fopen(cfg->linker_script, "rb");
+    if (!sf) {
+        diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                 "Cannot open linker script '%s': %s", cfg->linker_script, strerror(errno));
+        return false;
+    }
+    if (fseek(sf, 0, SEEK_END) != 0) { fclose(sf); return false; }
+    long ssz = ftell(sf);
+    if (ssz < 0 || ssz > 4 * 1024 * 1024) {
+        fclose(sf);
+        diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                 "Linker script '%s' is too large or unreadable", cfg->linker_script);
+        return false;
+    }
+    rewind(sf);
+    char *script_src = (char *)ak_malloc((size_t)ssz + 1);
+    size_t got = ssz > 0 ? fread(script_src, 1, (size_t)ssz, sf) : 0;
+    script_src[got] = '\0';
+    fclose(sf);
+
+    LdTokStream ts = {0};
+    bool ok = ld_tokenize(script_src, &ts, diags);
+    free(script_src);
+    if (!ok) {
+        ld_tok_stream_free(&ts);
+        return false;
+    }
+
+    LdEvalCtx ctx = {0};
+    ctx.gsyms = gsyms;
+    ctx.gsym_count = gsym_count;
+    ctx.objs = objs;
+    ctx.stack_size = cfg->stack_size ? cfg->stack_size : 65536ULL;
+    ctx.sizeof_headers = sizeof(LinkEhdr64) + 4 * sizeof(LinkPhdr64);
+    ctx.places = (LdSecPlace **)ak_calloc(obj_count, sizeof(LdSecPlace *));
+    for (size_t oi = 0; oi < obj_count; oi++) {
+        ctx.places[oi] = (LdSecPlace *)ak_calloc(objs[oi].ptr->sec_count, sizeof(LdSecPlace));
+    }
+
+    char script_entry[256] = "";
+    bool has_script_entry = false;
+    bool has_phdrs_block = false;
+    size_t phdr_cap = 0;
+    bool *common_placed = gsym_count > 0 ? (bool *)ak_calloc(gsym_count, sizeof(bool)) : NULL;
+
+    /* Pass over top-level script directives */
+    while (ok && ld_peek(&ts, 0)->kind != LD_TOK_EOF) {
+        const LdTok *tk = ld_peek(&ts, 0);
+        if (tk->kind == LD_TOK_SEMI) { ts->pos++; continue; }
+        if (tk->kind == LD_TOK_IDENT && tk->text && strcmp(tk->text, "ENTRY") == 0) {
+            ts.pos++;
+            if (ld_peek(&ts, 0)->kind == LD_TOK_LPAREN) {
+                ts.pos++;
+                const LdTok *nm = ld_peek(&ts, 0);
+                if (nm->kind == LD_TOK_IDENT && nm->text) {
+                    snprintf(script_entry, sizeof(script_entry), "%s", nm->text);
+                    has_script_entry = true;
+                    ts.pos++;
+                }
+                if (ld_peek(&ts, 0)->kind == LD_TOK_RPAREN) ts.pos++;
+            }
+            continue;
+        }
+        if (tk->kind == LD_TOK_IDENT && tk->text &&
+            (strcmp(tk->text, "OUTPUT_FORMAT") == 0 || strcmp(tk->text, "OUTPUT_ARCH") == 0 ||
+             strcmp(tk->text, "STARTUP") == 0 || strcmp(tk->text, "SEARCH_DIR") == 0)) {
+            ts.pos++;
+            ld_skip_parens(&ts);
+            continue;
+        }
+        if (tk->kind == LD_TOK_IDENT && tk->text && strcmp(tk->text, "PHDRS") == 0) {
+            ts.pos++;
+            has_phdrs_block = true;
+            if (ld_peek(&ts, 0)->kind == LD_TOK_LBRACE) {
+                ts.pos++;
+                while (ld_peek(&ts, 0)->kind != LD_TOK_EOF && ld_peek(&ts, 0)->kind != LD_TOK_RBRACE) {
+                    const LdTok *pn = ld_peek(&ts, 0);
+                    if (pn->kind != LD_TOK_IDENT || !pn->text) { ts.pos++; continue; }
+                    if (ctx.phdr_count == phdr_cap) {
+                        phdr_cap = phdr_cap == 0 ? 8 : phdr_cap * 2;
+                        ctx.phdrs = (LdPhdrDef *)ak_realloc(ctx.phdrs, phdr_cap * sizeof(LdPhdrDef));
+                    }
+                    LdPhdrDef *pd = &ctx.phdrs[ctx.phdr_count++];
+                    memset(pd, 0, sizeof(*pd));
+                    pd->name = ak_strdup(pn->text);
+                    pd->p_type = 1;
+                    pd->p_flags = 4;
+                    ts.pos++;
+                    while (ld_peek(&ts, 0)->kind != LD_TOK_EOF &&
+                           ld_peek(&ts, 0)->kind != LD_TOK_SEMI &&
+                           ld_peek(&ts, 0)->kind != LD_TOK_RBRACE) {
+                        const LdTok *pt = ld_peek(&ts, 0);
+                        if (pt->kind == LD_TOK_IDENT && pt->text) {
+                            if (strcmp(pt->text, "PT_NULL") == 0) pd->p_type = 0;
+                            else if (strcmp(pt->text, "PT_LOAD") == 0) pd->p_type = 1;
+                            else if (strcmp(pt->text, "PT_DYNAMIC") == 0) pd->p_type = 2;
+                            else if (strcmp(pt->text, "PT_INTERP") == 0) pd->p_type = 3;
+                            else if (strcmp(pt->text, "PT_NOTE") == 0) pd->p_type = 4;
+                            else if (strcmp(pt->text, "PT_PHDR") == 0) pd->p_type = 6;
+                            else if (strcmp(pt->text, "FLAGS") == 0) {
+                                ts.pos++;
+                                if (ld_peek(&ts, 0)->kind == LD_TOK_LPAREN) {
+                                    ts.pos++;
+                                    uint64_t fv = 4;
+                                    if (ld_eval_expr(&ts, &ctx, 0, &fv, diags)) {
+                                        pd->p_flags = (uint32_t)fv;
+                                        pd->has_flags = true;
+                                    }
+                                    if (ld_peek(&ts, 0)->kind == LD_TOK_RPAREN) ts.pos++;
+                                }
+                                continue;
+                            }
+                        }
+                        ts.pos++;
+                    }
+                    if (ld_peek(&ts, 0)->kind == LD_TOK_SEMI) ts.pos++;
+                }
+                if (ld_peek(&ts, 0)->kind == LD_TOK_RBRACE) ts.pos++;
+            }
+            if (ctx.phdr_count > 0) {
+                ctx.sizeof_headers = sizeof(LinkEhdr64) + ctx.phdr_count * sizeof(LinkPhdr64);
+            }
+            continue;
+        }
+        if (tk->kind == LD_TOK_IDENT && tk->text &&
+            (strcmp(tk->text, "PROVIDE") == 0 || strcmp(tk->text, "PROVIDE_HIDDEN") == 0)) {
+            ts.pos++;
+            if (ld_peek(&ts, 0)->kind == LD_TOK_LPAREN) {
+                ts.pos++;
+                const LdTok *sn = ld_peek(&ts, 0);
+                if (sn->kind == LD_TOK_IDENT && sn->text) {
+                    char *sname = ak_strdup(sn->text);
+                    ts.pos++;
+                    if (ld_peek(&ts, 0)->kind == LD_TOK_EQ) {
+                        ts.pos++;
+                        uint64_t v = 0;
+                        if (!ld_eval_expr(&ts, &ctx, 0, &v, diags)) { free(sname); ok = false; break; }
+                        ld_set_sym(&ctx, sname, v, true);
+                    }
+                    free(sname);
+                }
+                if (ld_peek(&ts, 0)->kind == LD_TOK_RPAREN) ts.pos++;
+            }
+            if (ld_peek(&ts, 0)->kind == LD_TOK_SEMI) ts.pos++;
+            continue;
+        }
+        if (tk->kind == LD_TOK_IDENT && ld_peek(&ts, 1)->kind == LD_TOK_EQ) {
+            char *sname = ak_strdup(tk->text);
+            ts.pos += 2;
+            uint64_t v = 0;
+            if (!ld_eval_expr(&ts, &ctx, 0, &v, diags)) { free(sname); ok = false; break; }
+            if (strcmp(sname, ".") == 0) ctx.dot = v;
+            else ld_set_sym(&ctx, sname, v, false);
+            free(sname);
+            if (ld_peek(&ts, 0)->kind == LD_TOK_SEMI) ts.pos++;
+            continue;
+        }
+        if (tk->kind == LD_TOK_IDENT && tk->text && strcmp(tk->text, "SECTIONS") == 0) {
+            ts.pos++;
+            if (ld_peek(&ts, 0)->kind != LD_TOK_LBRACE) {
+                diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, (size_t)tk->line, 0,
+                         "Expected '{' after SECTIONS in linker script");
+                ok = false; break;
+            }
+            ts.pos++;
+            while (ok && ld_peek(&ts, 0)->kind != LD_TOK_EOF && ld_peek(&ts, 0)->kind != LD_TOK_RBRACE) {
+                const LdTok *st = ld_peek(&ts, 0);
+                if (st->kind == LD_TOK_SEMI) { ts.pos++; continue; }
+                if (st->kind == LD_TOK_IDENT && st->text &&
+                    (strcmp(st->text, "PROVIDE") == 0 || strcmp(st->text, "PROVIDE_HIDDEN") == 0)) {
+                    ts.pos++;
+                    if (ld_peek(&ts, 0)->kind == LD_TOK_LPAREN) {
+                        ts.pos++;
+                        const LdTok *sn = ld_peek(&ts, 0);
+                        if (sn->kind == LD_TOK_IDENT && sn->text) {
+                            char *sname = ak_strdup(sn->text);
+                            ts.pos++;
+                            if (ld_peek(&ts, 0)->kind == LD_TOK_EQ) {
+                                ts.pos++;
+                                uint64_t v = 0;
+                                if (!ld_eval_expr(&ts, &ctx, 0, &v, diags)) { free(sname); ok = false; break; }
+                                ld_set_sym(&ctx, sname, v, true);
+                            }
+                            free(sname);
+                        }
+                        if (ld_peek(&ts, 0)->kind == LD_TOK_RPAREN) ts.pos++;
+                    }
+                    if (ld_peek(&ts, 0)->kind == LD_TOK_SEMI) ts.pos++;
+                    continue;
+                }
+                if (st->kind == LD_TOK_IDENT && ld_peek(&ts, 1)->kind == LD_TOK_EQ) {
+                    char *sname = ak_strdup(st->text);
+                    ts.pos += 2;
+                    uint64_t v = 0;
+                    if (!ld_eval_expr(&ts, &ctx, 0, &v, diags)) { free(sname); ok = false; break; }
+                    if (strcmp(sname, ".") == 0) ctx.dot = v;
+                    else ld_set_sym(&ctx, sname, v, false);
+                    free(sname);
+                    if (ld_peek(&ts, 0)->kind == LD_TOK_SEMI) ts.pos++;
+                    continue;
+                }
+                if (st->kind == LD_TOK_IDENT && st->text) {
+                    char *sec_name = ak_strdup(st->text);
+                    ts.pos++;
+                    uint64_t explicit_vma = 0;
+                    bool has_vma = false;
+                    if (ld_peek(&ts, 0)->kind != LD_TOK_COLON) {
+                        if (!ld_eval_expr(&ts, &ctx, 0, &explicit_vma, diags)) { free(sec_name); ok = false; break; }
+                        has_vma = true;
+                        ctx.dot = explicit_vma;
+                    }
+                    if (ld_peek(&ts, 0)->kind == LD_TOK_COLON) ts.pos++;
+                    uint64_t explicit_lma = 0;
+                    bool has_lma = false;
+                    if (ld_peek(&ts, 0)->kind == LD_TOK_IDENT && ld_peek(&ts, 0)->text &&
+                        strcmp(ld_peek(&ts, 0)->text, "AT") == 0) {
+                        ts.pos++;
+                        if (ld_peek(&ts, 0)->kind == LD_TOK_LPAREN) {
+                            ts.pos++;
+                            if (!ld_eval_expr(&ts, &ctx, 0, &explicit_lma, diags)) { free(sec_name); ok = false; break; }
+                            has_lma = true;
+                            if (ld_peek(&ts, 0)->kind == LD_TOK_RPAREN) ts.pos++;
+                        }
+                    }
+                    if (ld_peek(&ts, 0)->kind != LD_TOK_LBRACE) {
+                        diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, (size_t)st->line, 0,
+                                 "Expected '{' in SECTIONS output section '%s'", sec_name);
+                        free(sec_name);
+                        ok = false;
+                        break;
+                    }
+                    ts.pos++;
+
+                    if (ctx.out_sec_count == ctx.out_sec_cap) {
+                        ctx.out_sec_cap = ctx.out_sec_cap == 0 ? 16 : ctx.out_sec_cap * 2;
+                        ctx.out_secs = (LdOutSec *)ak_realloc(ctx.out_secs, ctx.out_sec_cap * sizeof(LdOutSec));
+                    }
+                    size_t os_idx = ctx.out_sec_count++;
+                    LdOutSec *os = &ctx.out_secs[os_idx];
+                    memset(os, 0, sizeof(*os));
+                    os->name = sec_name;
+                    os->vaddr = has_vma ? explicit_vma : ctx.dot;
+                    os->lma = has_lma ? explicit_lma : os->vaddr;
+                    os->align = 1;
+                    os->is_discard = (strcmp(sec_name, "/DISCARD/") == 0);
+                    os->is_nobits = (!os->is_discard && (strcmp(sec_name, ".bss") == 0 || strncmp(sec_name, ".bss.", 5) == 0));
+                    os->flags = AK_SHF_ALLOC;
+                    if (os->is_nobits) os->flags |= AK_SHF_WRITE;
+
+                    /* Parse output section body */
+                    while (ok && ld_peek(&ts, 0)->kind != LD_TOK_EOF && ld_peek(&ts, 0)->kind != LD_TOK_RBRACE) {
+                        const LdTok *it = ld_peek(&ts, 0);
+                        if (it->kind == LD_TOK_SEMI) { ts.pos++; continue; }
+                        if (it->kind == LD_TOK_IDENT && it->text &&
+                            (strcmp(it->text, "PROVIDE") == 0 || strcmp(it->text, "PROVIDE_HIDDEN") == 0)) {
+                            ts.pos++;
+                            if (ld_peek(&ts, 0)->kind == LD_TOK_LPAREN) {
+                                ts.pos++;
+                                const LdTok *sn = ld_peek(&ts, 0);
+                                if (sn->kind == LD_TOK_IDENT && sn->text) {
+                                    char *sname = ak_strdup(sn->text);
+                                    ts.pos++;
+                                    if (ld_peek(&ts, 0)->kind == LD_TOK_EQ) {
+                                        ts.pos++;
+                                        uint64_t v = 0;
+                                        if (!ld_eval_expr(&ts, &ctx, 0, &v, diags)) { free(sname); ok = false; break; }
+                                        ld_set_sym(&ctx, sname, v, true);
+                                    }
+                                    free(sname);
+                                }
+                                if (ld_peek(&ts, 0)->kind == LD_TOK_RPAREN) ts.pos++;
+                            }
+                            if (ld_peek(&ts, 0)->kind == LD_TOK_SEMI) ts.pos++;
+                            continue;
+                        }
+                        if (it->kind == LD_TOK_IDENT && ld_peek(&ts, 1)->kind == LD_TOK_EQ) {
+                            char *sname = ak_strdup(it->text);
+                            ts.pos += 2;
+                            uint64_t v = 0;
+                            if (!ld_eval_expr(&ts, &ctx, 0, &v, diags)) { free(sname); ok = false; break; }
+                            if (strcmp(sname, ".") == 0) {
+                                ld_pad_outsec_to(os, v);
+                                ctx.dot = v;
+                            } else {
+                                ld_set_sym(&ctx, sname, v, false);
+                            }
+                            free(sname);
+                            if (ld_peek(&ts, 0)->kind == LD_TOK_SEMI) ts.pos++;
+                            continue;
+                        }
+                        bool keep_wrap = false;
+                        if (it->kind == LD_TOK_IDENT && it->text && strcmp(it->text, "KEEP") == 0) {
+                            keep_wrap = true;
+                            ts.pos++;
+                            if (ld_peek(&ts, 0)->kind == LD_TOK_LPAREN) ts.pos++;
+                            it = ld_peek(&ts, 0);
+                        }
+                        if ((it->kind == LD_TOK_STAR || (it->kind == LD_TOK_IDENT && it->text && it->text[0] == '*')) &&
+                            ld_peek(&ts, 1)->kind == LD_TOK_LPAREN) {
+                            ts.pos += 2; /* skip *( */
+                            while (ld_peek(&ts, 0)->kind != LD_TOK_EOF && ld_peek(&ts, 0)->kind != LD_TOK_RPAREN) {
+                                const LdTok *pt = ld_peek(&ts, 0);
+                                if (pt->kind == LD_TOK_IDENT && pt->text) {
+                                    const char *pat = pt->text;
+                                    if (strcmp(pat, "SORT") == 0 || strcmp(pat, "SORT_BY_NAME") == 0 ||
+                                        strcmp(pat, "SORT_BY_ALIGNMENT") == 0) {
+                                        ts.pos++;
+                                        if (ld_peek(&ts, 0)->kind == LD_TOK_LPAREN) ts.pos++;
+                                        continue;
+                                    }
+                                    if (strcmp(pat, "COMMON") == 0) {
+                                        for (size_t gi = 0; gi < gsym_count; gi++) {
+                                            if (gsyms[gi].defined && gsyms[gi].is_common && !common_placed[gi]) {
+                                                uint64_t al = gsyms[gi].value > 0 ? gsyms[gi].value : 8ULL;
+                                                if (al > os->align) os->align = al;
+                                                uint64_t nd = (ctx.dot + al - 1ULL) & ~(al - 1ULL);
+                                                if (os->size == 0 && os->data.len == 0 && !has_vma) {
+                                                    os->vaddr = nd;
+                                                    if (!has_lma) os->lma = nd;
+                                                }
+                                                ld_pad_outsec_to(os, nd);
+                                                gsyms[gi].common_bss_off = (size_t)(nd - os->vaddr);
+                                                gsyms[gi].sec_idx = (uint16_t)(os_idx + 1); /* tag output sec */
+                                                os->size = (nd + gsyms[gi].size) - os->vaddr;
+                                                if (!os->is_nobits && !os->is_discard && gsyms[gi].size > 0) {
+                                                    ld_pad_outsec_to(os, nd + gsyms[gi].size);
+                                                }
+                                                ctx.dot = nd + gsyms[gi].size;
+                                                common_placed[gi] = true;
+                                            }
+                                        }
+                                        ts.pos++;
+                                        continue;
+                                    }
+                                    /* Match object input sections */
+                                    for (size_t oi = 0; oi < obj_count; oi++) {
+                                        const ElfObj *o = objs[oi].ptr;
+                                        for (size_t si = 1; si < o->sec_count; si++) {
+                                            if (ctx.places[oi][si].placed) continue;
+                                            const ElfObjSection *isec = &o->secs[si];
+                                            if (!os->is_discard && !(isec->flags & AK_SHF_ALLOC)) continue;
+                                            if (!ld_wildcard_match(pat, isec->name)) continue;
+                                            ctx.places[oi][si].placed = true;
+                                            ctx.places[oi][si].out_sec_idx = os_idx;
+                                            if (os->is_discard) continue;
+                                            uint64_t al = isec->align > 0 ? isec->align : 1ULL;
+                                            if (al > os->align) os->align = al;
+                                            uint64_t nd = (ctx.dot + al - 1ULL) & ~(al - 1ULL);
+                                            if (os->size == 0 && os->data.len == 0 && !has_vma) {
+                                                os->vaddr = nd;
+                                                if (!has_lma) os->lma = nd;
+                                            }
+                                            if (isec->type != AK_SHT_NOBITS && os->is_nobits) {
+                                                /* Upgrade section from NOBITS to PROGBITS if initialized data enters */
+                                                os->is_nobits = false;
+                                                if (os->size > 0) {
+                                                    uint8_t *z = (uint8_t *)ak_calloc(1, os->size);
+                                                    lv_append(&os->data, z, os->size);
+                                                    free(z);
+                                                }
+                                            }
+                                            ld_pad_outsec_to(os, nd);
+                                            ctx.places[oi][si].offset = (size_t)(nd - os->vaddr);
+                                            if (!os->is_nobits) {
+                                                if (isec->data && isec->size > 0) {
+                                                    lv_append(&os->data, isec->data, isec->size);
+                                                } else if (isec->size > 0) {
+                                                    uint8_t *z = (uint8_t *)ak_calloc(1, isec->size);
+                                                    lv_append(&os->data, z, isec->size);
+                                                    free(z);
+                                                }
+                                            }
+                                            os->flags |= isec->flags;
+                                            os->size = (nd + isec->size) - os->vaddr;
+                                            ctx.dot = nd + isec->size;
+                                        }
+                                    }
+                                }
+                                ts.pos++;
+                            }
+                            if (ld_peek(&ts, 0)->kind == LD_TOK_RPAREN) ts.pos++;
+                            if (keep_wrap && ld_peek(&ts, 0)->kind == LD_TOK_RPAREN) ts.pos++;
+                            continue;
+                        }
+                        if (keep_wrap && ld_peek(&ts, 0)->kind == LD_TOK_RPAREN) { ts.pos++; continue; }
+                        ts.pos++;
+                    }
+                    if (ld_peek(&ts, 0)->kind == LD_TOK_RBRACE) ts.pos++;
+                    if (ld_peek(&ts, 0)->kind == LD_TOK_COLON) {
+                        ts.pos++;
+                        const LdTok *ph = ld_peek(&ts, 0);
+                        if (ph->kind == LD_TOK_IDENT && ph->text) {
+                            os->phdr_name = ak_strdup(ph->text);
+                            os->phdr_assigned = true;
+                            ts.pos++;
+                        }
+                    }
+                    if (ld_peek(&ts, 0)->kind == LD_TOK_EQ) {
+                        ts.pos++;
+                        uint64_t fill_v = 0;
+                        ld_eval_expr(&ts, &ctx, 0, &fill_v, diags);
+                    }
+                    continue;
+                }
+                ts.pos++;
+            }
+            if (ld_peek(&ts, 0)->kind == LD_TOK_RBRACE) ts.pos++;
+            continue;
+        }
+        ts.pos++;
+    }
+
+    if (!ok) {
+        ld_tok_stream_free(&ts);
+        free(common_placed);
+        for (size_t oi = 0; oi < obj_count; oi++) free(ctx.places[oi]);
+        free(ctx.places);
+        for (size_t i = 0; i < ctx.out_sec_count; i++) {
+            free(ctx.out_secs[i].name); free(ctx.out_secs[i].phdr_name); free(ctx.out_secs[i].data.buf);
+        }
+        free(ctx.out_secs);
+        for (size_t i = 0; i < ctx.sym_count; i++) free(ctx.syms[i].name);
+        free(ctx.syms);
+        for (size_t i = 0; i < ctx.phdr_count; i++) free(ctx.phdrs[i].name);
+        free(ctx.phdrs);
+        return false;
+    }
+
+    /* Check any unplaced ALLOC input sections and place into matching output section (or create one) */
+    for (size_t oi = 0; oi < obj_count; oi++) {
+        const ElfObj *o = objs[oi].ptr;
+        for (size_t si = 1; si < o->sec_count; si++) {
+            if (ctx.places[oi][si].placed) continue;
+            const ElfObjSection *isec = &o->secs[si];
+            if (!(isec->flags & AK_SHF_ALLOC)) continue;
+            const char *fb_name = (isec->type == AK_SHT_NOBITS) ? ".bss"
+                                : (isec->flags & AK_SHF_EXECINSTR) ? ".text"
+                                : (isec->flags & AK_SHF_WRITE) ? ".data" : ".rodata";
+            ssize_t match = -1;
+            for (size_t k = 0; k < ctx.out_sec_count; k++) {
+                if (!ctx.out_secs[k].is_discard && strcmp(ctx.out_secs[k].name, isec->name) == 0) {
+                    match = (ssize_t)k; break;
+                }
+            }
+            if (match < 0) {
+                for (size_t k = 0; k < ctx.out_sec_count; k++) {
+                    if (!ctx.out_secs[k].is_discard && strcmp(ctx.out_secs[k].name, fb_name) == 0) {
+                        match = (ssize_t)k; break;
+                    }
+                }
+            }
+            if (match < 0) {
+                if (ctx.out_sec_count == ctx.out_sec_cap) {
+                    ctx.out_sec_cap = ctx.out_sec_cap == 0 ? 16 : ctx.out_sec_cap * 2;
+                    ctx.out_secs = (LdOutSec *)ak_realloc(ctx.out_secs, ctx.out_sec_cap * sizeof(LdOutSec));
+                }
+                match = (ssize_t)ctx.out_sec_count++;
+                LdOutSec *nos = &ctx.out_secs[match];
+                memset(nos, 0, sizeof(*nos));
+                nos->name = ak_strdup(fb_name);
+                nos->align = isec->align > 0 ? isec->align : 8ULL;
+                uint64_t nd = (ctx.dot + nos->align - 1ULL) & ~(nos->align - 1ULL);
+                nos->vaddr = nd; nos->lma = nd;
+                nos->flags = isec->flags;
+                nos->is_nobits = (isec->type == AK_SHT_NOBITS);
+                ctx.dot = nd;
+            }
+            /* Note: inserting into middle would shift subsequent VMAs, so append only to last section or fallback at dot */
+            LdOutSec *os = &ctx.out_secs[match];
+            if ((size_t)match != ctx.out_sec_count - 1 && os->size > 0) {
+                /* Create dedicated trailing fallback section to avoid overlapping following sections */
+                if (ctx.out_sec_count == ctx.out_sec_cap) {
+                    ctx.out_sec_cap = ctx.out_sec_cap == 0 ? 16 : ctx.out_sec_cap * 2;
+                    ctx.out_secs = (LdOutSec *)ak_realloc(ctx.out_secs, ctx.out_sec_cap * sizeof(LdOutSec));
+                }
+                match = (ssize_t)ctx.out_sec_count++;
+                os = &ctx.out_secs[match];
+                memset(os, 0, sizeof(*os));
+                os->name = ak_strdup(isec->name);
+                os->align = isec->align > 0 ? isec->align : 8ULL;
+                uint64_t nd = (ctx.dot + os->align - 1ULL) & ~(os->align - 1ULL);
+                os->vaddr = nd; os->lma = nd;
+                os->flags = isec->flags;
+                os->is_nobits = (isec->type == AK_SHT_NOBITS);
+                ctx.dot = nd;
+            }
+            uint64_t al = isec->align > 0 ? isec->align : 1ULL;
+            if (al > os->align) os->align = al;
+            uint64_t base = os->vaddr + os->size;
+            uint64_t nd = (base + al - 1ULL) & ~(al - 1ULL);
+            ld_pad_outsec_to(os, nd);
+            ctx.places[oi][si].placed = true;
+            ctx.places[oi][si].out_sec_idx = (size_t)match;
+            ctx.places[oi][si].offset = (size_t)(nd - os->vaddr);
+            if (!os->is_nobits) {
+                if (isec->data && isec->size > 0) lv_append(&os->data, isec->data, isec->size);
+                else if (isec->size > 0) {
+                    uint8_t *z = (uint8_t *)ak_calloc(1, isec->size);
+                    lv_append(&os->data, z, isec->size);
+                    free(z);
+                }
+            }
+            os->flags |= isec->flags;
+            os->size = (nd + isec->size) - os->vaddr;
+            if (nd + isec->size > ctx.dot) ctx.dot = nd + isec->size;
+        }
+    }
+
+    /* Check undefined symbols in relocs (excluding linker-script-defined symbols!) */
+    for (size_t oi = 0; oi < obj_count; oi++) {
+        const ElfObj *o = objs[oi].ptr;
+        for (size_t si = 1; si < o->sec_count; si++) {
+            if (!ctx.places[oi][si].placed || ctx.out_secs[ctx.places[oi][si].out_sec_idx].is_discard) continue;
+            const ElfObjSection *s = &o->secs[si];
+            for (size_t ri = 0; ri < s->rela_count; ri++) {
+                const ElfObjRela *r = &s->relas[ri];
+                if (r->sym_index == 0 || r->sym_index >= o->sym_count) continue;
+                const ElfObjSym *sym = &o->syms[r->sym_index];
+                if (sym->bind == AK_STB_LOCAL || sym->sec_index != AK_SHN_UNDEF) continue;
+                if (!sym->name || !sym->name[0]) continue;
+                uint64_t dummy = 0;
+                if (!ld_lookup_sym(&ctx, sym->name, &dummy)) {
+                    diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                             "Undefined symbol '%s' referenced in '%s'", sym->name, o->origin);
+                    ok = false;
+                }
+            }
+        }
+    }
+
+    const char *eff_entry = default_entry;
+    if (has_script_entry && (!cfg->entry_symbol || !cfg->entry_symbol[0] || strcmp(cfg->entry_symbol, "_start") == 0)) {
+        eff_entry = script_entry;
+    }
+    uint64_t entry_vaddr = 0;
+    if (cfg->kind != LINK_SHARED_LIB) {
+        if (!ld_lookup_sym(&ctx, eff_entry, &entry_vaddr)) {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Undefined entry symbol '%s'", eff_entry);
+            ok = false;
+        }
+    }
+
+    /* Apply relocations against exact output section VMAs */
+    for (size_t oi = 0; oi < obj_count && ok; oi++) {
+        const ElfObj *o = objs[oi].ptr;
+        for (size_t si = 1; si < o->sec_count && ok; si++) {
+            if (!ctx.places[oi][si].placed) continue;
+            LdOutSec *os = &ctx.out_secs[ctx.places[oi][si].out_sec_idx];
+            if (os->is_discard || os->is_nobits) continue;
+            size_t sec_off = ctx.places[oi][si].offset;
+            const ElfObjSection *s = &o->secs[si];
+
+            for (size_t ri = 0; ri < s->rela_count && ok; ri++) {
+                const ElfObjRela *r = &s->relas[ri];
+                if (r->sym_index >= o->sym_count) {
+                    diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                             "Out-of-bounds relocation symbol index %u in '%s'", r->sym_index, o->origin);
+                    ok = false; break;
+                }
+                uint64_t pw = (r->type == AK_R_X86_64_NONE || r->type == AK_R_AARCH64_NONE) ? 0u
+                            : (r->type == AK_R_X86_64_64 || r->type == AK_R_X86_64_PC64 || r->type == AK_R_AARCH64_ABS64) ? 8u
+                            : 4u;
+                if (r->offset > s->size || pw > s->size - r->offset) {
+                    diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                             "Out-of-bounds relocation offset in '%s:%s'", o->origin, s->name);
+                    ok = false; break;
+                }
+                const ElfObjSym *sym = &o->syms[r->sym_index];
+                uint64_t P = os->vaddr + sec_off + r->offset;
+                uint8_t *patch = os->data.buf + sec_off + r->offset;
+                uint64_t S = 0;
+                if (sym->bind != AK_STB_LOCAL && sym->name && sym->name[0]) {
+                    ld_lookup_sym(&ctx, sym->name, &S);
+                } else if (sym->sec_index == AK_SHN_ABS) {
+                    S = sym->value;
+                } else if (sym->sec_index > 0 && sym->sec_index < o->sec_count && ctx.places[oi][sym->sec_index].placed) {
+                    const LdSecPlace *tpl = &ctx.places[oi][sym->sec_index];
+                    S = ctx.out_secs[tpl->out_sec_idx].vaddr + tpl->offset + sym->value;
+                }
+
+                if (eff_machine == AK_EM_X86_64) {
+                    switch (r->type) {
+                        case AK_R_X86_64_NONE: break;
+                        case AK_R_X86_64_PC32:
+                        case AK_R_X86_64_PLT32: {
+                            int64_t val = (int64_t)S + r->addend - (int64_t)P;
+                            int32_t v32 = (int32_t)val;
+                            memcpy(patch, &v32, 4);
+                            break;
+                        }
+                        case AK_R_X86_64_GOTPCREL:
+                        case AK_R_X86_64_GOTPCRELX:
+                        case AK_R_X86_64_REX_GOTPCRELX: {
+                            if (r->offset >= 2 && (sec_off + r->offset) >= 2 && patch[-2] == 0x8Bu) {
+                                patch[-2] = 0x8Du;
+                            }
+                            int32_t v32 = (int32_t)((int64_t)S + r->addend - (int64_t)P);
+                            memcpy(patch, &v32, 4);
+                            break;
+                        }
+                        case AK_R_X86_64_64: {
+                            uint64_t val64 = S + (uint64_t)r->addend;
+                            memcpy(patch, &val64, 8);
+                            break;
+                        }
+                        case AK_R_X86_64_PC64: {
+                            int64_t val64 = (int64_t)S + r->addend - (int64_t)P;
+                            memcpy(patch, &val64, 8);
+                            break;
+                        }
+                        case AK_R_X86_64_32:
+                        case AK_R_X86_64_32S: {
+                            uint32_t v32 = (uint32_t)((int64_t)S + r->addend);
+                            memcpy(patch, &v32, 4);
+                            break;
+                        }
+                        default:
+                            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                     "Unsupported x86-64 relocation type %u in '%s'", r->type, o->origin);
+                            ok = false; break;
+                    }
+                } else {
+                    switch (r->type) {
+                        case AK_R_AARCH64_NONE: break;
+                        case AK_R_AARCH64_ABS64: {
+                            uint64_t val64 = S + (uint64_t)r->addend;
+                            memcpy(patch, &val64, 8);
+                            break;
+                        }
+                        case AK_R_AARCH64_PREL32: {
+                            int32_t v32 = (int32_t)((int64_t)S + r->addend - (int64_t)P);
+                            memcpy(patch, &v32, 4);
+                            break;
+                        }
+                        default:
+                            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                     "Unsupported AArch64 relocation type %u in '%s'", r->type, o->origin);
+                            ok = false; break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (ok) {
+        /* Build PT_LOAD segments */
+        LinkPhdr64 phs[32];
+        memset(phs, 0, sizeof(phs));
+        uint16_t phnum = 0;
+
+        typedef struct {
+            int ph_idx;
+            uint32_t p_flags;
+            size_t first_sec;
+            size_t last_sec;
+        } SegRange;
+        SegRange segs[32];
+        size_t seg_cnt = 0;
+
+        /* Map non-discard, non-empty sections (or keep empty script sections if needed; skip empty NOBITS only if size==0?) */
+        int *sec_to_seg = (int *)ak_malloc((ctx.out_sec_count + 1) * sizeof(int));
+        for (size_t i = 0; i < ctx.out_sec_count; i++) {
+            sec_to_seg[i] = -1;
+            LdOutSec *os = &ctx.out_secs[i];
+            if (os->is_discard) continue;
+            uint32_t sflags = 4u;
+            if (os->flags & AK_SHF_WRITE) sflags |= 2u;
+            if (os->flags & AK_SHF_EXECINSTR) sflags |= 1u;
+
+            if (has_phdrs_block && os->phdr_assigned && os->phdr_name) {
+                for (size_t p = 0; p < ctx.phdr_count; p++) {
+                    if (strcmp(ctx.phdrs[p].name, os->phdr_name) == 0 && ctx.phdrs[p].has_flags) {
+                        sflags = ctx.phdrs[p].p_flags;
+                        break;
+                    }
+                }
+            }
+
+            if (seg_cnt > 0) {
+                SegRange *prev = &segs[seg_cnt - 1];
+                LdOutSec *pos = &ctx.out_secs[prev->last_sec];
+                bool same_phdr = (!has_phdrs_block)
+                                     ? (prev->p_flags == sflags)
+                                     : (os->phdr_assigned && pos->phdr_assigned &&
+                                        strcmp(os->phdr_name, pos->phdr_name) == 0);
+                /* Ensure no huge virtual address gap (> 16MB) splits cleanly */
+                bool close_va = (os->vaddr >= pos->vaddr + pos->size &&
+                                 (os->vaddr - (pos->vaddr + pos->size)) < 0x100000ULL);
+                if (same_phdr && close_va) {
+                    prev->last_sec = i;
+                    sec_to_seg[i] = (int)(seg_cnt - 1);
+                    continue;
+                }
+            }
+            if (seg_cnt < 32) {
+                segs[seg_cnt].ph_idx = (int)seg_cnt;
+                segs[seg_cnt].p_flags = sflags;
+                segs[seg_cnt].first_sec = i;
+                segs[seg_cnt].last_sec = i;
+                sec_to_seg[i] = (int)seg_cnt;
+                seg_cnt++;
+            }
+        }
+        phnum = (uint16_t)seg_cnt;
+        size_t hdr_end = sizeof(LinkEhdr64) + (size_t)phnum * sizeof(LinkPhdr64);
+        size_t cur_file_off = align_up_sz(hdr_end, 0x1000u);
+
+        for (size_t si = 0; si < seg_cnt; si++) {
+            const LdOutSec *fs = &ctx.out_secs[segs[si].first_sec];
+            uint64_t seg_va = fs->vaddr;
+            uint64_t seg_pa = fs->lma;
+            uint64_t page_mod = seg_va & 0xFFFULL;
+            uint64_t cur_mod = cur_file_off & 0xFFFULL;
+            if (cur_mod != page_mod) {
+                cur_file_off += ((page_mod + 0x1000ULL - cur_mod) & 0xFFFULL);
+            }
+            size_t seg_foff = cur_file_off;
+            size_t seg_filesz = 0;
+            uint64_t seg_end_va = seg_va;
+
+            for (size_t oi = segs[si].first_sec; oi <= segs[si].last_sec; oi++) {
+                if (sec_to_seg[oi] != (int)si) continue;
+                LdOutSec *os = &ctx.out_secs[oi];
+                os->file_off = seg_foff + (size_t)(os->vaddr - seg_va);
+                if (!os->is_nobits) {
+                    size_t end_f = os->file_off + os->data.len;
+                    if (end_f - seg_foff > seg_filesz) seg_filesz = end_f - seg_foff;
+                    if (end_f > cur_file_off) cur_file_off = end_f;
+                }
+                if (os->vaddr + os->size > seg_end_va) seg_end_va = os->vaddr + os->size;
+            }
+            cur_file_off = align_up_sz(cur_file_off, 0x1000u);
+            phs[si].p_type = 1; /* PT_LOAD */
+            phs[si].p_flags = segs[si].p_flags;
+            phs[si].p_offset = seg_foff;
+            phs[si].p_vaddr = seg_va;
+            phs[si].p_paddr = seg_pa;
+            phs[si].p_filesz = seg_filesz;
+            phs[si].p_memsz = seg_end_va - seg_va;
+            phs[si].p_align = 0x1000;
+        }
+        free(sec_to_seg);
+
+        /* Build .symtab, .strtab, .shstrtab */
+        LVec shstr = {0}, strtab = {0}, symtab = {0};
+        lv_add_str(&shstr, "");
+        lv_add_str(&strtab, "");
+        LinkSym64 null_sym = {0};
+        lv_append(&symtab, &null_sym, sizeof(null_sym));
+
+        for (size_t i = 0; i < gsym_count; i++) {
+            if (!gsyms[i].defined) continue;
+            uint64_t va = 0;
+            if (!ld_lookup_sym(&ctx, gsyms[i].name, &va)) continue;
+            LinkSym64 ls = {0};
+            ls.st_name = lv_add_str(&strtab, gsyms[i].name);
+            uint8_t stype = gsyms[i].type == AK_STT_NOTYPE ? AK_STT_FUNC : gsyms[i].type;
+            ls.st_info = (uint8_t)((gsyms[i].bind << 4) | (stype & 0xFu));
+            ls.st_shndx = (gsyms[i].sec_idx == AK_SHN_ABS) ? AK_SHN_ABS : 1;
+            ls.st_value = va;
+            ls.st_size = gsyms[i].size;
+            lv_append(&symtab, &ls, sizeof(ls));
+        }
+        for (size_t i = 0; i < ctx.sym_count; i++) {
+            LinkSym64 ls = {0};
+            ls.st_name = lv_add_str(&strtab, ctx.syms[i].name);
+            ls.st_info = (uint8_t)((AK_STB_GLOBAL << 4) | AK_STT_NOTYPE);
+            ls.st_shndx = AK_SHN_ABS;
+            ls.st_value = ctx.syms[i].value;
+            lv_append(&symtab, &ls, sizeof(ls));
+        }
+
+        uint16_t emitted_out_cnt = 0;
+        for (size_t i = 0; i < ctx.out_sec_count; i++) {
+            if (!ctx.out_secs[i].is_discard) emitted_out_cnt++;
+        }
+        uint16_t num_shdrs = (uint16_t)(1 + emitted_out_cnt + 3); /* NULL + sections + symtab + strtab + shstrtab */
+
+        uint32_t *shn_out = (uint32_t *)ak_calloc(ctx.out_sec_count + 1, sizeof(uint32_t));
+        for (size_t i = 0; i < ctx.out_sec_count; i++) {
+            if (!ctx.out_secs[i].is_discard) shn_out[i] = lv_add_str(&shstr, ctx.out_secs[i].name);
+        }
+        uint32_t shn_symtab = lv_add_str(&shstr, ".symtab");
+        uint32_t shn_strtab = lv_add_str(&shstr, ".strtab");
+        uint32_t shn_shstrtab = lv_add_str(&shstr, ".shstrtab");
+
+        size_t symtab_off = align_up_sz(cur_file_off, 8u);
+        size_t strtab_off = align_up_sz(symtab_off + symtab.len, 8u);
+        size_t shstr_off = align_up_sz(strtab_off + strtab.len, 8u);
+        size_t shdr_off = align_up_sz(shstr_off + shstr.len, 8u);
+        size_t total_sz = shdr_off + (size_t)num_shdrs * sizeof(LinkShdr64);
+
+        uint8_t *img = (uint8_t *)ak_calloc(1, total_sz);
+        LinkEhdr64 eh = {0};
+        eh.e_ident[0] = 0x7F; eh.e_ident[1] = 'E'; eh.e_ident[2] = 'L'; eh.e_ident[3] = 'F';
+        eh.e_ident[4] = 2; eh.e_ident[5] = 1; eh.e_ident[6] = 1;
+        eh.e_type = AK_ET_EXEC;
+        eh.e_machine = eff_machine;
+        eh.e_version = 1;
+        eh.e_entry = entry_vaddr;
+        eh.e_phoff = sizeof(LinkEhdr64);
+        eh.e_shoff = shdr_off;
+        eh.e_ehsize = sizeof(LinkEhdr64);
+        eh.e_phentsize = sizeof(LinkPhdr64);
+        eh.e_phnum = phnum;
+        eh.e_shentsize = sizeof(LinkShdr64);
+        eh.e_shnum = num_shdrs;
+        eh.e_shstrndx = (uint16_t)(num_shdrs - 1);
+        memcpy(img, &eh, sizeof(eh));
+        if (phnum > 0) memcpy(img + sizeof(LinkEhdr64), phs, (size_t)phnum * sizeof(LinkPhdr64));
+
+        LinkShdr64 *sh = (LinkShdr64 *)ak_calloc(num_shdrs, sizeof(LinkShdr64));
+        uint16_t si = 1;
+        for (size_t i = 0; i < ctx.out_sec_count; i++) {
+            const LdOutSec *os = &ctx.out_secs[i];
+            if (os->is_discard) continue;
+            if (!os->is_nobits && os->data.len > 0) {
+                memcpy(img + os->file_off, os->data.buf, os->data.len);
+            }
+            sh[si].sh_name = shn_out[i];
+            sh[si].sh_type = os->is_nobits ? AK_SHT_NOBITS : AK_SHT_PROGBITS;
+            sh[si].sh_flags = os->flags;
+            sh[si].sh_addr = os->vaddr;
+            sh[si].sh_offset = os->file_off;
+            sh[si].sh_size = os->size;
+            sh[si].sh_addralign = os->align > 0 ? os->align : 1;
+            si++;
+        }
+
+        if (symtab.len > 0) memcpy(img + symtab_off, symtab.buf, symtab.len);
+        if (strtab.len > 0) memcpy(img + strtab_off, strtab.buf, strtab.len);
+        if (shstr.len > 0) memcpy(img + shstr_off, shstr.buf, shstr.len);
+
+        uint16_t str_idx = si + 1;
+        sh[si].sh_name = shn_symtab; sh[si].sh_type = AK_SHT_SYMTAB; sh[si].sh_offset = symtab_off;
+        sh[si].sh_size = symtab.len; sh[si].sh_link = str_idx; sh[si].sh_info = 1;
+        sh[si].sh_addralign = 8; sh[si].sh_entsize = sizeof(LinkSym64); si++;
+
+        sh[si].sh_name = shn_strtab; sh[si].sh_type = AK_SHT_STRTAB; sh[si].sh_offset = strtab_off;
+        sh[si].sh_size = strtab.len; sh[si].sh_addralign = 1; si++;
+
+        sh[si].sh_name = shn_shstrtab; sh[si].sh_type = AK_SHT_STRTAB; sh[si].sh_offset = shstr_off;
+        sh[si].sh_size = shstr.len; sh[si].sh_addralign = 1;
+
+        memcpy(img + shdr_off, sh, (size_t)num_shdrs * sizeof(LinkShdr64));
+        free(sh);
+        free(shn_out);
+
+        FILE *out_f = fopen(cfg->output_path, "wb");
+        if (!out_f) {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Cannot create linked binary '%s': %s", cfg->output_path, strerror(errno));
+            ok = false;
+        } else {
+            size_t wr = fwrite(img, 1, total_sz, out_f);
+            fclose(out_f);
+            if (wr != total_sz) {
+                diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                         "Short write on linked binary '%s'", cfg->output_path);
+                ok = false;
+            } else {
+                chmod(cfg->output_path, 0755);
+            }
+        }
+        free(img);
+        free(shstr.buf);
+        free(strtab.buf);
+        free(symtab.buf);
+    }
+
+    ld_tok_stream_free(&ts);
+    free(common_placed);
+    for (size_t oi = 0; oi < obj_count; oi++) free(ctx.places[oi]);
+    free(ctx.places);
+    for (size_t i = 0; i < ctx.out_sec_count; i++) {
+        free(ctx.out_secs[i].name); free(ctx.out_secs[i].phdr_name); free(ctx.out_secs[i].data.buf);
+    }
+    free(ctx.out_secs);
+    for (size_t i = 0; i < ctx.sym_count; i++) free(ctx.syms[i].name);
+    free(ctx.syms);
+    for (size_t i = 0; i < ctx.phdr_count; i++) free(ctx.phdrs[i].name);
+    free(ctx.phdrs);
+    return ok;
+}
+
 bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
     if (!cfg || !cfg->output_path) {
         diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0, "Invalid linker configuration");
@@ -229,13 +1630,7 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
     }
 
     /* 1. Collect initial objects and archive pools */
-    typedef struct {
-        ElfObj obj;
-        bool owned;
-        const ElfObj *ptr;
-    } ActiveObj;
-
-    ActiveObj *objs = NULL;
+    LinkActiveObj *objs = NULL;
     size_t obj_count = 0, obj_cap = 0;
 
     ElfObj *ar_pool = NULL;
@@ -244,7 +1639,7 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
     #define PUSH_OBJ_PTR(p, is_own) do { \
         if (obj_count == obj_cap) { \
             obj_cap = obj_cap == 0 ? 16 : obj_cap * 2; \
-            objs = (ActiveObj *)ak_realloc(objs, obj_cap * sizeof(ActiveObj)); \
+            objs = (LinkActiveObj *)ak_realloc(objs, obj_cap * sizeof(LinkActiveObj)); \
         } \
         objs[obj_count].owned = (is_own); \
         if (is_own) { objs[obj_count].obj = *(p); objs[obj_count].ptr = &objs[obj_count].obj; } \
@@ -449,6 +1844,21 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
                 g->dyn_import_idx = -1;
             }
         }
+    }
+
+    /* Dispatch custom -T linker script path before fixed-layout merging */
+    if (cfg->linker_script && cfg->linker_script[0]) {
+        if (cfg->kind != LINK_EXEC_STATIC) {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "Custom linker scripts (-T) only support static ELF executables");
+            ok = false;
+        } else if (ok) {
+            ok = link_with_script(cfg, objs, obj_count, eff_machine, gsyms, gsym_count, entry_sym, diags);
+        }
+        free(placements);
+        for (size_t i = 0; i < gsym_count; i++) free(gsyms[i].name);
+        free(gsyms);
+        goto cleanup_early;
     }
 
     /* Allocate COMMON symbols in .bss */
@@ -900,6 +2310,11 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
                                 int32_t v32 = (int32_t)((int64_t)S + r->addend - (int64_t)P);
                                 memcpy(patch, &v32, 4);
                             }
+                            break;
+                        }
+                        case AK_R_X86_64_PC64: {
+                            int64_t val64 = (int64_t)S + r->addend - (int64_t)P;
+                            memcpy(patch, &val64, 8);
                             break;
                         }
                         case AK_R_X86_64_64: {

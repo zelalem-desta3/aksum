@@ -409,6 +409,11 @@ ASTNode *ast_clone(const ASTNode *node) {
             c->as.func.is_async = node->as.func.is_async;
             c->as.func.is_extern = node->as.func.is_extern;
             c->as.func.is_variadic = node->as.func.is_variadic;
+            c->as.func.is_no_mangle = node->as.func.is_no_mangle;
+            c->as.func.is_entry = node->as.func.is_entry;
+            c->as.func.is_naked = node->as.func.is_naked;
+            c->as.func.section_name = node->as.func.section_name ? ak_strdup(node->as.func.section_name) : NULL;
+            c->as.func.align_bytes = node->as.func.align_bytes;
             c->as.func.export_name = node->as.func.export_name ? ak_strdup(node->as.func.export_name) : NULL;
             c->as.func.mangled_override = node->as.func.mangled_override ? ak_strdup(node->as.func.mangled_override) : NULL;
             break;
@@ -418,6 +423,7 @@ ASTNode *ast_clone(const ASTNode *node) {
             c->as.struct_decl.field_count = node->as.struct_decl.field_count;
             c->as.struct_decl.is_packed = node->as.struct_decl.is_packed;
             c->as.struct_decl.is_repr_c = node->as.struct_decl.is_repr_c;
+            c->as.struct_decl.align_bytes = node->as.struct_decl.align_bytes;
             if (c->as.struct_decl.field_count > 0) {
                 c->as.struct_decl.fields = (ASTStructField *)ak_calloc(c->as.struct_decl.field_count, sizeof(ASTStructField));
                 for (size_t i = 0; i < c->as.struct_decl.field_count; i++) {
@@ -576,6 +582,9 @@ ASTNode *ast_clone(const ASTNode *node) {
             c->as.var_decl.declared_type_desc = typedesc_clone(node->as.var_decl.declared_type_desc);
             c->as.var_decl.init = ast_clone(node->as.var_decl.init);
             c->as.var_decl.is_mutable = node->as.var_decl.is_mutable;
+            c->as.var_decl.is_no_mangle = node->as.var_decl.is_no_mangle;
+            c->as.var_decl.section_name = node->as.var_decl.section_name ? ak_strdup(node->as.var_decl.section_name) : NULL;
+            c->as.var_decl.align_bytes = node->as.var_decl.align_bytes;
             c->as.var_decl.tuple_name_count = node->as.var_decl.tuple_name_count;
             if (c->as.var_decl.tuple_name_count > 0) {
                 c->as.var_decl.tuple_names = (char **)ak_calloc(c->as.var_decl.tuple_name_count, sizeof(char *));
@@ -814,6 +823,9 @@ ASTNode *ast_clone(const ASTNode *node) {
         case AST_IDENTIFIER:
             c->as.ident.name = ak_strdup(node->as.ident.name);
             break;
+        case AST_ASM:
+            c->as.inline_asm.code = node->as.inline_asm.code ? ak_strdup(node->as.inline_asm.code) : NULL;
+            break;
         default:
             break;
     }
@@ -853,6 +865,7 @@ void ast_free(ASTNode *node) {
             free(node->as.func.name);
             free(node->as.func.return_struct_name);
             typedesc_free(node->as.func.return_type_desc);
+            free(node->as.func.section_name);
             free(node->as.func.export_name);
             free(node->as.func.mangled_override);
             for (size_t i = 0; i < node->as.func.param_count; i++) {
@@ -971,6 +984,7 @@ void ast_free(ASTNode *node) {
             free(node->as.var_decl.name);
             free(node->as.var_decl.declared_struct_name);
             typedesc_free(node->as.var_decl.declared_type_desc);
+            free(node->as.var_decl.section_name);
             ast_free(node->as.var_decl.init);
             for (size_t i = 0; i < node->as.var_decl.tuple_name_count; i++) {
                 free(node->as.var_decl.tuple_names[i]);
@@ -1152,6 +1166,10 @@ void ast_free(ASTNode *node) {
             free(node->as.ident.name);
             break;
 
+        case AST_ASM:
+            free(node->as.inline_asm.code);
+            break;
+
         default:
             break;
     }
@@ -1320,6 +1338,7 @@ void ast_dump(const ASTNode *node, int indent) {
         case AST_BOOL: printf("Bool %s\n", node->as.bool_lit.value ? "true" : "false"); break;
         case AST_NULL: printf("Null\n"); break;
         case AST_IDENTIFIER: printf("Identifier %s\n", node->as.ident.name); break;
+        case AST_ASM: printf("Asm \"%s\"\n", node->as.inline_asm.code ? node->as.inline_asm.code : ""); break;
         default: break;
     }
 }

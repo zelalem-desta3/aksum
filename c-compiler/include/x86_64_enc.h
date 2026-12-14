@@ -120,6 +120,7 @@ void x64_lea_rbp(X64Buf *b, X64Reg dst, int32_t disp);
 void x64_lea_rodata(X64Buf *b, X64Reg dst, uint32_t rodata_off);
 void x64_lea_data(X64Buf *b, X64Reg dst, uint32_t data_off);
 void x64_lea_lbl(X64Buf *b, X64Reg dst, uint32_t lbl);
+void x64_lea_ext_pc32(X64Buf *b, X64Reg dst, const char *sym_name);
 void x64_xor_rr32(X64Buf *b, X64Reg dst, X64Reg src);
 
 /* Integer ALU */
@@ -196,5 +197,38 @@ void x64_syscall(X64Buf *b);
 void x64_leave(X64Buf *b);
 void x64_ret(X64Buf *b);
 void x64_int3(X64Buf *b);
+
+/* Bare-metal OS instructions */
+void x64_cli(X64Buf *b);
+void x64_sti(X64Buf *b);
+void x64_hlt(X64Buf *b);
+void x64_nop(X64Buf *b);
+void x64_mfence(X64Buf *b);
+void x64_lfence(X64Buf *b);
+void x64_sfence(X64Buf *b);
+void x64_wbinvd(X64Buf *b);
+void x64_swapgs(X64Buf *b);
+void x64_ud2(X64Buf *b);
+void x64_iretq(X64Buf *b);
+void x64_int_imm8(X64Buf *b, uint8_t vec);
+void x64_pushfq(X64Buf *b);
+void x64_in_al_dx(X64Buf *b);
+void x64_in_ax_dx(X64Buf *b);
+void x64_in_eax_dx(X64Buf *b);
+void x64_out_dx_al(X64Buf *b);
+void x64_out_dx_ax(X64Buf *b);
+void x64_out_dx_eax(X64Buf *b);
+void x64_rdmsr(X64Buf *b);
+void x64_wrmsr(X64Buf *b);
+void x64_mov_r_cr(X64Buf *b, X64Reg dst, uint8_t cr_num);
+void x64_mov_cr_r(X64Buf *b, uint8_t cr_num, X64Reg src);
+void x64_invlpg_r(X64Buf *b, X64Reg base);
+void x64_lgdt_r(X64Buf *b, X64Reg base);
+void x64_lidt_r(X64Buf *b, X64Reg base);
+void x64_sgdt_r(X64Buf *b, X64Reg base);
+void x64_sidt_r(X64Buf *b, X64Reg base);
+void x64_ltr_r(X64Buf *b, X64Reg reg16);
+void x64_cpuid(X64Buf *b);
+void x64_rdtsc(X64Buf *b);
 
 #endif

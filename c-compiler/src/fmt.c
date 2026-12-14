@@ -135,6 +135,9 @@ static void fmt_expr(StrBuf *sb, const ASTNode *n) {
             }
             sb_appendf(sb, " }");
             break;
+        case AST_ASM:
+            sb_appendf(sb, "asm(\"%s\")", n->as.inline_asm.code ? n->as.inline_asm.code : "");
+            break;
         default:
             break;
     }
@@ -153,6 +156,9 @@ static void fmt_node(StrBuf *sb, const ASTNode *n, int ind) {
             break;
         case AST_VAR_DECL:
             sb_indent(sb, ind);
+            if (n->as.var_decl.is_no_mangle) sb_appendf(sb, "@no_mangle ");
+            if (n->as.var_decl.section_name) sb_appendf(sb, "@section(\"%s\") ", n->as.var_decl.section_name);
+            if (n->as.var_decl.align_bytes > 0) sb_appendf(sb, "@align(%llu) ", (unsigned long long)n->as.var_decl.align_bytes);
             sb_appendf(sb, "%s %s", n->as.var_decl.is_mutable ? "ለውጥ" : "ቋሚ", n->as.var_decl.name);
             if (n->as.var_decl.has_declared_type) {
                 sb_appendf(sb, ": %s", datatype_name(n->as.var_decl.declared_type));
@@ -232,6 +238,10 @@ static void fmt_node(StrBuf *sb, const ASTNode *n, int ind) {
             sb_indent(sb, ind);
             sb_appendf(sb, "}\n");
             break;
+        case AST_ASM:
+            sb_indent(sb, ind);
+            sb_appendf(sb, "asm(\"%s\")\n", n->as.inline_asm.code ? n->as.inline_asm.code : "");
+            break;
         default:
             sb_indent(sb, ind);
             fmt_expr(sb, n);
@@ -246,6 +256,9 @@ char *aksum_format_ast(const ASTNode *program) {
 
     for (size_t i = 0; i < program->as.program.struct_count; i++) {
         const ASTNode *st = program->as.program.structs[i];
+        if (st->as.struct_decl.is_repr_c) sb_appendf(&sb, "@repr(C)\n");
+        if (st->as.struct_decl.is_packed) sb_appendf(&sb, "@packed\n");
+        if (st->as.struct_decl.align_bytes > 0) sb_appendf(&sb, "@align(%llu)\n", (unsigned long long)st->as.struct_decl.align_bytes);
         sb_appendf(&sb, "መዋቅር %s {\n", st->as.struct_decl.name);
         for (size_t f = 0; f < st->as.struct_decl.field_count; f++) {
             sb_appendf(&sb, "    %s: %s%s\n", st->as.struct_decl.fields[f].name,
@@ -305,6 +318,11 @@ char *aksum_format_ast(const ASTNode *program) {
 
     for (size_t i = 0; i < program->as.program.function_count; i++) {
         const ASTNode *fn = program->as.program.functions[i];
+        if (fn->as.func.is_entry) sb_appendf(&sb, "@entry\n");
+        if (fn->as.func.is_no_mangle && !fn->as.func.is_entry) sb_appendf(&sb, "@no_mangle\n");
+        if (fn->as.func.is_naked) sb_appendf(&sb, "@naked\n");
+        if (fn->as.func.section_name) sb_appendf(&sb, "@section(\"%s\")\n", fn->as.func.section_name);
+        if (fn->as.func.align_bytes > 0) sb_appendf(&sb, "@align(%llu)\n", (unsigned long long)fn->as.func.align_bytes);
         sb_appendf(&sb, "%sተግባር %s(", fn->as.func.is_const ? "const " : "", fn->as.func.name);
         for (size_t p = 0; p < fn->as.func.param_count; p++) {
             if (p > 0) sb_appendf(&sb, ", ");

@@ -2185,6 +2185,77 @@ static bool emit_basic_block(WBuf *b, WasmCtx *c, const FnFrame *fr, size_t bi,
                 break;
             }
 
+            case IR_GLOBAL_ADDR:
+                em_i64(b, 0);
+                emit_store_op(b, fr, &ins->dest);
+                break;
+
+            case IR_STACK_ALLOC: {
+                int64_t sz = (ins->src1.kind == OP_IMM_I64 && ins->src1.as.imm_i64 > 0)
+                                 ? ins->src1.as.imm_i64 : 8;
+                int64_t al = (ins->src2.kind == OP_IMM_I64 && ins->src2.as.imm_i64 > 16)
+                                 ? ins->src2.as.imm_i64 : 16;
+                uint32_t alloc_sz = (uint32_t)((sz + al - 1) & ~(al - 1));
+                alloc_sz = (alloc_sz + 15u) & ~15u;
+                em_gget(b, GLB_SP);
+                em_i32(b, (int32_t)alloc_sz);
+                wb_u8(b, OP_I32_ADD);
+                em_gset(b, GLB_SP);
+                em_gget(b, GLB_SP);
+                em_i32(b, (int32_t)alloc_sz);
+                wb_u8(b, OP_I32_SUB);
+                wb_u8(b, OP_I64_EXTEND_I32_U);
+                emit_store_op(b, fr, &ins->dest);
+                break;
+            }
+
+            case IR_VLOAD: {
+                emit_load_op(b, c, fr, &ins->src1);
+                wb_u8(b, OP_I32_WRAP_I64);
+                if (ins->src2.kind != OP_NONE) {
+                    emit_load_op(b, c, fr, &ins->src2);
+                    wb_u8(b, OP_I32_WRAP_I64);
+                    wb_u8(b, OP_I32_ADD);
+                }
+                IRType dt = ins->dest.type;
+                if (dt == IR_TY_I8) em_memop(b, OP_I64_LOAD8_S, 0, 0);
+                else if (dt == IR_TY_U8 || dt == IR_TY_BOOL) em_memop(b, OP_I64_LOAD8_U, 0, 0);
+                else if (dt == IR_TY_I16) em_memop(b, OP_I64_LOAD16_S, 1, 0);
+                else if (dt == IR_TY_U16) em_memop(b, OP_I64_LOAD16_U, 1, 0);
+                else if (dt == IR_TY_I32) em_memop(b, OP_I64_LOAD32_S, 2, 0);
+                else if (dt == IR_TY_U32 || dt == IR_TY_F32) em_memop(b, OP_I64_LOAD32_U, 2, 0);
+                else em_memop(b, OP_I64_LOAD, 3, 0);
+                emit_store_op(b, fr, &ins->dest);
+                break;
+            }
+
+            case IR_VSTORE: {
+                emit_load_op(b, c, fr, &ins->dest);
+                wb_u8(b, OP_I32_WRAP_I64);
+                if (ins->src1.kind != OP_NONE) {
+                    emit_load_op(b, c, fr, &ins->src1);
+                    wb_u8(b, OP_I32_WRAP_I64);
+                    wb_u8(b, OP_I32_ADD);
+                }
+                emit_load_op(b, c, fr, &ins->src2);
+                IRType st = ins->src2.type;
+                if (st == IR_TY_I8 || st == IR_TY_U8 || st == IR_TY_BOOL) em_memop(b, OP_I64_STORE8, 0, 0);
+                else if (st == IR_TY_I16 || st == IR_TY_U16) em_memop(b, OP_I64_STORE16, 1, 0);
+                else if (st == IR_TY_I32 || st == IR_TY_U32 || st == IR_TY_F32) em_memop(b, OP_I64_STORE32, 2, 0);
+                else em_memop(b, OP_I64_STORE, 3, 0);
+                break;
+            }
+
+            case IR_HW_OP: {
+                int use_argc = ins->call_argc < *pending_cnt ? ins->call_argc : *pending_cnt;
+                *pending_cnt -= use_argc;
+                if (ins->dest.kind != OP_NONE) {
+                    em_i64(b, 0);
+                    emit_store_op(b, fr, &ins->dest);
+                }
+                break;
+            }
+
             case IR_FN_ADDR: {
                 int ui = find_user_fn_idx(c->mod, ins->call_target);
                 em_i64(b, ui >= 0 ? (int64_t)(ui + 1) : 0);
@@ -2383,7 +2454,8 @@ static bool lower_user_function(WasmCtx *c, size_t fi, DiagList *diags) {
 
     for (size_t bi = 0; bi < fn->block_count && !fr.has_addr_of; bi++) {
         for (size_t k = 0; k < fn->blocks[bi].inst_count; k++) {
-            if (fn->blocks[bi].insts[k].opcode == IR_ADDR_OF) {
+            if (fn->blocks[bi].insts[k].opcode == IR_ADDR_OF ||
+                fn->blocks[bi].insts[k].opcode == IR_STACK_ALLOC) {
                 fr.has_addr_of = true;
                 break;
             }

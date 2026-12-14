@@ -113,6 +113,11 @@ typedef enum {
     IR_PRINT_VAL,
     IR_PRINT_SPACE,
     IR_PRINT_NL,
+    IR_STACK_ALLOC,
+    IR_GLOBAL_ADDR,
+    IR_VLOAD,
+    IR_VSTORE,
+    IR_HW_OP,
     /* Terminators */
     IR_JMP,
     IR_BR,
@@ -169,6 +174,11 @@ typedef struct {
     size_t block_count;
     size_t block_cap;
     bool in_ssa;
+    bool is_no_mangle;
+    bool is_entry;
+    bool is_naked;
+    char *section_name;
+    uint64_t align_bytes;
 } IRFunction;
 
 typedef struct {
@@ -180,8 +190,24 @@ typedef struct {
 } IRExternFn;
 
 typedef struct {
+    size_t byte_offset;
+    char *sym_name;
+    int64_t addend;
+} IRGlobalReloc;
+
+typedef struct {
     char *name;
+    char *asm_name;
+    char *section_name;
     IRType type;
+    bool is_const;
+    bool is_no_mangle;
+    bool is_static_data;
+    uint64_t align_bytes;
+    size_t byte_size;
+    uint8_t *init_bytes;
+    IRGlobalReloc *relocs;
+    size_t reloc_count;
 } IRGlobal;
 
 typedef struct {

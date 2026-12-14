@@ -60,6 +60,7 @@ const char *aksum_target_name(AksumTargetArch target) {
         case AK_TARGET_AARCH64_LINUX: return "aarch64-linux-gnu";
         case AK_TARGET_WASM32_WASI: return "wasm32-wasi";
         case AK_TARGET_WASM32: return "wasm32";
+        case AK_TARGET_X86_64_NONE_ELF: return "x86_64-none-elf";
     }
     return "unknown";
 }
@@ -78,6 +79,19 @@ bool aksum_resolve_target(const char *triple_or_alias, AksumTargetInfo *out) {
         out->arch = AK_TARGET_X86_64_LINUX;
         out->canonical_triple = "x86_64-linux-gnu";
         out->llvm_triple = "x86_64-unknown-linux-gnu";
+        out->llvm_datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128";
+        out->pointer_size = 8;
+        out->native_supported = true;
+        return true;
+    }
+    if (strcmp(triple_or_alias, "x86_64-none-elf") == 0 ||
+        strcmp(triple_or_alias, "x86_64-unknown-none-elf") == 0 ||
+        strcmp(triple_or_alias, "x86_64-unknown-none") == 0 ||
+        strcmp(triple_or_alias, "x86_64-elf") == 0 ||
+        strcmp(triple_or_alias, "x86_64-freestanding") == 0) {
+        out->arch = AK_TARGET_X86_64_NONE_ELF;
+        out->canonical_triple = "x86_64-none-elf";
+        out->llvm_triple = "x86_64-unknown-none-elf";
         out->llvm_datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128";
         out->pointer_size = 8;
         out->native_supported = true;
@@ -850,7 +864,7 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
                     continue;
                 }
                 if ((ins->opcode != IR_CALL && ins->opcode != IR_FN_ADDR) || !ins->call_target) {
-                    if (ins->opcode == IR_CALL_INDIRECT) {
+                    if (ins->opcode == IR_CALL_INDIRECT || ins->opcode == IR_HW_OP) {
                         int ua = ins->call_argc < scan_arg_cnt ? ins->call_argc : scan_arg_cnt;
                         scan_arg_cnt -= ua;
                     }
@@ -982,9 +996,9 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
             const IRBasicBlock *bb = &fn->blocks[bi];
             for (size_t k = 0; k < bb->inst_count; k++) {
                 const IRInst *ins = &bb->insts[k];
-                bool writes_dest = (ins->opcode != IR_STORE && ins->opcode != IR_ARRAY_SET &&
-                                    ins->opcode != IR_STRUCT_SET && ins->opcode != IR_GLOBAL_SET &&
-                                    ins->dest.kind != OP_NONE);
+                bool writes_dest = (ins->opcode != IR_STORE && ins->opcode != IR_VSTORE &&
+                                    ins->opcode != IR_ARRAY_SET && ins->opcode != IR_STRUCT_SET &&
+                                    ins->opcode != IR_GLOBAL_SET && ins->dest.kind != OP_NONE);
                 if (writes_dest && ins->dest.kind == OP_TEMP &&
                     ins->dest.as.temp_id >= 0 && ins->dest.as.temp_id < tc) {
                     int tid = ins->dest.as.temp_id;
@@ -1597,6 +1611,96 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
                         break;
                     }
 
+                    case IR_GLOBAL_ADDR: {
+                        size_t gid = (size_t)ins->src1.as.imm_i64;
+                        IRType dty = ins->dest.type != IR_TY_VOID ? ins->dest.type : IR_TY_U64;
+                        if (llvm_ty_kind(dty) == LL_K_PTR) {
+                            char gbuf[64];
+                            snprintf(gbuf, sizeof(gbuf), "@__ak_glob.%zu", gid);
+                            emit_store_or_bind_dest(&b, &fs, &ins->dest, gbuf, IR_TY_PTR, &ssa_seq, dbg_suffix);
+                        } else {
+                            int r = ssa_seq++;
+                            lb_printf(&b, "  %%v%d = ptrtoint ptr @__ak_glob.%zu to %s%s\n",
+                                      r, gid, llvm_ty(dty), dbg_suffix);
+                            snprintf(lhs, sizeof(lhs), "%%v%d", r);
+                            emit_store_or_bind_dest(&b, &fs, &ins->dest, lhs, dty, &ssa_seq, dbg_suffix);
+                        }
+                        break;
+                    }
+
+                    case IR_STACK_ALLOC: {
+                        uint64_t sz = (ins->src1.kind == OP_IMM_I64 && ins->src1.as.imm_i64 > 0)
+                                          ? (uint64_t)ins->src1.as.imm_i64
+                                          : 8ULL;
+                        uint64_t al = (ins->src2.kind == OP_IMM_I64 && ins->src2.as.imm_i64 > 0)
+                                          ? (uint64_t)ins->src2.as.imm_i64
+                                          : 8ULL;
+                        int ap = ssa_seq++;
+                        lb_printf(&b, "  %%v%d = alloca i8, i64 %llu, align %llu%s\n",
+                                  ap, (unsigned long long)sz, (unsigned long long)al, dbg_suffix);
+                        IRType dty = ins->dest.type != IR_TY_VOID ? ins->dest.type : IR_TY_PTR;
+                        if (llvm_ty_kind(dty) == LL_K_PTR) {
+                            snprintf(lhs, sizeof(lhs), "%%v%d", ap);
+                            emit_store_or_bind_dest(&b, &fs, &ins->dest, lhs, IR_TY_PTR, &ssa_seq, dbg_suffix);
+                        } else {
+                            int pi = ssa_seq++;
+                            lb_printf(&b, "  %%v%d = ptrtoint ptr %%v%d to %s%s\n",
+                                      pi, ap, llvm_ty(dty), dbg_suffix);
+                            snprintf(lhs, sizeof(lhs), "%%v%d", pi);
+                            emit_store_or_bind_dest(&b, &fs, &ins->dest, lhs, dty, &ssa_seq, dbg_suffix);
+                        }
+                        break;
+                    }
+
+                    case IR_VLOAD: {
+                        emit_load_typed(&b, mod, &fs, &ins->src1, IR_TY_PTR, &ssa_seq, r1, sizeof(r1));
+                        if (ins->src2.kind != OP_NONE) {
+                            emit_load_typed(&b, mod, &fs, &ins->src2, IR_TY_I64, &ssa_seq, r2, sizeof(r2));
+                            int gp = ssa_seq++;
+                            lb_printf(&b, "  %%v%d = getelementptr i8, ptr %s, i64 %s%s\n", gp, r1, r2, dbg_suffix);
+                            snprintf(r1, sizeof(r1), "%%v%d", gp);
+                        }
+                        IRType dt = ins->dest.type != IR_TY_VOID ? ins->dest.type : IR_TY_I64;
+                        int res = ssa_seq++;
+                        const char *ldt = llvm_ty(dt);
+                        int align = (llvm_ty_kind(dt) == LL_K_I8) ? 1 :
+                                    (llvm_ty_kind(dt) == LL_K_I16) ? 2 :
+                                    (llvm_ty_kind(dt) == LL_K_I32 || llvm_ty_kind(dt) == LL_K_F32) ? 4 : 8;
+                        lb_printf(&b, "  %%v%d = load volatile %s, ptr %s, align %d%s\n", res, ldt, r1, align, dbg_suffix);
+                        snprintf(lhs, sizeof(lhs), "%%v%d", res);
+                        emit_store_or_bind_dest(&b, &fs, &ins->dest, lhs, dt, &ssa_seq, dbg_suffix);
+                        break;
+                    }
+
+                    case IR_VSTORE: {
+                        emit_load_typed(&b, mod, &fs, &ins->dest, IR_TY_PTR, &ssa_seq, r1, sizeof(r1));
+                        if (ins->src1.kind != OP_NONE) {
+                            emit_load_typed(&b, mod, &fs, &ins->src1, IR_TY_I64, &ssa_seq, r2, sizeof(r2));
+                            int gp = ssa_seq++;
+                            lb_printf(&b, "  %%v%d = getelementptr i8, ptr %s, i64 %s%s\n", gp, r1, r2, dbg_suffix);
+                            snprintf(r1, sizeof(r1), "%%v%d", gp);
+                        }
+                        IRType st = ins->src2.type != IR_TY_VOID ? ins->src2.type : IR_TY_I64;
+                        emit_load_typed(&b, mod, &fs, &ins->src2, st, &ssa_seq, r3, sizeof(r3));
+                        int align = (llvm_ty_kind(st) == LL_K_I8) ? 1 :
+                                    (llvm_ty_kind(st) == LL_K_I16) ? 2 :
+                                    (llvm_ty_kind(st) == LL_K_I32 || llvm_ty_kind(st) == LL_K_F32) ? 4 : 8;
+                        lb_printf(&b, "  store volatile %s %s, ptr %s, align %d%s\n", llvm_ty(st), r3, r1, align, dbg_suffix);
+                        break;
+                    }
+
+                    case IR_HW_OP: {
+                        int use_argc = ins->call_argc < arg_cnt ? ins->call_argc : arg_cnt;
+                        arg_cnt -= use_argc;
+                        if (ins->dest.kind != OP_NONE) {
+                            IRType dty = ins->dest.type != IR_TY_VOID ? ins->dest.type : IR_TY_I64;
+                            emit_store_or_bind_dest(&b, &fs, &ins->dest,
+                                                    llvm_ty_kind(dty) == LL_K_PTR ? "null" : "0",
+                                                    dty, &ssa_seq, dbg_suffix);
+                        }
+                        break;
+                    }
+
                     case IR_ARRAY_NEW: {
                         emit_load_typed(&b, mod, &fs, &ins->src1, IR_TY_I64, &ssa_seq, r1, sizeof(r1));
                         emit_load_typed(&b, mod, &fs, &ins->src2, IR_TY_I64, &ssa_seq, r2, sizeof(r2));
@@ -1951,9 +2055,13 @@ static bool native_x86_64_build(const AksumBackendCompileRequest *req, DiagList 
         snprintf(asm_copy, sizeof(asm_copy), "%s.s", req->out_path);
         codegen_x86_64_emit(req->mod, asm_copy, diags);
     }
-    CodegenBuildOpts empty_opts = {0};
-    const CodegenBuildOpts *opts = req->build_opts ? req->build_opts : &empty_opts;
-    return codegen_elf64_build_with_opts(req->mod, req->out_path, opts, diags);
+    CodegenBuildOpts opts = {0};
+    if (req->build_opts) opts = *req->build_opts;
+    if (req->target == AK_TARGET_X86_64_NONE_ELF) {
+        opts.bare_metal = true;
+        opts.freestanding = true;
+    }
+    return codegen_elf64_build_with_opts(req->mod, req->out_path, &opts, diags);
 }
 
 static bool native_arm64_emit_asm(const IRModule *mod, AksumTargetArch target,

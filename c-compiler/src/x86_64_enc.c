@@ -677,3 +677,95 @@ void x64_cvttss2si(X64Buf *b, X64Reg dst, X64Xmm src) {
     emit_u8(b, modrm(3, (uint8_t)dst, (uint8_t)src));
 }
 
+void x64_lea_ext_pc32(X64Buf *b, X64Reg dst, const char *sym_name) {
+    emit_rex(b, true, dst >= 8, false, false);
+    emit_u8(b, 0x8Du);
+    emit_u8(b, modrm(0, (uint8_t)dst, 5));
+    add_fixup_ext(b, X64_FIXUP_EXT_PC32, b->len, 0, sym_name);
+    emit_i32(b, 0);
+}
+
+void x64_cli(X64Buf *b) { emit_u8(b, 0xFAu); }
+void x64_sti(X64Buf *b) { emit_u8(b, 0xFBu); }
+void x64_hlt(X64Buf *b) { emit_u8(b, 0xF4u); }
+void x64_nop(X64Buf *b) { emit_u8(b, 0x90u); }
+
+void x64_mfence(X64Buf *b) { emit_u8(b, 0x0Fu); emit_u8(b, 0xAEu); emit_u8(b, 0xF0u); }
+void x64_lfence(X64Buf *b) { emit_u8(b, 0x0Fu); emit_u8(b, 0xAEu); emit_u8(b, 0xE8u); }
+void x64_sfence(X64Buf *b) { emit_u8(b, 0x0Fu); emit_u8(b, 0xAEu); emit_u8(b, 0xF8u); }
+void x64_wbinvd(X64Buf *b) { emit_u8(b, 0x0Fu); emit_u8(b, 0x09u); }
+void x64_swapgs(X64Buf *b) { emit_u8(b, 0x0Fu); emit_u8(b, 0x01u); emit_u8(b, 0xF8u); }
+void x64_ud2(X64Buf *b)    { emit_u8(b, 0x0Fu); emit_u8(b, 0x0Bu); }
+void x64_iretq(X64Buf *b)  { emit_u8(b, 0x48u); emit_u8(b, 0xCFu); }
+void x64_int_imm8(X64Buf *b, uint8_t vec) { emit_u8(b, 0xCDu); emit_u8(b, vec); }
+void x64_pushfq(X64Buf *b) { emit_u8(b, 0x9Cu); }
+
+void x64_in_al_dx(X64Buf *b)   { emit_u8(b, 0xECu); }
+void x64_in_ax_dx(X64Buf *b)   { emit_u8(b, 0x66u); emit_u8(b, 0xEDu); }
+void x64_in_eax_dx(X64Buf *b)  { emit_u8(b, 0xEDu); }
+void x64_out_dx_al(X64Buf *b)  { emit_u8(b, 0xEEu); }
+void x64_out_dx_ax(X64Buf *b)  { emit_u8(b, 0x66u); emit_u8(b, 0xEFu); }
+void x64_out_dx_eax(X64Buf *b) { emit_u8(b, 0xEFu); }
+
+void x64_rdmsr(X64Buf *b) { emit_u8(b, 0x0Fu); emit_u8(b, 0x32u); }
+void x64_wrmsr(X64Buf *b) { emit_u8(b, 0x0Fu); emit_u8(b, 0x30u); }
+
+void x64_mov_r_cr(X64Buf *b, X64Reg dst, uint8_t cr_num) {
+    emit_rex(b, false, cr_num >= 8, false, dst >= 8);
+    emit_u8(b, 0x0Fu);
+    emit_u8(b, 0x20u);
+    emit_u8(b, modrm(3, cr_num & 7u, (uint8_t)dst));
+}
+
+void x64_mov_cr_r(X64Buf *b, uint8_t cr_num, X64Reg src) {
+    emit_rex(b, false, cr_num >= 8, false, src >= 8);
+    emit_u8(b, 0x0Fu);
+    emit_u8(b, 0x22u);
+    emit_u8(b, modrm(3, cr_num & 7u, (uint8_t)src));
+}
+
+void x64_invlpg_r(X64Buf *b, X64Reg base) {
+    emit_rex(b, false, false, false, base >= 8);
+    emit_u8(b, 0x0Fu);
+    emit_u8(b, 0x01u);
+    emit_base_disp32(b, 7, base, 0);
+}
+
+void x64_lgdt_r(X64Buf *b, X64Reg base) {
+    emit_rex(b, false, false, false, base >= 8);
+    emit_u8(b, 0x0Fu);
+    emit_u8(b, 0x01u);
+    emit_base_disp32(b, 2, base, 0);
+}
+
+void x64_lidt_r(X64Buf *b, X64Reg base) {
+    emit_rex(b, false, false, false, base >= 8);
+    emit_u8(b, 0x0Fu);
+    emit_u8(b, 0x01u);
+    emit_base_disp32(b, 3, base, 0);
+}
+
+void x64_sgdt_r(X64Buf *b, X64Reg base) {
+    emit_rex(b, false, false, false, base >= 8);
+    emit_u8(b, 0x0Fu);
+    emit_u8(b, 0x01u);
+    emit_base_disp32(b, 0, base, 0);
+}
+
+void x64_sidt_r(X64Buf *b, X64Reg base) {
+    emit_rex(b, false, false, false, base >= 8);
+    emit_u8(b, 0x0Fu);
+    emit_u8(b, 0x01u);
+    emit_base_disp32(b, 1, base, 0);
+}
+
+void x64_ltr_r(X64Buf *b, X64Reg reg16) {
+    emit_rex(b, false, false, false, reg16 >= 8);
+    emit_u8(b, 0x0Fu);
+    emit_u8(b, 0x00u);
+    emit_u8(b, modrm(3, 3, (uint8_t)reg16));
+}
+
+void x64_cpuid(X64Buf *b) { emit_u8(b, 0x0Fu); emit_u8(b, 0xA2u); }
+void x64_rdtsc(X64Buf *b) { emit_u8(b, 0x0Fu); emit_u8(b, 0x31u); }
+

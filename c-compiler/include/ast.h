@@ -104,7 +104,8 @@ typedef enum {
     AST_CHAR,
     AST_BOOL,
     AST_NULL,
-    AST_IDENTIFIER
+    AST_IDENTIFIER,
+    AST_ASM
 } ASTNodeKind;
 
 typedef struct ASTNode ASTNode;
@@ -259,6 +260,11 @@ struct ASTNode {
             bool is_async;
             bool is_extern;
             bool is_variadic;
+            bool is_no_mangle;
+            bool is_entry;
+            bool is_naked;
+            char *section_name;
+            uint64_t align_bytes;
             char *export_name;
             char *mangled_override;
         } func;
@@ -274,6 +280,7 @@ struct ASTNode {
             size_t lifetime_param_count;
             bool is_packed;
             bool is_repr_c;
+            uint64_t align_bytes;
         } struct_decl;
 
         struct {
@@ -327,6 +334,9 @@ struct ASTNode {
             TypeDesc *declared_type_desc;
             ASTNode *init;
             bool is_mutable;
+            bool is_no_mangle;
+            char *section_name;
+            uint64_t align_bytes;
             char **tuple_names;
             size_t tuple_name_count;
         } var_decl;
@@ -510,6 +520,10 @@ struct ASTNode {
         struct {
             char *name;
         } ident;
+
+        struct {
+            char *code;
+        } inline_asm;
     } as;
 };
 

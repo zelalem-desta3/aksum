@@ -24,6 +24,8 @@ typedef struct {
     size_t lib_dir_count;
     const char *output_path;
     const char *entry_symbol;       /* default "_start" */
+    const char *linker_script;      /* optional -T linker.ld */
+    uint64_t stack_size;            /* optional --stack-size for PROVIDE/__stack_top */
     const char *soname;             /* optional DT_SONAME for LINK_SHARED_LIB */
     LinkOutputKind kind;
     uint16_t machine;               /* 0 = infer from input objects (AK_EM_X86_64 or AK_EM_AARCH64) */
