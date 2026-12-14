@@ -40,6 +40,7 @@ typedef enum {
     TOKEN_FLOAT,
     TOKEN_STRING,
     TOKEN_CHAR,
+    TOKEN_LIFETIME,
 
     /* Operators */
     TOKEN_PLUS = 300,
@@ -90,6 +91,20 @@ typedef enum {
     TOKEN_RBRACKET
 } TokenType;
 
+typedef enum {
+    TOK_SUFFIX_NONE = 0,
+    TOK_SUFFIX_I8,
+    TOK_SUFFIX_U8,
+    TOK_SUFFIX_I16,
+    TOK_SUFFIX_U16,
+    TOK_SUFFIX_I32,
+    TOK_SUFFIX_U32,
+    TOK_SUFFIX_I64,
+    TOK_SUFFIX_U64,
+    TOK_SUFFIX_F32,
+    TOK_SUFFIX_F64
+} TokenNumSuffix;
+
 typedef struct {
     TokenType type;
     char *lexeme;
@@ -102,6 +117,7 @@ typedef struct {
     char *string_value;
     bool bool_value;
     bool is_geez_keyword;
+    TokenNumSuffix num_suffix;
 } Token;
 
 typedef struct {

@@ -73,6 +73,7 @@ void scope_free(Scope *scope) {
     for (size_t i = 0; i < scope->count; i++) {
         free(scope->symbols[i].name);
         free(scope->symbols[i].struct_name);
+        free(scope->symbols[i].lifetime);
         typedesc_free(scope->symbols[i].type_desc);
     }
     free(scope->symbols);
@@ -137,6 +138,7 @@ bool scope_insert(Scope *scope, const Symbol *sym) {
     Symbol copy = *sym;
     copy.name = ak_strdup(sym->name);
     copy.struct_name = sym->struct_name ? ak_strdup(sym->struct_name) : NULL;
+    copy.lifetime = sym->lifetime ? ak_strdup(sym->lifetime) : NULL;
     copy.type_desc = typedesc_clone(sym->type_desc);
     scope->symbols[scope->count++] = copy;
     return true;

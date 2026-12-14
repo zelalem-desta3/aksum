@@ -1153,6 +1153,24 @@ static bool emit_ir_module_code(const IRModule *mod, X64Buf *code, const uint32_
                         break;
                     }
 
+                    case IR_GLOBAL_GET: {
+                        uint32_t gid = (uint32_t)ins->src1.as.imm_i64;
+                        uint32_t bss_off = (inline_rt ? (uint32_t)inline_rt->bss_size : 0u) + gid * 8u;
+                        x64_lea_data(code, X64_RCX, bss_off);
+                        x64_mov_mem_load(code, X64_RAX, X64_RCX, 0);
+                        emit_store(code, fn, &ins->dest, X64_RAX);
+                        break;
+                    }
+
+                    case IR_GLOBAL_SET: {
+                        uint32_t gid = (uint32_t)ins->src1.as.imm_i64;
+                        uint32_t bss_off = (inline_rt ? (uint32_t)inline_rt->bss_size : 0u) + gid * 8u;
+                        emit_load(code, fn, &ins->src2, str_ro_offs, X64_RAX);
+                        x64_lea_data(code, X64_RCX, bss_off);
+                        x64_mov_mem_store(code, X64_RCX, 0, X64_RAX);
+                        break;
+                    }
+
                     case IR_ARG:
                         if (pending_count == pending_cap) {
                             pending_cap = pending_cap == 0 ? 8 : pending_cap * 2;
@@ -1507,7 +1525,7 @@ static bool codegen_elf64_build_module_obj_ex(const IRModule *mod, ElfObj *out_o
                                   out_dbg_vars, out_dbg_var_count, diags);
     uint16_t sec_text = 0;
     if (ok) {
-        ok = finalize_x64buf_to_elfobj(out_obj, &code, &ro, 0, &sec_text, diags);
+        ok = finalize_x64buf_to_elfobj(out_obj, &code, &ro, mod->global_count * 8u, &sec_text, diags);
     }
 
     if (ok) {
@@ -1691,7 +1709,7 @@ static bool codegen_build_direct_static_exe(const IRModule *mod, const char *exe
     spec.text_size = code.len;
     spec.rodata = ro.buf;
     spec.rodata_size = ro.len;
-    spec.bss_size = rt.bss_size;
+    spec.bss_size = rt.bss_size + mod->global_count * 8u;
     spec.text_vaddr = text_vaddr;
     spec.rodata_vaddr = rodata_vaddr;
     spec.data_vaddr = data_vaddr;

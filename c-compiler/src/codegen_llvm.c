@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "backend.h"
+#include "codegen_wasm.h"
 #include "codegen_x86_64.h"
 #include "mem.h"
 #include "toolchain.h"
@@ -57,6 +58,8 @@ const char *aksum_target_name(AksumTargetArch target) {
         case AK_TARGET_LLVM_IR: return "llvm-ir";
         case AK_TARGET_AARCH64_EXPERIMENTAL: return "aarch64-linux-experimental";
         case AK_TARGET_AARCH64_LINUX: return "aarch64-linux-gnu";
+        case AK_TARGET_WASM32_WASI: return "wasm32-wasi";
+        case AK_TARGET_WASM32: return "wasm32";
     }
     return "unknown";
 }
@@ -91,6 +94,28 @@ bool aksum_resolve_target(const char *triple_or_alias, AksumTargetInfo *out) {
         out->llvm_triple = "aarch64-unknown-linux-gnu";
         out->llvm_datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128";
         out->pointer_size = 8;
+        out->native_supported = true;
+        return true;
+    }
+    if (strcmp(triple_or_alias, "wasm32-wasi") == 0 ||
+        strcmp(triple_or_alias, "wasm32-unknown-wasi") == 0 ||
+        strcmp(triple_or_alias, "wasi") == 0) {
+        out->arch = AK_TARGET_WASM32_WASI;
+        out->canonical_triple = "wasm32-wasi";
+        out->llvm_triple = "wasm32-unknown-wasi";
+        out->llvm_datalayout = "e-m:e-p:32:32-i64:64-n32:64-S128";
+        out->pointer_size = 4;
+        out->native_supported = true;
+        return true;
+    }
+    if (strcmp(triple_or_alias, "wasm32") == 0 ||
+        strcmp(triple_or_alias, "wasm32-unknown-unknown") == 0 ||
+        strcmp(triple_or_alias, "wasm") == 0) {
+        out->arch = AK_TARGET_WASM32;
+        out->canonical_triple = "wasm32";
+        out->llvm_triple = "wasm32-unknown-unknown";
+        out->llvm_datalayout = "e-m:e-p:32:32-i64:64-n32:64-S128";
+        out->pointer_size = 4;
         out->native_supported = true;
         return true;
     }
@@ -363,6 +388,11 @@ static void emit_load_typed(LlvmBuf *b, const IRModule *mod, const LlvmFnState *
             return;
 
         case OP_IMM_F64:
+            if (want_ty == IR_TY_BOOL) {
+                bool nonzero = isnan(op->as.imm_f64) || (op->as.imm_f64 != 0.0);
+                snprintf(out, out_sz, "%s", nonzero ? "1" : "0");
+                return;
+            }
             if (wk == LL_K_F32 || wk == LL_K_F64) {
                 format_llvm_fp_literal(op->as.imm_f64, want_ty, out, out_sz);
                 return;
@@ -504,12 +534,20 @@ typedef struct {
 
 static bool lookup_builtin_rt_sig(const char *sym, LlvmCallSig *out) {
     memset(out, 0, sizeof(*out));
+    if (strcmp(sym, "aksum_rt_init") == 0 || strcmp(sym, "aksum_rt_shutdown") == 0 ||
+        strcmp(sym, "aksum_rt_print_nl") == 0 || strcmp(sym, "aksum_rt_print_space") == 0) {
+        out->ret_ty = IR_TY_VOID; out->param_count = 0; return true;
+    }
     if (strcmp(sym, "aksum_rt_print_i64") == 0 ||
-        strcmp(sym, "aksum_rt_print_u64") == 0 ||
         strcmp(sym, "aksum_rt_print_bool") == 0 ||
-        strcmp(sym, "aksum_rt_print_char") == 0 ||
         strcmp(sym, "aksum_rt_print_array") == 0) {
         out->ret_ty = IR_TY_VOID; out->param_count = 1; out->param_types[0] = IR_TY_I64; return true;
+    }
+    if (strcmp(sym, "aksum_rt_print_u64") == 0) {
+        out->ret_ty = IR_TY_VOID; out->param_count = 1; out->param_types[0] = IR_TY_U64; return true;
+    }
+    if (strcmp(sym, "aksum_rt_print_char") == 0) {
+        out->ret_ty = IR_TY_VOID; out->param_count = 1; out->param_types[0] = IR_TY_PTR; return true;
     }
     if (strcmp(sym, "aksum_rt_print_f64") == 0) {
         out->ret_ty = IR_TY_VOID; out->param_count = 1; out->param_types[0] = IR_TY_F64; return true;
@@ -517,11 +555,53 @@ static bool lookup_builtin_rt_sig(const char *sym, LlvmCallSig *out) {
     if (strcmp(sym, "aksum_rt_print_str") == 0) {
         out->ret_ty = IR_TY_VOID; out->param_count = 1; out->param_types[0] = IR_TY_STR; return true;
     }
-    if (strcmp(sym, "aksum_rt_print_nl") == 0 || strcmp(sym, "aksum_rt_print_space") == 0) {
-        out->ret_ty = IR_TY_VOID; out->param_count = 0; return true;
+    if (strcmp(sym, "aksum_rt_alloc") == 0) {
+        out->ret_ty = IR_TY_PTR; out->param_count = 1; out->param_types[0] = IR_TY_I64; return true;
     }
-    if (strcmp(sym, "aksum_rt_str_len") == 0) {
+    if (strcmp(sym, "aksum_rt_free") == 0) {
+        out->ret_ty = IR_TY_VOID; out->param_count = 1; out->param_types[0] = IR_TY_PTR; return true;
+    }
+    if (strcmp(sym, "aksum_rt_memcpy") == 0) {
+        out->ret_ty = IR_TY_PTR; out->param_count = 3;
+        out->param_types[0] = IR_TY_PTR; out->param_types[1] = IR_TY_PTR; out->param_types[2] = IR_TY_I64;
+        return true;
+    }
+    if (strcmp(sym, "aksum_rt_mem_live_bytes") == 0 || strcmp(sym, "aksum_rt_mem_peak_bytes") == 0 ||
+        strcmp(sym, "aksum_rt_mem_alloc_count") == 0 || strcmp(sym, "aksum_rt_mem_free_count") == 0 ||
+        strcmp(sym, "aksum_rt_argc") == 0) {
+        out->ret_ty = IR_TY_I64; out->param_count = 0; return true;
+    }
+    if (strcmp(sym, "aksum_rt_div_check") == 0) {
+        out->ret_ty = IR_TY_VOID; out->param_count = 3;
+        out->param_types[0] = IR_TY_I64; out->param_types[1] = IR_TY_I64; out->param_types[2] = IR_TY_I64;
+        return true;
+    }
+    if (strcmp(sym, "aksum_rt_str_len") == 0 || strcmp(sym, "aksum_rt_str_byte_len") == 0 ||
+        strcmp(sym, "aksum_rt_str_ptr") == 0) {
         out->ret_ty = IR_TY_I64; out->param_count = 1; out->param_types[0] = IR_TY_STR; return true;
+    }
+    if (strcmp(sym, "aksum_rt_ptr_to_str") == 0 || strcmp(sym, "aksum_rt_i64_to_str") == 0 ||
+        strcmp(sym, "aksum_rt_to_geez_num") == 0 || strcmp(sym, "aksum_rt_bool_to_str") == 0 ||
+        strcmp(sym, "aksum_rt_argv") == 0) {
+        out->ret_ty = IR_TY_STR; out->param_count = 1; out->param_types[0] = IR_TY_I64; return true;
+    }
+    if (strcmp(sym, "aksum_rt_u64_to_str") == 0) {
+        out->ret_ty = IR_TY_STR; out->param_count = 1; out->param_types[0] = IR_TY_U64; return true;
+    }
+    if (strcmp(sym, "aksum_rt_f64_to_str") == 0 || strcmp(sym, "aksum_rt_f_to_str") == 0) {
+        out->ret_ty = IR_TY_STR; out->param_count = 1; out->param_types[0] = IR_TY_F64; return true;
+    }
+    if (strcmp(sym, "aksum_rt_read_line") == 0) {
+        out->ret_ty = IR_TY_STR; out->param_count = 0; return true;
+    }
+    if (strcmp(sym, "aksum_rt_file_read") == 0) {
+        out->ret_ty = IR_TY_STR; out->param_count = 1; out->param_types[0] = IR_TY_STR; return true;
+    }
+    if (strcmp(sym, "aksum_rt_file_write") == 0) {
+        out->ret_ty = IR_TY_I64; out->param_count = 2; out->param_types[0] = IR_TY_STR; out->param_types[1] = IR_TY_STR; return true;
+    }
+    if (strcmp(sym, "aksum_rt_str_char_at") == 0) {
+        out->ret_ty = IR_TY_CHAR; out->param_count = 2; out->param_types[0] = IR_TY_STR; out->param_types[1] = IR_TY_I64; return true;
     }
     if (strcmp(sym, "aksum_rt_str_concat") == 0) {
         out->ret_ty = IR_TY_STR; out->param_count = 2; out->param_types[0] = IR_TY_STR; out->param_types[1] = IR_TY_STR; return true;
@@ -534,6 +614,12 @@ static bool lookup_builtin_rt_sig(const char *sym, LlvmCallSig *out) {
     }
     if (strcmp(sym, "aksum_rt_array_push") == 0) {
         out->ret_ty = IR_TY_VOID; out->param_count = 2; out->param_types[0] = IR_TY_I64; out->param_types[1] = IR_TY_I64; return true;
+    }
+    if (strcmp(sym, "aksum_rt_array_len") == 0 || strcmp(sym, "aksum_rt_abs") == 0) {
+        out->ret_ty = IR_TY_I64; out->param_count = 1; out->param_types[0] = IR_TY_I64; return true;
+    }
+    if (strcmp(sym, "aksum_rt_min") == 0 || strcmp(sym, "aksum_rt_max") == 0) {
+        out->ret_ty = IR_TY_I64; out->param_count = 2; out->param_types[0] = IR_TY_I64; out->param_types[1] = IR_TY_I64; return true;
     }
     if (strcmp(sym, "aksum_rt_array_get") == 0) {
         out->ret_ty = IR_TY_I64; out->param_count = 4;
@@ -559,6 +645,49 @@ static bool lookup_builtin_rt_sig(const char *sym, LlvmCallSig *out) {
     if (strcmp(sym, "aksum_rt_syscall6") == 0) {
         out->ret_ty = IR_TY_I64; out->param_count = 7;
         for (int i = 0; i < 7; i++) out->param_types[i] = IR_TY_I64;
+        return true;
+    }
+    if (strcmp(sym, "aksum_rt_ccall") == 0) {
+        out->ret_ty = IR_TY_I64; out->param_count = 7;
+        out->param_types[0] = IR_TY_PTR;
+        for (int i = 1; i < 7; i++) out->param_types[i] = IR_TY_I64;
+        return true;
+    }
+    if (strcmp(sym, "aksum_rt_mem_read8") == 0 || strcmp(sym, "aksum_rt_mem_read64") == 0) {
+        out->ret_ty = IR_TY_I64; out->param_count = 2; out->param_types[0] = IR_TY_I64; out->param_types[1] = IR_TY_I64; return true;
+    }
+    if (strcmp(sym, "aksum_rt_mem_write8") == 0 || strcmp(sym, "aksum_rt_mem_write64") == 0) {
+        out->ret_ty = IR_TY_VOID; out->param_count = 3;
+        for (int i = 0; i < 3; i++) out->param_types[i] = IR_TY_I64;
+        return true;
+    }
+    if (strcmp(sym, "aksum_rt_sqrt") == 0) {
+        out->ret_ty = IR_TY_F64; out->param_count = 1; out->param_types[0] = IR_TY_F64; return true;
+    }
+    if (strcmp(sym, "aksum_rt_f_to_i") == 0) {
+        out->ret_ty = IR_TY_I64; out->param_count = 1; out->param_types[0] = IR_TY_F64; return true;
+    }
+    if (strcmp(sym, "aksum_rt_i_to_f") == 0) {
+        out->ret_ty = IR_TY_F64; out->param_count = 1; out->param_types[0] = IR_TY_I64; return true;
+    }
+    if (strcmp(sym, "aksum_rt_thread_spawn") == 0) {
+        out->ret_ty = IR_TY_PTR; out->param_count = 2; out->param_types[0] = IR_TY_PTR; out->param_types[1] = IR_TY_PTR; return true;
+    }
+    if (strcmp(sym, "aksum_rt_thread_join") == 0) {
+        out->ret_ty = IR_TY_I64; out->param_count = 1; out->param_types[0] = IR_TY_PTR; return true;
+    }
+    if (strcmp(sym, "aksum_rt_atomic_load") == 0) {
+        out->ret_ty = IR_TY_I64; out->param_count = 1; out->param_types[0] = IR_TY_I64; return true;
+    }
+    if (strcmp(sym, "aksum_rt_atomic_store") == 0) {
+        out->ret_ty = IR_TY_VOID; out->param_count = 2; out->param_types[0] = IR_TY_I64; out->param_types[1] = IR_TY_I64; return true;
+    }
+    if (strcmp(sym, "aksum_rt_atomic_add") == 0) {
+        out->ret_ty = IR_TY_I64; out->param_count = 2; out->param_types[0] = IR_TY_I64; out->param_types[1] = IR_TY_I64; return true;
+    }
+    if (strcmp(sym, "aksum_rt_atomic_cas") == 0) {
+        out->ret_ty = IR_TY_I64; out->param_count = 3;
+        out->param_types[0] = IR_TY_I64; out->param_types[1] = IR_TY_I64; out->param_types[2] = IR_TY_I64;
         return true;
     }
     return false;
@@ -607,6 +736,10 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
     AksumTargetInfo tinfo = {0};
     if (target == AK_TARGET_AARCH64_LINUX || target == AK_TARGET_AARCH64_EXPERIMENTAL) {
         aksum_resolve_target("aarch64-linux-gnu", &tinfo);
+    } else if (target == AK_TARGET_WASM32_WASI) {
+        aksum_resolve_target("wasm32-wasi", &tinfo);
+    } else if (target == AK_TARGET_WASM32) {
+        aksum_resolve_target("wasm32", &tinfo);
     } else {
         aksum_resolve_target("x86_64-linux-gnu", &tinfo);
     }
@@ -625,7 +758,7 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
         snprintf(src_dir, sizeof(src_dir), "/");
     }
 
-    lb_printf(&b, "; Generated by AKSUM 2.2 Typed SSA LLVM IR Backend\n");
+    lb_printf(&b, "; Generated by AKSUM 2.3 Typed SSA LLVM IR Backend\n");
     lb_printf(&b, "; source_file = \"%s\"\n", src_path);
     lb_printf(&b, "target datalayout = \"%s\"\n", tinfo.llvm_datalayout);
     lb_printf(&b, "target triple = \"%s\"\n\n", tinfo.llvm_triple);
@@ -638,6 +771,10 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
         lb_printf(&b, ", align 1\n");
     }
     if (mod->string_count > 0) lb_printf(&b, "\n");
+    for (size_t g = 0; g < mod->global_count; g++) {
+        lb_printf(&b, "@__ak_glob.%zu = internal global i64 0, align 8\n", g);
+    }
+    if (mod->global_count > 0) lb_printf(&b, "\n");
 
     /* Typed runtime helper declarations matching C ABI */
     lb_printf(&b, "declare void @aksum_rt_init()\n");
@@ -683,19 +820,46 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
         "aksum_rt_struct_get", "aksum_rt_struct_set", "aksum_rt_print_array",
         "aksum_rt_str_len", "aksum_rt_syscall6", NULL
     };
-    const char *extra_decl[128];
-    int extra_decl_argc[128];
-    bool extra_decl_void[128];
-    IRType extra_decl_ret[128];
+    typedef struct {
+        const char *sym;
+        int argc;
+        bool is_void;
+        IRType ret_ty;
+        IRType *param_types;
+    } ExtraDeclRec;
+    ExtraDeclRec *extra_decls = NULL;
     size_t extra_decl_cnt = 0;
+    size_t extra_decl_cap = 0;
+    IRType *scan_arg_tys = NULL;
+    int scan_arg_cnt = 0;
+    int scan_arg_cap = 0;
+
     for (size_t f = 0; f < mod->function_count; f++) {
         const IRFunction *fn = &mod->functions[f];
+        scan_arg_cnt = 0;
         for (size_t bi = 0; bi < fn->block_count; bi++) {
             const IRBasicBlock *bb = &fn->blocks[bi];
             for (size_t k = 0; k < bb->inst_count; k++) {
                 const IRInst *ins = &bb->insts[k];
-                if ((ins->opcode != IR_CALL && ins->opcode != IR_FN_ADDR) || !ins->call_target) continue;
+                if (ins->opcode == IR_ARG) {
+                    if (scan_arg_cnt == scan_arg_cap) {
+                        scan_arg_cap = scan_arg_cap == 0 ? 16 : scan_arg_cap * 2;
+                        scan_arg_tys = (IRType *)ak_realloc(scan_arg_tys, (size_t)scan_arg_cap * sizeof(IRType));
+                    }
+                    scan_arg_tys[scan_arg_cnt++] = ins->src1.type != IR_TY_VOID ? ins->src1.type : IR_TY_I64;
+                    continue;
+                }
+                if ((ins->opcode != IR_CALL && ins->opcode != IR_FN_ADDR) || !ins->call_target) {
+                    if (ins->opcode == IR_CALL_INDIRECT) {
+                        int ua = ins->call_argc < scan_arg_cnt ? ins->call_argc : scan_arg_cnt;
+                        scan_arg_cnt -= ua;
+                    }
+                    continue;
+                }
                 const char *sym = ins->call_target;
+                int use_argc = (ins->opcode == IR_CALL)
+                                   ? (ins->call_argc < scan_arg_cnt ? ins->call_argc : scan_arg_cnt)
+                                   : 0;
                 bool known = false;
                 for (int p = 0; predecl_syms[p]; p++) {
                     if (strcmp(predecl_syms[p], sym) == 0) { known = true; break; }
@@ -710,25 +874,55 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
                         (mfn->asm_name && strcmp(mfn->asm_name, sym) == 0)) known = true;
                 }
                 for (size_t x = 0; !known && x < extra_decl_cnt; x++) {
-                    if (strcmp(extra_decl[x], sym) == 0) known = true;
+                    if (strcmp(extra_decls[x].sym, sym) == 0) known = true;
                 }
-                if (!known && extra_decl_cnt < 128) {
-                    extra_decl[extra_decl_cnt] = sym;
-                    extra_decl_argc[extra_decl_cnt] = ins->opcode == IR_CALL ? ins->call_argc : 0;
-                    extra_decl_void[extra_decl_cnt] = (ins->opcode == IR_CALL && ins->dest.kind == OP_NONE);
-                    extra_decl_ret[extra_decl_cnt] = (ins->opcode == IR_CALL && ins->dest.kind != OP_NONE) ? ins->dest.type : IR_TY_I64;
-                    extra_decl_cnt++;
+                if (!known) {
+                    if (extra_decl_cnt == extra_decl_cap) {
+                        extra_decl_cap = extra_decl_cap == 0 ? 32 : extra_decl_cap * 2;
+                        extra_decls = (ExtraDeclRec *)ak_realloc(extra_decls, extra_decl_cap * sizeof(ExtraDeclRec));
+                    }
+                    ExtraDeclRec *ed = &extra_decls[extra_decl_cnt++];
+                    memset(ed, 0, sizeof(*ed));
+                    ed->sym = sym;
+                    LlvmCallSig bsig = {0};
+                    if (lookup_builtin_rt_sig(sym, &bsig)) {
+                        ed->argc = bsig.param_count;
+                        ed->is_void = (bsig.ret_ty == IR_TY_VOID);
+                        ed->ret_ty = bsig.ret_ty;
+                        if (ed->argc > 0) {
+                            ed->param_types = (IRType *)ak_malloc((size_t)ed->argc * sizeof(IRType));
+                            for (int a = 0; a < ed->argc; a++) ed->param_types[a] = bsig.param_types[a];
+                        }
+                    } else {
+                        ed->argc = (ins->opcode == IR_CALL) ? ins->call_argc : 0;
+                        ed->is_void = (ins->opcode == IR_CALL && ins->dest.kind == OP_NONE);
+                        ed->ret_ty = (ins->opcode == IR_CALL && ins->dest.kind != OP_NONE) ? ins->dest.type : IR_TY_I64;
+                        if (ed->argc > 0) {
+                            ed->param_types = (IRType *)ak_malloc((size_t)ed->argc * sizeof(IRType));
+                            int start = scan_arg_cnt - use_argc;
+                            for (int a = 0; a < ed->argc; a++) {
+                                ed->param_types[a] = (a < use_argc) ? scan_arg_tys[start + a] : IR_TY_I64;
+                            }
+                        }
+                    }
+                }
+                if (ins->opcode == IR_CALL) {
+                    scan_arg_cnt -= use_argc;
                 }
             }
         }
     }
+    free(scan_arg_tys);
     for (size_t x = 0; x < extra_decl_cnt; x++) {
-        lb_printf(&b, "declare %s @%s(", extra_decl_void[x] ? "void" : llvm_ty(extra_decl_ret[x]), extra_decl[x]);
-        for (int a = 0; a < extra_decl_argc[x]; a++) {
-            lb_printf(&b, "%si64", a > 0 ? ", " : "");
+        lb_printf(&b, "declare %s @%s(", extra_decls[x].is_void ? "void" : llvm_ty(extra_decls[x].ret_ty),
+                  extra_decls[x].sym);
+        for (int a = 0; a < extra_decls[x].argc; a++) {
+            lb_printf(&b, "%s%s", a > 0 ? ", " : "", llvm_ty(extra_decls[x].param_types[a]));
         }
         lb_printf(&b, ")\n");
+        free(extra_decls[x].param_types);
     }
+    free(extra_decls);
     lb_printf(&b, "\n");
 
     /* Reserve metadata IDs:
@@ -789,7 +983,8 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
             for (size_t k = 0; k < bb->inst_count; k++) {
                 const IRInst *ins = &bb->insts[k];
                 bool writes_dest = (ins->opcode != IR_STORE && ins->opcode != IR_ARRAY_SET &&
-                                    ins->opcode != IR_STRUCT_SET && ins->dest.kind != OP_NONE);
+                                    ins->opcode != IR_STRUCT_SET && ins->opcode != IR_GLOBAL_SET &&
+                                    ins->dest.kind != OP_NONE);
                 if (writes_dest && ins->dest.kind == OP_TEMP &&
                     ins->dest.as.temp_id >= 0 && ins->dest.as.temp_id < tc) {
                     int tid = ins->dest.as.temp_id;
@@ -918,21 +1113,25 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
         }
 
         int ssa_seq = 1;
-        IROperand pending_arg_ops[64];
+        IROperand *pending_arg_ops = NULL;
         int arg_cnt = 0;
+        int arg_cap = 0;
+        typedef struct {
+            IROperand dest;
+            char val_reg[128];
+            IRType ty;
+        } DeferredPhiBind;
+        DeferredPhiBind *def_phis = NULL;
+        size_t def_phi_cnt = 0;
+        size_t def_phi_cap = 0;
+        bool fn_emit_ok = true;
 
-        for (size_t bi = 0; bi < fn->block_count; bi++) {
+        for (size_t bi = 0; bi < fn->block_count && fn_emit_ok; bi++) {
             const IRBasicBlock *bb = &fn->blocks[bi];
             lb_printf(&b, "bb.%zu:\n", bi);
-            typedef struct {
-                IROperand dest;
-                char val_reg[128];
-                IRType ty;
-            } DeferredPhiBind;
-            DeferredPhiBind def_phis[64];
-            size_t def_phi_cnt = 0;
+            def_phi_cnt = 0;
 
-            for (size_t k = 0; k < bb->inst_count; k++) {
+            for (size_t k = 0; k < bb->inst_count && fn_emit_ok; k++) {
                 const IRInst *ins = &bb->insts[k];
                 char r1[128], r2[128], r3[128], lhs[128];
 
@@ -981,7 +1180,11 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
                                     llvm_ty_kind(temp_ty[tid]) == pk) {
                                     snprintf(valbuf, sizeof(valbuf), "%%t.%d", tid);
                                 } else {
-                                    snprintf(valbuf, sizeof(valbuf), pk == LL_K_PTR ? "null" : (ir_is_float(pty) ? "0.0" : "0"));
+                                    diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, ins->line, ins->column,
+                                             "LLVM backend cannot lower non-SSA or type-mismatched IR_PHI incoming temp t%d in '%s'",
+                                             tid, fn->name);
+                                    fn_emit_ok = false;
+                                    break;
                                 }
                             } else if (pv->kind == OP_IMM_I64) {
                                 if (pk == LL_K_PTR) {
@@ -993,6 +1196,13 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
                                     snprintf(valbuf, sizeof(valbuf), "%lld", (long long)pv->as.imm_i64);
                                 }
                             } else if (pv->kind == OP_IMM_F64) {
+                                if (!ir_is_float(pty)) {
+                                    diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, ins->line, ins->column,
+                                             "LLVM backend received float immediate in non-float IR_PHI in '%s'",
+                                             fn->name);
+                                    fn_emit_ok = false;
+                                    break;
+                                }
                                 format_llvm_fp_literal(pv->as.imm_f64, pty, valbuf, sizeof(valbuf));
                             } else if (pv->kind == OP_IMM_STR) {
                                 size_t sid = pv->as.str_id;
@@ -1008,15 +1218,24 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
                                              slen, sid, lpty);
                                 }
                             } else {
-                                snprintf(valbuf, sizeof(valbuf), pk == LL_K_PTR ? "null" : (ir_is_float(pty) ? "0.0" : "0"));
+                                diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, ins->line, ins->column,
+                                         "LLVM backend encountered unsupported IR_PHI incoming operand kind %d in '%s'",
+                                         (int)pv->kind, fn->name);
+                                fn_emit_ok = false;
+                                break;
                             }
                             lb_printf(&b, "%s[ %s, %%bb.%zu ]", pi > 0 ? ", " : "", valbuf, ins->phi_args[pi].pred_bb);
                         }
+                        if (!fn_emit_ok) break;
                         lb_printf(&b, "\n");
                         bool direct_ssa = (ins->dest.kind == OP_TEMP && ins->dest.as.temp_id >= 0 &&
                                            ins->dest.as.temp_id < tc && temp_is_ssa[ins->dest.as.temp_id] &&
                                            llvm_ty_kind(temp_ty[ins->dest.as.temp_id]) == pk);
-                        if (!direct_ssa && def_phi_cnt < 64) {
+                        if (!direct_ssa) {
+                            if (def_phi_cnt == def_phi_cap) {
+                                def_phi_cap = def_phi_cap == 0 ? 16 : def_phi_cap * 2;
+                                def_phis = (DeferredPhiBind *)ak_realloc(def_phis, def_phi_cap * sizeof(DeferredPhiBind));
+                            }
                             def_phis[def_phi_cnt].dest = ins->dest;
                             snprintf(def_phis[def_phi_cnt].val_reg, sizeof(def_phis[def_phi_cnt].val_reg), "%s", lhs);
                             def_phis[def_phi_cnt].ty = pty;
@@ -1205,9 +1424,11 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
                     }
 
                     case IR_ARG:
-                        if (arg_cnt < 64) {
-                            pending_arg_ops[arg_cnt++] = ins->src1;
+                        if (arg_cnt == arg_cap) {
+                            arg_cap = arg_cap == 0 ? 16 : arg_cap * 2;
+                            pending_arg_ops = (IROperand *)ak_realloc(pending_arg_ops, (size_t)arg_cap * sizeof(IROperand));
                         }
+                        pending_arg_ops[arg_cnt++] = ins->src1;
                         break;
 
                     case IR_CALL: {
@@ -1217,8 +1438,8 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
                         bool have_sig = lookup_fn_sig(mod, ins->call_target, &sig);
                         IRType rty = have_sig ? sig.ret_ty
                                               : (ins->dest.kind != OP_NONE ? ins->dest.type : IR_TY_VOID);
-                        char loaded_args[64][128];
-                        IRType loaded_tys[64];
+                        char (*loaded_args)[128] = use_argc > 0 ? ak_malloc((size_t)use_argc * sizeof(*loaded_args)) : NULL;
+                        IRType *loaded_tys = use_argc > 0 ? (IRType *)ak_malloc((size_t)use_argc * sizeof(IRType)) : NULL;
                         for (int a = 0; a < use_argc; a++) {
                             IRType expected = (have_sig && a < sig.param_count) ? sig.param_types[a] :
                                               (pending_arg_ops[start + a].type != IR_TY_VOID
@@ -1243,6 +1464,8 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
                             }
                             lb_printf(&b, ")%s\n", dbg_suffix);
                         }
+                        free(loaded_args);
+                        free(loaded_tys);
                         arg_cnt -= use_argc;
                         break;
                     }
@@ -1267,8 +1490,8 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
                         int use_argc = ins->call_argc < arg_cnt ? ins->call_argc : arg_cnt;
                         int start = arg_cnt - use_argc;
                         emit_load_typed(&b, mod, &fs, &ins->src1, IR_TY_PTR, &ssa_seq, r1, sizeof(r1));
-                        char loaded_args[64][128];
-                        IRType loaded_tys[64];
+                        char (*loaded_args)[128] = use_argc > 0 ? ak_malloc((size_t)use_argc * sizeof(*loaded_args)) : NULL;
+                        IRType *loaded_tys = use_argc > 0 ? (IRType *)ak_malloc((size_t)use_argc * sizeof(IRType)) : NULL;
                         for (int a = 0; a < use_argc; a++) {
                             loaded_tys[a] = pending_arg_ops[start + a].type != IR_TY_VOID
                                             ? pending_arg_ops[start + a].type : IR_TY_I64;
@@ -1293,6 +1516,8 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
                             }
                             lb_printf(&b, ")%s\n", dbg_suffix);
                         }
+                        free(loaded_args);
+                        free(loaded_tys);
                         arg_cnt -= use_argc;
                         break;
                     }
@@ -1347,6 +1572,28 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
                                     (llvm_ty_kind(st) == LL_K_I16) ? 2 :
                                     (llvm_ty_kind(st) == LL_K_I32 || llvm_ty_kind(st) == LL_K_F32) ? 4 : 8;
                         lb_printf(&b, "  store %s %s, ptr %s, align %d%s\n", llvm_ty(st), r3, r1, align, dbg_suffix);
+                        break;
+                    }
+
+                    case IR_GLOBAL_GET: {
+                        size_t gid = (size_t)ins->src1.as.imm_i64;
+                        IRType dty = ins->dest.type != IR_TY_VOID ? ins->dest.type : IR_TY_I64;
+                        int r = ssa_seq++;
+                        lb_printf(&b, "  %%v%d = load i64, ptr @__ak_glob.%zu, align 8%s\n", r, gid, dbg_suffix);
+                        snprintf(r1, sizeof(r1), "%%v%d", r);
+                        char cv[128];
+                        coerce_llvm_val(&b, r1, IR_TY_I64, dty, &ssa_seq, cv, sizeof(cv));
+                        emit_store_or_bind_dest(&b, &fs, &ins->dest, cv, dty, &ssa_seq, dbg_suffix);
+                        break;
+                    }
+
+                    case IR_GLOBAL_SET: {
+                        size_t gid = (size_t)ins->src1.as.imm_i64;
+                        IRType sty = ins->src2.type != IR_TY_VOID ? ins->src2.type : IR_TY_I64;
+                        emit_load_typed(&b, mod, &fs, &ins->src2, sty, &ssa_seq, r1, sizeof(r1));
+                        char cv[128];
+                        coerce_llvm_val(&b, r1, sty, IR_TY_I64, &ssa_seq, cv, sizeof(cv));
+                        lb_printf(&b, "  store i64 %s, ptr @__ak_glob.%zu, align 8%s\n", cv, gid, dbg_suffix);
                         break;
                     }
 
@@ -1503,6 +1750,8 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
         }
         lb_printf(&b, "}\n\n");
 
+        free(pending_arg_ops);
+        free(def_phis);
         free(temp_defs);
         free(temp_used);
         free(temp_addr);
@@ -1513,6 +1762,11 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
         free(var_needs_alloca);
         free(var_ty);
         free(param_slot_to_arg);
+        if (!fn_emit_ok) {
+            free(dbg_locs);
+            free(b.buf);
+            return false;
+        }
     }
 
     if (has_entry) {
@@ -1540,7 +1794,7 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
     /* Emit standard DWARF-4 LLVM debug metadata */
     lb_printf(&b, "!llvm.dbg.cu = !{!0}\n");
     lb_printf(&b, "!llvm.module.flags = !{!1, !2}\n");
-    lb_printf(&b, "!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !3, producer: \"AKSUM 2.2\", "
+    lb_printf(&b, "!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !3, producer: \"AKSUM 2.3\", "
                   "isOptimized: %s, runtimeVersion: 0, emissionKind: FullDebug)\n",
               mod->opt_level > 0 ? "true" : "false");
     lb_printf(&b, "!1 = !{i32 2, !\"Dwarf Version\", i32 4}\n");
@@ -1632,17 +1886,18 @@ bool codegen_llvm_build(const IRModule *mod, AksumTargetArch target, const char 
     snprintf(ll_tmp, sizeof(ll_tmp), "%s.ak.ll", out_path);
     if (!codegen_llvm_emit_file_for_target(mod, target, ll_tmp, diags)) return false;
 
-    const char *opt_flag = opt_level >= 3 ? "-O3" : (opt_level == 2 ? "-O2" : (opt_level == 1 ? "-O1" : "-O0"));
+    const char *llc_opt_flag = opt_level >= 3 ? "-O3" : (opt_level == 2 ? "-O2" : (opt_level == 1 ? "-O1" : "-O0"));
+    const char *clang_opt_flag = mod->opt_size ? "-Os" : llc_opt_flag;
     const char *ft = emit_asm ? "asm" : "obj";
     if (emit_obj || emit_asm) {
         char mtriple[128];
         snprintf(mtriple, sizeof(mtriple), "-mtriple=%s", tinfo.llvm_triple);
-        char *llc_args[] = {"llc", mtriple, (char *)opt_flag, "-filetype", (char *)ft, ll_tmp, "-o", (char *)out_path, NULL};
+        char *llc_args[] = {"llc", mtriple, (char *)llc_opt_flag, "-filetype", (char *)ft, ll_tmp, "-o", (char *)out_path, NULL};
         if (run_exec_tool(llc_args)) {
             unlink(ll_tmp);
             return true;
         }
-        char *clang_args[] = {"clang", "-target", (char *)tinfo.llvm_triple, (char *)opt_flag,
+        char *clang_args[] = {"clang", "-target", (char *)tinfo.llvm_triple, (char *)clang_opt_flag,
                               emit_asm ? "-S" : "-c", ll_tmp, "-o", (char *)out_path, NULL};
         if (run_exec_tool(clang_args)) {
             unlink(ll_tmp);
@@ -1662,7 +1917,7 @@ bool codegen_llvm_build(const IRModule *mod, AksumTargetArch target, const char 
     clang_exe[ci++] = "clang";
     clang_exe[ci++] = "-target";
     clang_exe[ci++] = (char *)tinfo.llvm_triple;
-    clang_exe[ci++] = (char *)opt_flag;
+    clang_exe[ci++] = (char *)clang_opt_flag;
     clang_exe[ci++] = ll_tmp;
     if (have_rt) clang_exe[ci++] = rt_lib;
     clang_exe[ci++] = "-lm";
@@ -1753,6 +2008,38 @@ static const AksumBackendOps g_arm64_ops = {
     .build_artifact = native_arm64_build
 };
 
+static bool native_wasm_emit_asm(const IRModule *mod, AksumTargetArch target,
+                                 const char *out_path, DiagList *diags) {
+    (void)mod; (void)target; (void)out_path;
+    diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0,
+             "Textual assembly is not emitted for direct WebAssembly binary backend (use --emit-llvm for LLVM IR)");
+    return false;
+}
+
+static bool native_wasm_build(const AksumBackendCompileRequest *req, DiagList *diags) {
+    if (!req || !req->mod || !req->out_path) return false;
+    if (req->run_after_build) {
+        diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0,
+                 "Cannot execute WebAssembly binary directly via native ELF runner (use 'aksum build --target %s')",
+                 req->target == AK_TARGET_WASM32 ? "wasm32" : "wasm32-wasi");
+        return false;
+    }
+    WasmEmitOpts wopts = {0};
+    wopts.mode = (req->target == AK_TARGET_WASM32) ? WASM_TARGET_STANDALONE : WASM_TARGET_WASI;
+    wopts.opt_level = req->opt_level;
+    wopts.opt_size = req->mod->opt_size;
+    wopts.emit_name_section = !req->mod->opt_size;
+    wopts.initial_pages = 4;
+    return codegen_wasm_emit_file(req->mod, &wopts, req->out_path, diags);
+}
+
+static const AksumBackendOps g_wasm_ops = {
+    .name = "wasm32-native",
+    .emit_ir_text = codegen_llvm_emit_file_for_target,
+    .emit_asm = native_wasm_emit_asm,
+    .build_artifact = native_wasm_build
+};
+
 static const AksumBackendOps g_llvm_ops = {
     .name = "llvm",
     .emit_ir_text = codegen_llvm_emit_file_for_target,
@@ -1763,6 +2050,9 @@ static const AksumBackendOps g_llvm_ops = {
 const AksumBackendOps *aksum_get_backend_ops(AksumBackendKind backend, AksumTargetArch target) {
     if (backend == AK_BACKEND_LLVM || target == AK_TARGET_LLVM_IR) {
         return &g_llvm_ops;
+    }
+    if (target == AK_TARGET_WASM32_WASI || target == AK_TARGET_WASM32) {
+        return &g_wasm_ops;
     }
     if (target == AK_TARGET_AARCH64_LINUX || target == AK_TARGET_AARCH64_EXPERIMENTAL) {
         return &g_arm64_ops;

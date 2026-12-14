@@ -192,14 +192,161 @@ static void list_push_str(char ***arr, size_t *n, size_t *cap, const char *s) {
     (*arr)[(*n)++] = ak_strdup(s);
 }
 
-void module_merge_ast(ASTNode *m, ASTNode *sub, bool is_root) {
+static void tag_ast_module_rec(ASTNode *n, int mod_id, bool *saw_vis) {
+    if (!n) return;
+    n->source_module_id = mod_id;
+    if (n->is_pub || n->is_private) {
+        if (saw_vis) *saw_vis = true;
+    }
+    switch (n->kind) {
+        case AST_FUNCTION:
+            for (size_t i = 0; i < n->as.func.param_count; i++) {
+                tag_ast_module_rec(n->as.func.params[i].default_val, mod_id, saw_vis);
+            }
+            tag_ast_module_rec(n->as.func.body, mod_id, saw_vis);
+            break;
+        case AST_STRUCT_DECL:
+            for (size_t i = 0; i < n->as.struct_decl.field_count; i++) {
+                if (n->as.struct_decl.fields[i].is_pub || n->as.struct_decl.fields[i].is_private) {
+                    if (saw_vis) *saw_vis = true;
+                }
+            }
+            break;
+        case AST_TRAIT_DECL:
+            for (size_t i = 0; i < n->as.trait_decl.method_count; i++) {
+                tag_ast_module_rec(n->as.trait_decl.methods[i], mod_id, saw_vis);
+            }
+            break;
+        case AST_IMPL_BLOCK:
+            for (size_t i = 0; i < n->as.impl_block.method_count; i++) {
+                tag_ast_module_rec(n->as.impl_block.methods[i], mod_id, saw_vis);
+            }
+            break;
+        case AST_EXTERN_BLOCK:
+            for (size_t i = 0; i < n->as.extern_block.function_count; i++) {
+                tag_ast_module_rec(n->as.extern_block.functions[i], mod_id, saw_vis);
+            }
+            break;
+        case AST_BLOCK:
+        case AST_UNSAFE_BLOCK:
+            for (size_t i = 0; i < n->as.block.stmt_count; i++) {
+                tag_ast_module_rec(n->as.block.statements[i], mod_id, saw_vis);
+            }
+            break;
+        case AST_VAR_DECL:
+            tag_ast_module_rec(n->as.var_decl.init, mod_id, saw_vis);
+            break;
+        case AST_ASSIGN:
+            tag_ast_module_rec(n->as.assign.target_obj, mod_id, saw_vis);
+            tag_ast_module_rec(n->as.assign.target_index, mod_id, saw_vis);
+            tag_ast_module_rec(n->as.assign.expr, mod_id, saw_vis);
+            break;
+        case AST_RETURN:
+            tag_ast_module_rec(n->as.ret.expr, mod_id, saw_vis);
+            break;
+        case AST_DEFER:
+            tag_ast_module_rec(n->as.defer.statement, mod_id, saw_vis);
+            break;
+        case AST_IF:
+            tag_ast_module_rec(n->as.if_stmt.condition, mod_id, saw_vis);
+            tag_ast_module_rec(n->as.if_stmt.then_branch, mod_id, saw_vis);
+            tag_ast_module_rec(n->as.if_stmt.else_branch, mod_id, saw_vis);
+            break;
+        case AST_WHILE:
+            tag_ast_module_rec(n->as.while_stmt.condition, mod_id, saw_vis);
+            tag_ast_module_rec(n->as.while_stmt.body, mod_id, saw_vis);
+            break;
+        case AST_FOR:
+            tag_ast_module_rec(n->as.for_stmt.init, mod_id, saw_vis);
+            tag_ast_module_rec(n->as.for_stmt.condition, mod_id, saw_vis);
+            tag_ast_module_rec(n->as.for_stmt.update, mod_id, saw_vis);
+            tag_ast_module_rec(n->as.for_stmt.body, mod_id, saw_vis);
+            break;
+        case AST_FOR_IN:
+            tag_ast_module_rec(n->as.for_in.iterable, mod_id, saw_vis);
+            tag_ast_module_rec(n->as.for_in.range_end, mod_id, saw_vis);
+            tag_ast_module_rec(n->as.for_in.body, mod_id, saw_vis);
+            break;
+        case AST_SWITCH:
+            tag_ast_module_rec(n->as.switch_stmt.discriminant, mod_id, saw_vis);
+            for (size_t i = 0; i < n->as.switch_stmt.case_count; i++) {
+                tag_ast_module_rec(n->as.switch_stmt.cases[i].value, mod_id, saw_vis);
+                for (size_t j = 0; j < n->as.switch_stmt.cases[i].stmt_count; j++) {
+                    tag_ast_module_rec(n->as.switch_stmt.cases[i].statements[j], mod_id, saw_vis);
+                }
+            }
+            break;
+        case AST_MATCH:
+            tag_ast_module_rec(n->as.match_stmt.discriminant, mod_id, saw_vis);
+            for (size_t i = 0; i < n->as.match_stmt.arm_count; i++) {
+                tag_ast_module_rec(n->as.match_stmt.arms[i].guard, mod_id, saw_vis);
+                tag_ast_module_rec(n->as.match_stmt.arms[i].body, mod_id, saw_vis);
+            }
+            break;
+        case AST_STATIC_ASSERT:
+            tag_ast_module_rec(n->as.static_assert.cond, mod_id, saw_vis);
+            break;
+        case AST_CALL:
+            tag_ast_module_rec(n->as.call.callee_expr, mod_id, saw_vis);
+            for (size_t i = 0; i < n->as.call.arg_count; i++) {
+                tag_ast_module_rec(n->as.call.args[i], mod_id, saw_vis);
+            }
+            break;
+        case AST_CLOSURE:
+            tag_ast_module_rec(n->as.closure.body, mod_id, saw_vis);
+            break;
+        case AST_ARRAY_LIT:
+            for (size_t i = 0; i < n->as.array_lit.element_count; i++) {
+                tag_ast_module_rec(n->as.array_lit.elements[i], mod_id, saw_vis);
+            }
+            break;
+        case AST_ARRAY_REPEAT:
+            tag_ast_module_rec(n->as.array_repeat.value, mod_id, saw_vis);
+            tag_ast_module_rec(n->as.array_repeat.count_expr, mod_id, saw_vis);
+            break;
+        case AST_TUPLE_LIT:
+            for (size_t i = 0; i < n->as.tuple_lit.element_count; i++) {
+                tag_ast_module_rec(n->as.tuple_lit.elements[i], mod_id, saw_vis);
+            }
+            break;
+        case AST_INDEX_EXPR:
+            tag_ast_module_rec(n->as.index_expr.object, mod_id, saw_vis);
+            tag_ast_module_rec(n->as.index_expr.index, mod_id, saw_vis);
+            break;
+        case AST_STRUCT_LIT:
+            for (size_t i = 0; i < n->as.struct_lit.field_count; i++) {
+                tag_ast_module_rec(n->as.struct_lit.fields[i].value, mod_id, saw_vis);
+            }
+            break;
+        case AST_MEMBER_EXPR:
+            tag_ast_module_rec(n->as.member_expr.object, mod_id, saw_vis);
+            break;
+        case AST_CAST:
+            tag_ast_module_rec(n->as.cast_expr.expr, mod_id, saw_vis);
+            break;
+        case AST_BINARY_OP:
+            tag_ast_module_rec(n->as.binary.left, mod_id, saw_vis);
+            tag_ast_module_rec(n->as.binary.right, mod_id, saw_vis);
+            break;
+        case AST_UNARY_OP:
+            tag_ast_module_rec(n->as.unary.operand, mod_id, saw_vis);
+            break;
+        default:
+            break;
+    }
+}
+
+static void module_merge_ast_ex(ASTNode *m, ASTNode *sub, const char *canon_path, bool is_root) {
     if (!m || !sub || m->kind != AST_PROGRAM || sub->kind != AST_PROGRAM) return;
+    int mod_id = (int)m->as.program.module_count;
+    bool has_vis = false;
 
     if (sub->as.program.struct_count > 0) {
         m->as.program.structs = (ASTNode **)ak_realloc(
             m->as.program.structs,
             (m->as.program.struct_count + sub->as.program.struct_count) * sizeof(ASTNode *));
         for (size_t i = 0; i < sub->as.program.struct_count; i++) {
+            tag_ast_module_rec(sub->as.program.structs[i], mod_id, &has_vis);
             m->as.program.structs[m->as.program.struct_count++] = sub->as.program.structs[i];
         }
     }
@@ -212,6 +359,7 @@ void module_merge_ast(ASTNode *m, ASTNode *sub, bool is_root) {
             m->as.program.enums,
             (m->as.program.enum_count + sub->as.program.enum_count) * sizeof(ASTNode *));
         for (size_t i = 0; i < sub->as.program.enum_count; i++) {
+            tag_ast_module_rec(sub->as.program.enums[i], mod_id, &has_vis);
             m->as.program.enums[m->as.program.enum_count++] = sub->as.program.enums[i];
         }
     }
@@ -224,6 +372,7 @@ void module_merge_ast(ASTNode *m, ASTNode *sub, bool is_root) {
             m->as.program.traits,
             (m->as.program.trait_count + sub->as.program.trait_count) * sizeof(ASTNode *));
         for (size_t i = 0; i < sub->as.program.trait_count; i++) {
+            tag_ast_module_rec(sub->as.program.traits[i], mod_id, &has_vis);
             m->as.program.traits[m->as.program.trait_count++] = sub->as.program.traits[i];
         }
     }
@@ -236,6 +385,7 @@ void module_merge_ast(ASTNode *m, ASTNode *sub, bool is_root) {
             m->as.program.impls,
             (m->as.program.impl_count + sub->as.program.impl_count) * sizeof(ASTNode *));
         for (size_t i = 0; i < sub->as.program.impl_count; i++) {
+            tag_ast_module_rec(sub->as.program.impls[i], mod_id, &has_vis);
             m->as.program.impls[m->as.program.impl_count++] = sub->as.program.impls[i];
         }
     }
@@ -253,6 +403,7 @@ void module_merge_ast(ASTNode *m, ASTNode *sub, bool is_root) {
                 ast_free(fn);
                 continue;
             }
+            tag_ast_module_rec(fn, mod_id, &has_vis);
             m->as.program.functions[m->as.program.function_count++] = fn;
         }
     }
@@ -277,6 +428,7 @@ void module_merge_ast(ASTNode *m, ASTNode *sub, bool is_root) {
                 ast_free(xfn);
                 continue;
             }
+            tag_ast_module_rec(xfn, mod_id, &has_vis);
             m->as.program.extern_fns[m->as.program.extern_fn_count++] = xfn;
         }
     }
@@ -290,10 +442,11 @@ void module_merge_ast(ASTNode *m, ASTNode *sub, bool is_root) {
             (m->as.program.stmt_count + sub->as.program.stmt_count) * sizeof(ASTNode *));
         for (size_t i = 0; i < sub->as.program.stmt_count; i++) {
             ASTNode *st = sub->as.program.statements[i];
-            if (!is_root && (!st || st->kind != AST_VAR_DECL)) {
+            if (!is_root && (!st || (st->kind != AST_VAR_DECL && st->kind != AST_STATIC_ASSERT))) {
                 ast_free(st);
                 continue;
             }
+            tag_ast_module_rec(st, mod_id, &has_vis);
             m->as.program.statements[m->as.program.stmt_count++] = st;
         }
     }
@@ -301,7 +454,18 @@ void module_merge_ast(ASTNode *m, ASTNode *sub, bool is_root) {
     sub->as.program.statements = NULL;
     sub->as.program.stmt_count = 0;
 
+    size_t mc = m->as.program.module_count;
+    m->as.program.module_paths = (char **)ak_realloc(m->as.program.module_paths, (mc + 1) * sizeof(char *));
+    m->as.program.module_has_vis = (bool *)ak_realloc(m->as.program.module_has_vis, (mc + 1) * sizeof(bool));
+    m->as.program.module_paths[mc] = ak_strdup(canon_path ? canon_path : "");
+    m->as.program.module_has_vis[mc] = has_vis;
+    m->as.program.module_count = mc + 1;
+
     ast_free(sub);
+}
+
+void module_merge_ast(ASTNode *m, ASTNode *sub, bool is_root) {
+    module_merge_ast_ex(m, sub, NULL, is_root);
 }
 
 static bool load_recursive(ModLoader *ml, const char *file_path, bool is_root) {
@@ -373,7 +537,7 @@ static bool load_recursive(ModLoader *ml, const char *file_path, bool is_root) {
     free(ml->active[ml->active_count]);
     list_push_str(&ml->loaded, &ml->loaded_count, &ml->loaded_cap, canon);
 
-    module_merge_ast(ml->merged, sub, is_root);
+    module_merge_ast_ex(ml->merged, sub, canon, is_root);
     return true;
 }
 

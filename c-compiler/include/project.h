@@ -51,6 +51,7 @@ bool project_rm_rf(const char *path);
 
 int project_cmd_new(const char *name);
 int project_cmd_new_ex(const char *name, const char *tmpl);
+int project_cmd_new_template(const char *name, const char *tmpl);
 int project_cmd_init(const char *dir);
 int project_cmd_clean(const char *dir);
 bool project_cache_is_fresh(const char *project_root,

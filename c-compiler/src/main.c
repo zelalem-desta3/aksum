@@ -24,12 +24,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define AKSUM_VERSION_STR "aksum 2.2.0 (AKSUM Native 2.2 C11 standalone compiler, targets x86_64-linux / aarch64-linux)"
+#define AKSUM_VERSION_STR "aksum 3.0.0 (AKSUM 3.0 C11 standalone compiler, targets x86_64-linux / aarch64-linux / wasm32-wasi / wasm32)"
 
 static void print_usage(void) {
     printf("AKSUM Ge'ez Native Compiler & Development Environment\n");
     printf("Usage:\n");
-    printf("  aksum new <name>                 Create a new AKSUM project\n");
+    printf("  aksum new <name> [--template T]  Create a new AKSUM project (cli|lib|net|gui|sys|shared)\n");
     printf("  aksum init                       Initialize aksum.toml in current directory\n");
     printf("  aksum build [files...] [options] Compile file(s), .o/.a/.so, or aksum.toml project\n");
     printf("  aksum run [file.ak] [-- args]    Build and execute file or project\n");
@@ -40,7 +40,7 @@ static void print_usage(void) {
     printf("  aksum check <file.ak>            Typecheck and verify without emitting\n");
     printf("  aksum lint [path] [--strict]     Lint diagnostics & formatting checks\n");
     printf("  aksum fmt <file.ak> [-w]         Format AKSUM source code\n");
-    printf("  aksum target <list|show> [triple] Inspect supported native & LLVM targets\n");
+    printf("  aksum target <list|show|info> [triple] Inspect supported native & LLVM targets\n");
     printf("  aksum pkg <subcmd> ...           Package manager (.akpkg); aliases: install, update, package, publish, add, remove\n");
     printf("  aksum doc [path] [-o dir]        Generate Markdown + HTML API docs\n");
     printf("  aksum debug <exe> [-- args]      Interactive ptrace native debugger\n");
@@ -55,7 +55,7 @@ static void print_usage(void) {
     printf("  --shared                         Emit shared library (.so, ET_DYN)\n");
     printf("  --lib                            Emit static archive library (.a)\n");
     printf("  --freestanding                   No AKSUM runtime startup or libc linkage\n");
-    printf("  --target <triple>                Target triple (x86_64-linux, aarch64-linux)\n");
+    printf("  --target <triple>                Target triple (x86_64-linux, aarch64-linux, wasm32-wasi, wasm32)\n");
     printf("  --backend <native|llvm>          Select codegen backend (default: native)\n");
     printf("  --soname <name>                  Set DT_SONAME for shared library\n");
     printf("  --emit-header <file.h>           Emit C header for @export / @repr(C) decls\n");
@@ -161,7 +161,7 @@ static bool validate_supported_target(const char *t) {
     }
     fprintf(stderr,
             "error [target]: Unsupported target '%s'. "
-            "Supported native targets: x86_64-linux-gnu (x86_64-linux) and aarch64-linux-gnu (aarch64-linux).\n",
+            "Supported native targets: x86_64-linux-gnu, aarch64-linux-gnu, wasm32-wasi, wasm32.\n",
             t);
     return false;
 }
@@ -484,26 +484,35 @@ static int cmd_target(int argc, char **argv) {
         printf("Supported AKSUM targets:\n");
         printf("  x86_64-linux-gnu   (default, native ELF64 + DWARF-4, LLVM IR backend)\n");
         printf("  aarch64-linux-gnu  (native AArch64 ELF64 ET_REL/ET_EXEC, LLVM IR backend)\n");
+        printf("  wasm32-wasi        (native WebAssembly 1.0 + WASI preview1 binary)\n");
+        printf("  wasm32             (native standalone WebAssembly 1.0 library/browser module)\n");
         printf("Supported backends:\n");
-        printf("  native  (default standalone machine code generator & ELF64 linker)\n");
+        printf("  native  (default standalone machine code / WASM generator & ELF64 linker)\n");
         printf("  llvm    (typed LLVM IR lowering + llc/clang compilation)\n");
         return 0;
     }
-    if (strcmp(sub, "show") == 0) {
+    if (strcmp(sub, "show") == 0 || strcmp(sub, "info") == 0) {
         const char *spec = argc >= 4 ? argv[3] : "x86_64-linux-gnu";
         AksumTargetInfo info = {0};
         if (!aksum_resolve_target(spec, &info) || !info.native_supported) {
             fprintf(stderr, "Unsupported target '%s'. Run 'aksum target list'.\n", spec);
             return 1;
         }
+        bool is_wasm = (info.arch == AK_TARGET_WASM32_WASI || info.arch == AK_TARGET_WASM32);
         printf("target: %s\n", info.canonical_triple);
         printf("llvm_triple: %s\n", info.llvm_triple);
+        printf("llvm_datalayout: %s\n", info.llvm_datalayout ? info.llvm_datalayout : "");
         printf("pointer_width: %d\n", info.pointer_size * 8);
-        printf("object_format: ELF64\n");
+        printf("endianness: little\n");
+        printf("object_format: %s\n", is_wasm ? "WASM" : "ELF64");
+        printf("dwarf_version: %s\n",
+               info.arch == AK_TARGET_X86_64_LINUX ? "DWARF-4" :
+               (is_wasm ? "WASM-name" : "none"));
+        printf("backends: native, llvm\n");
         printf("native_backend: supported\n");
         return 0;
     }
-    fprintf(stderr, "Usage: aksum target <list|show> [triple]\n");
+    fprintf(stderr, "Usage: aksum target <list|show|info> [triple]\n");
     return 1;
 }
 
@@ -554,10 +563,16 @@ static int cmd_build_or_run(const char *argv0,
         }
     }
 
+    AksumTargetArch target_arch = resolve_effective_target_arch(flags ? flags->target : NULL,
+                                                              flags && flags->emit_arm64_experimental);
+    bool is_arm64 = (target_arch == AK_TARGET_AARCH64_LINUX || target_arch == AK_TARGET_AARCH64_EXPERIMENTAL);
+    bool is_wasm = (target_arch == AK_TARGET_WASM32_WASI || target_arch == AK_TARGET_WASM32);
+
     char exe_path[4096];
     char tmp_dir[256] = {0};
     const char *out_suffix = flags->emit_llvm ? ".ll" :
                              flags->emit_arm64_experimental ? ".arm64" :
+                             is_wasm ? ".wasm" :
                              flags->emit_obj ? ".o" :
                              flags->emit_shared ? ".so" :
                              flags->emit_static_lib ? ".a" : NULL;
@@ -574,10 +589,6 @@ static int cmd_build_or_run(const char *argv0,
     } else {
         default_output_name(input_path, out_suffix, exe_path, sizeof(exe_path));
     }
-
-    AksumTargetArch target_arch = resolve_effective_target_arch(flags ? flags->target : NULL,
-                                                              flags && flags->emit_arm64_experimental);
-    bool is_arm64 = (target_arch == AK_TARGET_AARCH64_LINUX || target_arch == AK_TARGET_AARCH64_EXPERIMENTAL);
 
     /* If extra .ak source files were passed alongside main input, compile them to temp .o files */
     char extra_obj_dir[256] = {0};
@@ -754,10 +765,18 @@ static int cmd_project_build_or_run(const char *output_path,
 
     AksumTargetArch target_arch = resolve_effective_target_arch(eff_target, flags->emit_arm64_experimental);
     bool is_arm64 = (target_arch == AK_TARGET_AARCH64_LINUX || target_arch == AK_TARGET_AARCH64_EXPERIMENTAL);
+    bool is_wasm = (target_arch == AK_TARGET_WASM32_WASI || target_arch == AK_TARGET_WASM32);
+
+    if (is_wasm && (!output_path || !output_path[0])) {
+        size_t elen = strlen(exe_path);
+        if (elen + 6 < sizeof(exe_path)) {
+            memcpy(exe_path + elen, ".wasm", 6);
+        }
+    }
 
     bool custom_output_kind = flags->emit_obj || flags->emit_shared || flags->emit_static_lib ||
                               flags->emit_llvm || flags->emit_arm64_experimental ||
-                              flags->backend != AK_BACKEND_NATIVE || is_arm64 ||
+                              flags->backend != AK_BACKEND_NATIVE || is_arm64 || is_wasm ||
                               flags->extra_input_count > 0 ||
                               flags->shared_lib_count > 0 || flags->emit_header_path != NULL;
     bool need_diag_emit = flags->emit_ir || flags->emit_asm || flags->dump_tokens || flags->dump_ast;
@@ -1151,11 +1170,25 @@ int main(int argc, char **argv) {
         return toolchain_doctor(argv[0]);
     }
     if (strcmp(cmd, "new") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "Usage: aksum new <project_name>\n");
+        const char *proj_name = NULL;
+        const char *tmpl = "cli";
+        for (int i = 2; i < argc; i++) {
+            if ((strcmp(argv[i], "--template") == 0 || strcmp(argv[i], "-t") == 0) && i + 1 < argc) {
+                tmpl = argv[++i];
+            } else if (strncmp(argv[i], "--template=", 11) == 0) {
+                tmpl = argv[i] + 11;
+            } else if (argv[i][0] == '-') {
+                fprintf(stderr, "Usage: aksum new <project_name> [--template <cli|lib|net|gui|sys|shared>]\n");
+                return 1;
+            } else if (!proj_name) {
+                proj_name = argv[i];
+            }
+        }
+        if (!proj_name) {
+            fprintf(stderr, "Usage: aksum new <project_name> [--template <cli|lib|net|gui|sys|shared>]\n");
             return 1;
         }
-        return project_cmd_new(argv[2]);
+        return project_cmd_new_template(proj_name, tmpl);
     }
     if (strcmp(cmd, "init") == 0) {
         return project_cmd_init(argc >= 3 ? argv[2] : ".");

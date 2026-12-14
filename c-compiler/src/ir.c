@@ -340,6 +340,29 @@ static LowerVar *lookup_var(Lowerer *l, const char *name) {
     return NULL;
 }
 
+static int lookup_global(const IRModule *mod, const char *name) {
+    if (!mod || !name) return -1;
+    for (size_t i = 0; i < mod->global_count; i++) {
+        if (mod->globals[i].name && strcmp(mod->globals[i].name, name) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int register_global(IRModule *mod, const char *name, IRType ty) {
+    int existing = lookup_global(mod, name);
+    if (existing >= 0) return existing;
+    if (mod->global_count == mod->global_cap) {
+        mod->global_cap = mod->global_cap == 0 ? 8 : mod->global_cap * 2;
+        mod->globals = (IRGlobal *)ak_realloc(mod->globals, mod->global_cap * sizeof(IRGlobal));
+    }
+    int idx = (int)mod->global_count++;
+    mod->globals[idx].name = ak_strdup(name);
+    mod->globals[idx].type = (ty == IR_TY_VOID) ? IR_TY_I64 : ty;
+    return idx;
+}
+
 static size_t enum_total_slots(const ASTNode *en) {
     size_t max_p = 0;
     if (en && en->kind == AST_ENUM_DECL && en->as.enum_decl.variant_payloads) {
@@ -354,6 +377,7 @@ static size_t enum_total_slots(const ASTNode *en) {
 
 static IROperand lower_expr(Lowerer *l, const ASTNode *n);
 static void lower_stmt(Lowerer *l, const ASTNode *n);
+static void emit_defers(Lowerer *l);
 
 static const char *infer_struct_name(Lowerer *l, const ASTNode *n) {
     if (!n) return NULL;
@@ -562,7 +586,7 @@ static IROperand emit_closure_struct(Lowerer *l, const char *lifted_name,
 static bool is_stmt_only_ir(ASTNodeKind k) {
     return k == AST_VAR_DECL || k == AST_ASSIGN || k == AST_RETURN || k == AST_DEFER ||
            k == AST_IF || k == AST_WHILE || k == AST_FOR || k == AST_FOR_IN ||
-           k == AST_SWITCH || k == AST_BREAK || k == AST_CONTINUE;
+           k == AST_SWITCH || k == AST_STATIC_ASSERT || k == AST_BREAK || k == AST_CONTINUE;
 }
 
 static void lower_pattern_test(Lowerer *l, IROperand val, const ASTPattern *pat,
@@ -768,6 +792,7 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
             return op_f64(n->as.float_lit.value, ty);
         }
         case AST_BOOL:    return op_i64(n->as.bool_lit.value ? 1 : 0, IR_TY_BOOL);
+        case AST_NULL:    return op_i64(0, IR_TY_PTR);
         case AST_STRING:  return op_str(intern_string(l->mod, n->as.str_lit.value));
         case AST_CHAR:    return op_str(intern_string(l->mod, n->as.char_lit.value));
 
@@ -805,6 +830,24 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
                 fa.column = n->column;
                 emit_inst(l, fa);
                 return dst;
+            }
+            if (!v) {
+                int gid = lookup_global(l->mod, n->as.ident.name);
+                if (gid >= 0) {
+                    IRType gty = l->mod->globals[gid].type;
+                    if (gty == IR_TY_VOID) gty = dt_to_ir(n->inferred_type);
+                    if (gty == IR_TY_VOID) gty = IR_TY_I64;
+                    int tmp = new_temp(l);
+                    IROperand dst = op_temp(tmp, gty);
+                    IRInst gg = {0};
+                    gg.opcode = IR_GLOBAL_GET;
+                    gg.dest = op_clone(&dst);
+                    gg.src1 = op_i64(gid, IR_TY_I64);
+                    gg.line = n->line;
+                    gg.column = n->column;
+                    emit_inst(l, gg);
+                    return dst;
+                }
             }
             int slot = v ? v->slot_id : alloc_var_slot(l, n->as.ident.name, dt_to_ir(n->inferred_type), n->inferred_struct_name);
             IRType ty = v ? v->type : dt_to_ir(n->inferred_type);
@@ -1249,6 +1292,113 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
         }
 
         case AST_UNARY_OP: {
+            if (n->as.unary.is_try) {
+                IROperand val_expr = lower_expr(l, n->as.unary.operand);
+                int vslot = alloc_var_slot(l, "__try_val", IR_TY_STRUCT, NULL);
+                IROperand val = op_var("__try_val", vslot, IR_TY_STRUCT);
+                IRInst mv_v = {0}; mv_v.opcode = IR_MOV;
+                mv_v.dest = op_clone(&val); mv_v.src1 = val_expr;
+                emit_inst(l, mv_v);
+
+                int tt = new_temp(l);
+                IROperand tag = op_temp(tt, IR_TY_I64);
+                IRInst gtag = {0};
+                gtag.opcode = IR_STRUCT_GET;
+                gtag.dest = op_clone(&tag);
+                gtag.src1 = op_clone(&val);
+                gtag.src2 = op_i64(0, IR_TY_I64);
+                emit_inst(l, gtag);
+
+                int ct = new_temp(l);
+                IROperand is_ok = op_temp(ct, IR_TY_BOOL);
+                IRInst cmp = {0};
+                cmp.opcode = IR_EQ;
+                cmp.dest = op_clone(&is_ok);
+                cmp.src1 = tag;
+                cmp.src2 = op_i64(0, IR_TY_I64);
+                emit_inst(l, cmp);
+
+                size_t ok_bb = new_block(l->fn, "try_ok");
+                size_t err_bb = new_block(l->fn, "try_err");
+                IRInst br = {0};
+                br.opcode = IR_BR;
+                br.src1 = is_ok;
+                br.target_bb = ok_bb;
+                br.false_bb = err_bb;
+                emit_inst(l, br);
+
+                l->cur_bb = err_bb;
+                const char *op_sn = n->as.unary.operand->inferred_struct_name;
+                const TypeDesc *op_td = n->as.unary.operand->inferred_type_desc;
+                bool is_res = (op_sn && (strcmp(op_sn, "Result") == 0 || strncmp(op_sn, "Result__", 8) == 0));
+
+                int et = new_temp(l);
+                IROperand err_ret = op_temp(et, IR_TY_STRUCT);
+                IRInst mk = {0};
+                mk.opcode = IR_STRUCT_NEW;
+                mk.dest = op_clone(&err_ret);
+                mk.src1 = op_i64(2, IR_TY_I64);
+                mk.line = n->line; mk.column = n->column;
+                emit_inst(l, mk);
+
+                IRInst st0 = {0};
+                st0.opcode = IR_STRUCT_SET;
+                st0.dest = op_clone(&err_ret);
+                st0.src1 = op_i64(0, IR_TY_I64);
+                st0.src2 = op_i64(1, IR_TY_I64);
+                emit_inst(l, st0);
+
+                if (is_res) {
+                    IRType ety = (op_td && op_td->param_count >= 2 && op_td->params[1])
+                                     ? dt_to_ir(op_td->params[1]->kind) : IR_TY_I64;
+                    if (ety == IR_TY_VOID) ety = IR_TY_I64;
+                    int pt = new_temp(l);
+                    IROperand epay = op_temp(pt, ety);
+                    IRInst gp = {0};
+                    gp.opcode = IR_STRUCT_GET;
+                    gp.dest = op_clone(&epay);
+                    gp.src1 = op_clone(&val);
+                    gp.src2 = op_i64(1, IR_TY_I64);
+                    emit_inst(l, gp);
+
+                    IRInst st1 = {0};
+                    st1.opcode = IR_STRUCT_SET;
+                    st1.dest = op_clone(&err_ret);
+                    st1.src1 = op_i64(1, IR_TY_I64);
+                    st1.src2 = epay;
+                    emit_inst(l, st1);
+                }
+
+                int ret_slot = alloc_var_slot(l, "__try_err_ret", IR_TY_STRUCT, NULL);
+                IRInst mv_e = {0}; mv_e.opcode = IR_MOV;
+                mv_e.dest = op_var("__try_err_ret", ret_slot, IR_TY_STRUCT);
+                mv_e.src1 = err_ret;
+                emit_inst(l, mv_e);
+
+                emit_defers(l);
+                emit_drops_down_to(l, 0, false);
+                if (!l->fn->blocks[l->cur_bb].terminated) {
+                    IRInst ret = {0};
+                    ret.opcode = IR_RET;
+                    ret.src1 = op_var("__try_err_ret", ret_slot, IR_TY_STRUCT);
+                    ret.line = n->line; ret.column = n->column;
+                    emit_inst(l, ret);
+                }
+
+                l->cur_bb = ok_bb;
+                IRType uty = dt_to_ir(n->inferred_type);
+                if (uty == IR_TY_VOID) uty = IR_TY_I64;
+                int dt = new_temp(l);
+                IROperand dst = op_temp(dt, uty);
+                IRInst gd = {0};
+                gd.opcode = IR_STRUCT_GET;
+                gd.dest = op_clone(&dst);
+                gd.src1 = val;
+                gd.src2 = op_i64(1, IR_TY_I64);
+                gd.line = n->line; gd.column = n->column;
+                emit_inst(l, gd);
+                return dst;
+            }
             if (n->as.unary.is_await) {
                 IROperand fut = lower_expr(l, n->as.unary.operand);
                 IRInst a0 = {0}; a0.opcode = IR_ARG; a0.src1 = fut;
@@ -2183,6 +2333,47 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
             IROperand rhs = lower_expr(l, n->as.assign.expr);
             if (n->as.assign.target_kind == ASSIGN_TARGET_VAR) {
                 LowerVar *v = lookup_var(l, n->as.assign.var_name);
+                int gid = !v ? lookup_global(l->mod, n->as.assign.var_name) : -1;
+                if (gid >= 0) {
+                    IRType gty = l->mod->globals[gid].type;
+                    if (gty == IR_TY_VOID) gty = rhs.type != IR_TY_VOID ? rhs.type : IR_TY_I64;
+                    IROperand val = rhs;
+                    if (n->as.assign.op != TOKEN_EQUAL) {
+                        int ct = new_temp(l);
+                        IROperand cur = op_temp(ct, gty);
+                        IRInst gg = {0};
+                        gg.opcode = IR_GLOBAL_GET;
+                        gg.dest = op_clone(&cur);
+                        gg.src1 = op_i64(gid, IR_TY_I64);
+                        gg.line = n->line; gg.column = n->column;
+                        emit_inst(l, gg);
+
+                        bool is_flt = ir_type_is_float(gty);
+                        bool is_uns = ir_type_is_unsigned(gty);
+                        IROpcode irop = IR_ADD;
+                        if (n->as.assign.op == TOKEN_MINUS_EQUAL) irop = is_flt ? IR_FSUB : IR_SUB;
+                        else if (n->as.assign.op == TOKEN_STAR_EQUAL) irop = is_flt ? IR_FMUL : IR_MUL;
+                        else if (n->as.assign.op == TOKEN_SLASH_EQUAL) irop = is_flt ? IR_FDIV : (is_uns ? IR_UDIV : IR_DIV);
+                        else if (is_flt) irop = IR_FADD;
+                        else if (gty == IR_TY_STR) irop = IR_STR_CONCAT;
+
+                        int rt = new_temp(l);
+                        val = op_temp(rt, gty);
+                        IRInst bin = {0};
+                        bin.opcode = irop;
+                        bin.dest = op_clone(&val);
+                        bin.src1 = cur;
+                        bin.src2 = rhs;
+                        emit_inst(l, bin);
+                    }
+                    IRInst gs = {0};
+                    gs.opcode = IR_GLOBAL_SET;
+                    gs.src1 = op_i64(gid, IR_TY_I64);
+                    gs.src2 = val;
+                    gs.line = n->line; gs.column = n->column;
+                    emit_inst(l, gs);
+                    break;
+                }
                 IRType ty = v ? v->type : IR_TY_I64;
                 int slot = v ? v->slot_id : alloc_var_slot(l, n->as.assign.var_name, ty, NULL);
                 IROperand dst = op_var(n->as.assign.var_name, slot, ty);
@@ -2779,6 +2970,9 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
             }
             break;
 
+        case AST_STATIC_ASSERT:
+            break;
+
         default: {
             IROperand unused = lower_expr(l, n);
             op_free(&unused);
@@ -2787,7 +2981,8 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
     }
 }
 
-static void lower_function(IRModule *mod, const SemanticContext *ctx, DiagList *diags, const ASTNode *fn_ast) {
+static void lower_function_with_prog(IRModule *mod, const SemanticContext *ctx, DiagList *diags,
+                                     const ASTNode *fn_ast, const ASTNode *program) {
     if (mod->function_count == mod->function_cap) {
         mod->function_cap = mod->function_cap == 0 ? 8 : mod->function_cap * 2;
         mod->functions = (IRFunction *)ak_realloc(mod->functions, mod->function_cap * sizeof(IRFunction));
@@ -2831,6 +3026,24 @@ static void lower_function(IRModule *mod, const SemanticContext *ctx, DiagList *
             fn->param_types[i] = pt;
             fn->param_slots[i] = slot;
             register_drop_var(&l, p->name, slot, p->type_desc);
+        }
+    }
+
+    if (program && strcmp(fn->asm_name, "aksum_entry") == 0 && program->as.program.function_count > 0) {
+        for (size_t gi = 0; gi < program->as.program.stmt_count; gi++) {
+            const ASTNode *st = program->as.program.statements[gi];
+            if (!st || st->kind != AST_VAR_DECL || !st->as.var_decl.name) continue;
+            int gid = lookup_global(mod, st->as.var_decl.name);
+            if (gid < 0) continue;
+            IRType gty = mod->globals[gid].type;
+            IROperand rhs = st->as.var_decl.init ? lower_expr(&l, st->as.var_decl.init) : op_i64(0, gty);
+            IRInst gs = {0};
+            gs.opcode = IR_GLOBAL_SET;
+            gs.src1 = op_i64(gid, IR_TY_I64);
+            gs.src2 = rhs;
+            gs.line = st->line;
+            gs.column = st->column;
+            emit_inst(&l, gs);
         }
     }
 
@@ -3023,10 +3236,19 @@ IRModule *ir_lower(const ASTNode *program, const SemanticContext *ctx, DiagList 
     if (!program || program->kind != AST_PROGRAM) return NULL;
     IRModule *mod = (IRModule *)ak_calloc(1, sizeof(IRModule));
 
+    if (program->as.program.function_count > 0) {
+        for (size_t i = 0; i < program->as.program.stmt_count; i++) {
+            const ASTNode *st = program->as.program.statements[i];
+            if (st && st->kind == AST_VAR_DECL && st->as.var_decl.name) {
+                register_global(mod, st->as.var_decl.name, dt_to_ir(st->inferred_type));
+            }
+        }
+    }
+
     for (size_t i = 0; i < program->as.program.function_count; i++) {
         const ASTNode *fn = program->as.program.functions[i];
         if (fn->as.func.type_param_count > 0) continue;
-        lower_function(mod, ctx, diags, fn);
+        lower_function_with_prog(mod, ctx, diags, fn, program);
     }
 
     if (ctx) {
@@ -3045,7 +3267,7 @@ IRModule *ir_lower(const ASTNode *program, const SemanticContext *ctx, DiagList 
         blk.as.block.statements = program->as.program.statements;
         blk.as.block.stmt_count = program->as.program.stmt_count;
         synth.as.func.body = &blk;
-        lower_function(mod, ctx, diags, &synth);
+        lower_function_with_prog(mod, ctx, diags, &synth, NULL);
     }
 
     if (program->as.program.extern_fn_count > 0) {
@@ -3074,6 +3296,8 @@ void ir_module_free(IRModule *mod) {
     free(mod->source_file);
     for (size_t i = 0; i < mod->string_count; i++) free(mod->strings[i]);
     free(mod->strings);
+    for (size_t i = 0; i < mod->global_count; i++) free(mod->globals[i].name);
+    free(mod->globals);
 
     for (size_t i = 0; i < mod->extern_fn_count; i++) {
         free(mod->extern_fns[i].name);
@@ -3168,6 +3392,8 @@ void ir_module_dump(const IRModule *mod) {
                     case IR_CALL: print_op(&ins->dest); printf(" = call %s(%d)", ins->call_target, ins->call_argc); break;
                     case IR_CALL_INDIRECT: print_op(&ins->dest); printf(" = call_indirect "); print_op(&ins->src1); printf("(%d)", ins->call_argc); break;
                     case IR_FN_ADDR: print_op(&ins->dest); printf(" = fnaddr %s", ins->call_target); break;
+                    case IR_GLOBAL_GET: print_op(&ins->dest); printf(" = global_get "); print_op(&ins->src1); break;
+                    case IR_GLOBAL_SET: printf("global_set "); print_op(&ins->src1); printf(" = "); print_op(&ins->src2); break;
                     case IR_PRINT_VAL: printf("print "); print_op(&ins->src1); break;
                     case IR_PRINT_SPACE: printf("print_space"); break;
                     case IR_PRINT_NL: printf("print_nl"); break;

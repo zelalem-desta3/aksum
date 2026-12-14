@@ -19,7 +19,15 @@ typedef struct {
     bool mut_borrowed;
     bool is_moved;
     bool borrowed_from_local;
+    bool is_known_null;
+    int origin_param;
+    int loop_depth_decl;
+    char *lifetime;
     size_t line;
+    bool is_pub;
+    bool is_private;
+    bool is_module_global;
+    int source_module_id;
 } Symbol;
 
 typedef struct Scope Scope;

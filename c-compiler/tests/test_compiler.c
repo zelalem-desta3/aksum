@@ -3,6 +3,7 @@
 #include "ast.h"
 #include "backend.h"
 #include "codegen_elf64.h"
+#include "codegen_wasm.h"
 #include "codegen_x86_64.h"
 #include "diag.h"
 #include "elf_obj.h"
@@ -4112,6 +4113,1185 @@ static void test_v22_ssa_cfg_and_diff_opt(void) {
     }
 }
 
+static bool a64_text_has_insn_mask(const uint8_t *code, size_t len, uint32_t mask, uint32_t pattern) {
+    for (size_t i = 0; i + 4 <= len; i += 4) {
+        uint32_t insn = (uint32_t)code[i] |
+                        ((uint32_t)code[i + 1] << 8) |
+                        ((uint32_t)code[i + 2] << 16) |
+                        ((uint32_t)code[i + 3] << 24);
+        if ((insn & mask) == pattern) return true;
+    }
+    return false;
+}
+
+static void test_v23_llvm_and_arm64_hardening(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+
+    /* 1. LLVM IR: OP_IMM_F64 -> bool, expanded runtime decls, opt_size, and dynamic >64 args/PHIs */
+    {
+        IRModule *m = (IRModule *)ak_calloc(1, sizeof(IRModule));
+        m->source_file = ak_strdup("llvm_v23.ak");
+        m->opt_level = 2;
+        m->opt_size = true;
+        m->function_cap = 2;
+        m->functions = (IRFunction *)ak_calloc(2, sizeof(IRFunction));
+        m->function_count = 2;
+
+        /* fn0: helper with 70 i64 params (>64 limit!) */
+        IRFunction *callee = &m->functions[0];
+        callee->name = ak_strdup("many70");
+        callee->asm_name = ak_strdup("aksum_fn_many70");
+        callee->return_type = IR_TY_I64;
+        callee->param_count = 70;
+        callee->local_count = 70;
+        callee->param_names = (char **)ak_calloc(70, sizeof(char *));
+        callee->param_types = (IRType *)ak_calloc(70, sizeof(IRType));
+        callee->param_slots = (int *)ak_calloc(70, sizeof(int));
+        callee->local_names = (char **)ak_calloc(70, sizeof(char *));
+        for (int p = 0; p < 70; p++) {
+            char nb[16];
+            snprintf(nb, sizeof(nb), "p%d", p);
+            callee->param_names[p] = ak_strdup(nb);
+            callee->local_names[p] = ak_strdup(nb);
+            callee->param_types[p] = IR_TY_I64;
+            callee->param_slots[p] = p;
+        }
+        callee->block_count = 1;
+        callee->block_cap = 1;
+        callee->blocks = (IRBasicBlock *)ak_calloc(1, sizeof(IRBasicBlock));
+        callee->blocks[0].id = 0;
+        callee->blocks[0].label = ak_strdup("entry");
+        callee->blocks[0].inst_count = 1;
+        callee->blocks[0].inst_cap = 1;
+        callee->blocks[0].terminated = true;
+        callee->blocks[0].insts = (IRInst *)ak_calloc(1, sizeof(IRInst));
+        callee->blocks[0].insts[0].opcode = IR_RET;
+        callee->blocks[0].insts[0].src1.kind = OP_VAR;
+        callee->blocks[0].insts[0].src1.type = IR_TY_I64;
+        callee->blocks[0].insts[0].src1.as.var.name = ak_strdup("p69");
+        callee->blocks[0].insts[0].src1.as.var.slot_id = 69;
+
+        /* fn1: tests f64->bool imm, 70 args call, runtime call, unknown ext call param inference, and >64 PHIs */
+        IRFunction *fn = &m->functions[1];
+        fn->name = ak_strdup("main");
+        fn->asm_name = ak_strdup("aksum_entry");
+        fn->return_type = IR_TY_I32;
+        fn->in_ssa = true;
+        fn->temp_count = 220;
+        fn->block_count = 4;
+        fn->block_cap = 4;
+        fn->blocks = (IRBasicBlock *)ak_calloc(4, sizeof(IRBasicBlock));
+        for (size_t bi = 0; bi < 4; bi++) {
+            char lb[16];
+            snprintf(lb, sizeof(lb), "bb%zu", bi);
+            fn->blocks[bi].id = bi;
+            fn->blocks[bi].label = ak_strdup(lb);
+            fn->blocks[bi].terminated = true;
+        }
+        /* bb0: branch on t0 = 1 -> bb1 / bb2 */
+        fn->blocks[0].inst_cap = 2;
+        fn->blocks[0].insts = (IRInst *)ak_calloc(2, sizeof(IRInst));
+        fn->blocks[0].inst_count = 2;
+        fn->blocks[0].insts[0].opcode = IR_MOV;
+        fn->blocks[0].insts[0].dest = (IROperand){.kind = OP_TEMP, .type = IR_TY_BOOL, .as.temp_id = 0};
+        fn->blocks[0].insts[0].src1 = (IROperand){.kind = OP_IMM_F64, .type = IR_TY_F64, .as.imm_f64 = 0.0};
+        fn->blocks[0].insts[1].opcode = IR_BR;
+        fn->blocks[0].insts[1].src1 = (IROperand){.kind = OP_TEMP, .type = IR_TY_BOOL, .as.temp_id = 0};
+        fn->blocks[0].insts[1].target_bb = 1;
+        fn->blocks[0].insts[1].false_bb = 2;
+        /* bb1 -> bb3 */
+        fn->blocks[1].inst_cap = 2;
+        fn->blocks[1].insts = (IRInst *)ak_calloc(2, sizeof(IRInst));
+        fn->blocks[1].inst_count = 2;
+        fn->blocks[1].insts[0].opcode = IR_MOV;
+        fn->blocks[1].insts[0].dest = (IROperand){.kind = OP_TEMP, .type = IR_TY_BOOL, .as.temp_id = 1};
+        fn->blocks[1].insts[0].src1 = (IROperand){.kind = OP_IMM_F64, .type = IR_TY_F64, .as.imm_f64 = 3.5};
+        fn->blocks[1].insts[1].opcode = IR_JMP;
+        fn->blocks[1].insts[1].target_bb = 3;
+        /* bb2 -> bb3 */
+        fn->blocks[2].inst_cap = 1;
+        fn->blocks[2].insts = (IRInst *)ak_calloc(1, sizeof(IRInst));
+        fn->blocks[2].inst_count = 1;
+        fn->blocks[2].insts[0].opcode = IR_JMP;
+        fn->blocks[2].insts[0].target_bb = 3;
+        /* bb3: 68 PHIs + 70-arg call + aksum_rt_alloc + unknown helper with typed args */
+        size_t b3_cap = 68 + 70 + 1 + 2 + 1 + 2 + 1;
+        fn->blocks[3].inst_cap = b3_cap;
+        fn->blocks[3].insts = (IRInst *)ak_calloc(b3_cap, sizeof(IRInst));
+        size_t k = 0;
+        for (int p = 0; p < 68; p++) {
+            IRInst *pi = &fn->blocks[3].insts[k++];
+            pi->opcode = IR_PHI;
+            pi->dest = (IROperand){.kind = OP_TEMP, .type = IR_TY_I64, .as.temp_id = 10 + p};
+            pi->phi_count = 2;
+            pi->phi_args = (IRPhiIncoming *)ak_calloc(2, sizeof(IRPhiIncoming));
+            pi->phi_args[0].pred_bb = 1;
+            pi->phi_args[0].value = (IROperand){.kind = OP_IMM_I64, .type = IR_TY_I64, .as.imm_i64 = p};
+            pi->phi_args[1].pred_bb = 2;
+            pi->phi_args[1].value = (IROperand){.kind = OP_IMM_I64, .type = IR_TY_I64, .as.imm_i64 = p + 1};
+        }
+        for (int a = 0; a < 70; a++) {
+            IRInst *ai = &fn->blocks[3].insts[k++];
+            ai->opcode = IR_ARG;
+            ai->src1 = (IROperand){.kind = OP_IMM_I64, .type = IR_TY_I64, .as.imm_i64 = a};
+        }
+        fn->blocks[3].insts[k].opcode = IR_CALL;
+        fn->blocks[3].insts[k].dest = (IROperand){.kind = OP_TEMP, .type = IR_TY_I64, .as.temp_id = 100};
+        fn->blocks[3].insts[k].call_target = ak_strdup("aksum_fn_many70");
+        fn->blocks[3].insts[k].call_argc = 70;
+        k++;
+        fn->blocks[3].insts[k].opcode = IR_ARG;
+        fn->blocks[3].insts[k].src1 = (IROperand){.kind = OP_IMM_I64, .type = IR_TY_I64, .as.imm_i64 = 64};
+        k++;
+        fn->blocks[3].insts[k].opcode = IR_CALL;
+        fn->blocks[3].insts[k].dest = (IROperand){.kind = OP_TEMP, .type = IR_TY_PTR, .as.temp_id = 101};
+        fn->blocks[3].insts[k].call_target = ak_strdup("aksum_rt_alloc");
+        fn->blocks[3].insts[k].call_argc = 1;
+        k++;
+        fn->blocks[3].insts[k].opcode = IR_ARG;
+        fn->blocks[3].insts[k].src1 = (IROperand){.kind = OP_IMM_F64, .type = IR_TY_F64, .as.imm_f64 = 2.5};
+        k++;
+        fn->blocks[3].insts[k].opcode = IR_CALL;
+        fn->blocks[3].insts[k].dest = (IROperand){.kind = OP_TEMP, .type = IR_TY_F64, .as.temp_id = 102};
+        fn->blocks[3].insts[k].call_target = ak_strdup("custom_ext_fp");
+        fn->blocks[3].insts[k].call_argc = 1;
+        k++;
+        fn->blocks[3].insts[k].opcode = IR_RET;
+        fn->blocks[3].insts[k].src1 = (IROperand){.kind = OP_IMM_I64, .type = IR_TY_I32, .as.imm_i64 = 0};
+        k++;
+        fn->blocks[3].inst_count = k;
+        ir_rebuild_cfg(fn);
+
+        char *ll = NULL;
+        size_t ll_len = 0;
+        assert(codegen_llvm_emit_string_for_target(m, AK_TARGET_X86_64_LINUX, &ll, &ll_len, &diags));
+        assert(ll != NULL);
+        assert(strstr(ll, "AKSUM 2.3") != NULL);
+        assert(strstr(ll, "declare ptr @aksum_rt_alloc(i64)") != NULL);
+        assert(strstr(ll, "declare double @custom_ext_fp(double)") != NULL);
+        assert(strstr(ll, "select i1 true, i8 0, i8 0") != NULL);
+        assert(strstr(ll, "select i1 true, i8 1, i8 1") != NULL);
+        assert(strstr(ll, "call i64 @aksum_fn_many70(") != NULL);
+        assert(strstr(ll, "%v") != NULL);
+        free(ll);
+
+        /* Negative IR_PHI test: OP_VAR inside IR_PHI must return false + error cleanly */
+        fn->blocks[3].insts[0].phi_args[0].value.kind = OP_VAR;
+        fn->blocks[3].insts[0].phi_args[0].value.as.var.name = ak_strdup("badvar");
+        fn->blocks[3].insts[0].phi_args[0].value.as.var.slot_id = 0;
+        DiagList neg_dl; diag_list_init(&neg_dl);
+        char *bad_ll = NULL;
+        size_t bad_len = 0;
+        assert(!codegen_llvm_emit_string_for_target(m, AK_TARGET_X86_64_LINUX, &bad_ll, &bad_len, &neg_dl));
+        assert(bad_ll == NULL && diag_has_errors(&neg_dl));
+        diag_list_free(&neg_dl);
+        ir_module_free(m);
+    }
+
+    /* 2. AArch64 AAPCS64 float ABI, decimal rt_print_f64, OOB/div0 traps, and non-destructed IR_PHI rejection */
+    {
+        const char *a64_src =
+            "func fp_mix(a: i64, x: f64, b: i64, y: f32, z0: f64, z1: f64, z2: f64, z3: f64, z4: f64, z5: f64, z6: f64, z7: f64) -> f64 {\n"
+            "  var sum: f64 = x + (y as f64) + z0 + z7 + ((a + b) as f64);\n"
+            "  return sum;\n"
+            "}\n"
+            "func gp_call_fp(cb: fn(f64, f64) -> f64, v: f64) -> f64 {\n"
+            "  return cb(v, 2.5);\n"
+            "}\n"
+            "func add2(p: f64, q: f64) -> f64 { return p + q; }\n"
+            "func div_it(a: i64, b: i64) -> i64 {\n"
+            "  var out: i64 = 0;\n"
+            "  if b != 0 { out = a / b; } else { out = -1; }\n"
+            "  return out;\n"
+            "}\n"
+            "func main() -> i32 {\n"
+            "  var arr = [10, 20, 30];\n"
+            "  var r: f64 = fp_mix(1, 3.25, 2, 1.5 as f32, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8);\n"
+            "  var r2: f64 = gp_call_fp(add2, r);\n"
+            "  println(r2, arr[1], div_it(20, 4));\n"
+            "  return 0;\n"
+            "}\n";
+        TokenList toks = {0}; char *nb = NULL;
+        assert(lexer_tokenize(a64_src, strlen(a64_src), &toks, &diags, &nb));
+        ASTNode *prog = parser_parse(&toks, &diags);
+        assert(prog && !diag_has_errors(&diags));
+        SemanticContext sctx = {0};
+        assert(semantic_analyze(prog, &sctx, &diags) && !diag_has_errors(&diags));
+        IRModule *mod = ir_lower(prog, &sctx, &diags);
+        assert(mod && !diag_has_errors(&diags));
+        ir_optimize_level(mod, 2, false);
+        assert(ir_verify(mod, &diags));
+
+        char obj_p[512], rt_p[512];
+        snprintf(obj_p, sizeof(obj_p), "%s/a64_fp.o", tmp_dir);
+        snprintf(rt_p, sizeof(rt_p), "%s/a64_rt.o", tmp_dir);
+        CodegenBuildOpts oo = {.emit_obj = true};
+        assert(codegen_arm64_build_with_opts(mod, obj_p, &oo, &diags));
+
+        ElfObj obj;
+        assert(elf_obj_read_rel_file(obj_p, &obj, &diags));
+        assert(obj.machine == AK_EM_AARCH64);
+        int text_idx = elf_obj_find_section(&obj, ".text");
+        assert(text_idx > 0);
+        const uint8_t *tcode = obj.secs[text_idx].data;
+        size_t tlen = obj.secs[text_idx].size;
+        /* Verify AAPCS64 FP instructions: FMOV D/S <-> X/W, FADD, FCMP */
+        assert(a64_text_has_insn_mask(tcode, tlen, 0xFFFFFC00u, 0x9E670000u)); /* FMOV Dd, Xn */
+        assert(a64_text_has_insn_mask(tcode, tlen, 0xFFFFFC00u, 0x9E660000u)); /* FMOV Xd, Dn */
+        assert(a64_text_has_insn_mask(tcode, tlen, 0xFFFFFC00u, 0x1E260000u)); /* FMOV Wd, Sn */
+        assert(a64_text_has_insn_mask(tcode, tlen, 0xFFE0FC00u, 0x1E602800u)); /* FADD Dd, Dn, Dm */
+        /* Verify aksum_rt_div_check relocation emitted for IR_DIV */
+        assert(elf_obj_find_sym(&obj, "aksum_rt_div_check") > 0);
+        elf_obj_free(&obj);
+
+        /* Verify runtime object includes rt_print_f64 decimal conversion (FCVTZU + UCVTF) & aksum_rt_div_check */
+        ElfObj rt_obj;
+        assert(codegen_arm64_build_runtime_obj(&rt_obj, true, &diags));
+        assert(elf_obj_find_sym(&rt_obj, "aksum_rt_div_check") > 0);
+        assert(elf_obj_write_rel(rt_p, &rt_obj, &diags));
+        int rt_text = elf_obj_find_section(&rt_obj, ".text");
+        assert(rt_text > 0);
+        assert(a64_text_has_insn_mask(rt_obj.secs[rt_text].data, rt_obj.secs[rt_text].size, 0xFFFFFC00u, 0x9E790000u)); /* FCVTZU Xd, Dn */
+        assert(a64_text_has_insn_mask(rt_obj.secs[rt_text].data, rt_obj.secs[rt_text].size, 0xFFFFFC00u, 0x9E630000u)); /* UCVTF Dd, Xn */
+        assert(a64_text_has_insn_mask(rt_obj.secs[rt_text].data, rt_obj.secs[rt_text].size, 0xFFFFFFFFu, 0xD4000001u)); /* SVC #0 trap */
+        elf_obj_free(&rt_obj);
+
+        char rcmd[2048];
+        snprintf(rcmd, sizeof(rcmd), "readelf -W -a %s | grep -q 'aksum_rt_div_check' && readelf -W -a %s | grep -q 'AArch64'",
+                 obj_p, rt_p);
+        assert(system(rcmd) == 0);
+
+        /* Negative test: un-destructed SSA module containing IR_PHI must be rejected cleanly */
+        IRModule *ssa_mod = ir_lower(prog, &sctx, &diags);
+        assert(ssa_mod != NULL);
+        ir_construct_ssa(ssa_mod);
+        bool has_phi = false;
+        for (size_t f = 0; f < ssa_mod->function_count; f++) {
+            for (size_t b = 0; b < ssa_mod->functions[f].block_count; b++) {
+                for (size_t k = 0; k < ssa_mod->functions[f].blocks[b].inst_count; k++) {
+                    if (ssa_mod->functions[f].blocks[b].insts[k].opcode == IR_PHI) has_phi = true;
+                }
+            }
+        }
+        assert(has_phi);
+        /* Build directly with lower module check: flip in_ssa=false on copy only or test via build_module_obj */
+        for (size_t f = 0; f < ssa_mod->function_count; f++) ssa_mod->functions[f].in_ssa = false;
+        char bad_a64[512];
+        snprintf(bad_a64, sizeof(bad_a64), "%s/bad_phi.arm64", tmp_dir);
+        DiagList neg_dl; diag_list_init(&neg_dl);
+        assert(!codegen_arm64_build_with_opts(ssa_mod, bad_a64, NULL, &neg_dl));
+        assert(diag_has_errors(&neg_dl));
+        diag_list_free(&neg_dl);
+        ir_module_free(ssa_mod);
+
+        ir_module_free(mod);
+        semantic_context_free(&sctx);
+        ast_free(prog);
+        token_list_free(&toks);
+        free(nb);
+    }
+
+    assert(project_rm_rf(tmp_dir));
+    diag_list_free(&diags);
+}
+
+static void test_v23_templates_target_and_arity_safety(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+
+    /* 1. Missing non-default argument must report diagnostic without NULL deref */
+    const char *bad_arity_src =
+        "func two_args(a: int, b: int): int { return a + b; }\n"
+        "func main(): int { return two_args(1); }\n";
+    TokenList tl = {0};
+    char *nb = NULL;
+    assert(lexer_tokenize(bad_arity_src, strlen(bad_arity_src), &tl, &diags, &nb));
+    ASTNode *pr = parser_parse(&tl, &diags);
+    assert(pr != NULL && !diag_has_errors(&diags));
+    SemanticContext sc = {0};
+    assert(!semantic_analyze(pr, &sc, &diags) && diag_has_errors(&diags));
+    semantic_context_free(&sc);
+    ast_free(pr);
+    token_list_free(&tl);
+    free(nb);
+
+    /* 2. CLI version, target list/info, and all 6 templates (cli, lib, net, gui, sys, shared) */
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+    char cmd[4096];
+    snprintf(cmd, sizeof(cmd),
+             "./build/aksum version | grep -q '3.0.0' && "
+             "./build/aksum target list | grep -q 'aarch64-linux-gnu' && "
+             "./build/aksum target info aarch64-linux | grep -q 'pointer_width: 64'");
+    assert(system(cmd) == 0);
+
+    const char *tmpls[6] = {"cli", "lib", "net", "gui", "sys", "shared"};
+    for (int i = 0; i < 6; i++) {
+        char pdir[512];
+        snprintf(pdir, sizeof(pdir), "%s/proj_%s", tmp_dir, tmpls[i]);
+        char orig_cwd[1024];
+        assert(getcwd(orig_cwd, sizeof(orig_cwd)) != NULL);
+        char ncmd[8192];
+        snprintf(ncmd, sizeof(ncmd),
+                 "(cd %s && %s/build/aksum new proj_%s --template %s >/dev/null && "
+                 "cd proj_%s && %s/build/aksum build --std-dir %s/../lib/std >/dev/null && "
+                 "%s/build/aksum test --std-dir %s/../lib/std >/dev/null)",
+                 tmp_dir, orig_cwd, tmpls[i], tmpls[i],
+                 tmpls[i], orig_cwd, orig_cwd, orig_cwd, orig_cwd);
+        assert(system(ncmd) == 0);
+        struct stat st;
+        char main_p[640];
+        snprintf(main_p, sizeof(main_p), "%s/src/main.ak", pdir);
+        assert(stat(main_p, &st) == 0);
+    }
+
+    /* Negative: unknown template rejected */
+    assert(project_cmd_new_template("bad_t", "nope") != 0);
+
+    assert(project_rm_rf(tmp_dir));
+    diag_list_free(&diags);
+}
+
+static void test_v23_pkg_security_transitive_and_http(void) {
+    /* 1. Chunked HTTP response decoder */
+    const char *chunked = "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    uint8_t *decoded = NULL;
+    size_t dlen = 0;
+    assert(pkg_http_decode_chunked((const uint8_t *)chunked, strlen(chunked), &decoded, &dlen));
+    assert(dlen == 11 && strcmp((const char *)decoded, "hello world") == 0);
+    free(decoded);
+
+    const char *bad_chunked = "5\r\nhi";
+    assert(!pkg_http_decode_chunked((const uint8_t *)bad_chunked, strlen(bad_chunked), &decoded, &dlen));
+    const char *bad_hex = "zz\r\n0\r\n\r\n";
+    assert(!pkg_http_decode_chunked((const uint8_t *)bad_hex, strlen(bad_hex), &decoded, &dlen));
+
+    /* 2. Registry JSON semver selection & yank filtering */
+    const char *reg_meta =
+        "{\"ok\":true,\"name\":\"demo\",\"versions\":["
+        "{\"name\":\"demo\",\"version\":\"1.4.0\",\"yanked\":true,\"description\":\"brace { in } str\"},"
+        "{\"name\":\"demo\",\"version\":\"1.3.2\",\"yanked\":false},"
+        "{\"name\":\"demo\",\"version\":\"1.1.0\",\"yanked\":false}"
+        "]}";
+    char chosen[64] = "";
+    bool any_yanked = false;
+    assert(pkg_select_registry_version(reg_meta, "^1.0.0", chosen, sizeof(chosen), &any_yanked));
+    assert(strcmp(chosen, "1.3.2") == 0 && any_yanked);
+    assert(!pkg_select_registry_version(reg_meta, "1.4.0", chosen, sizeof(chosen), &any_yanked));
+    assert(any_yanked);
+
+    /* 3. Transitive local-repo dependency install + cycle/conflict detection + audit */
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+
+    char repo_dir[512], b_dir[512], a_dir[512], app_dir[512];
+    snprintf(repo_dir, sizeof(repo_dir), "%s/repo", tmp_dir);
+    snprintf(b_dir, sizeof(b_dir), "%s/pkg_b", tmp_dir);
+    snprintf(a_dir, sizeof(a_dir), "%s/pkg_a", tmp_dir);
+    snprintf(app_dir, sizeof(app_dir), "%s/app", tmp_dir);
+    assert(project_mkdir_p(repo_dir));
+    assert(project_mkdir_p(b_dir));
+    assert(project_mkdir_p(a_dir));
+    assert(project_mkdir_p(app_dir));
+
+    char b_src[640], a_src[640], app_src[640], b_toml[640], a_toml[640], app_toml[640];
+    snprintf(b_src, sizeof(b_src), "%s/src", b_dir);
+    snprintf(a_src, sizeof(a_src), "%s/src", a_dir);
+    snprintf(app_src, sizeof(app_src), "%s/src", app_dir);
+    assert(project_mkdir_p(b_src) && project_mkdir_p(a_src) && project_mkdir_p(app_src));
+
+    snprintf(b_toml, sizeof(b_toml), "%s/aksum.toml", b_dir);
+    snprintf(a_toml, sizeof(a_toml), "%s/aksum.toml", a_dir);
+    snprintf(app_toml, sizeof(app_toml), "%s/aksum.toml", app_dir);
+
+    write_text_file(b_toml, "[package]\nname=\"pkg_b\"\nversion=\"1.2.0\"\nentry=\"src/lib.ak\"\nlib=\"src/lib.ak\"\n");
+    {
+        char f[768]; snprintf(f, sizeof(f), "%s/lib.ak", b_src);
+        write_text_file(f, "func b_val(): int { return 20; }\n");
+    }
+    write_text_file(a_toml, "[package]\nname=\"pkg_a\"\nversion=\"1.0.0\"\nentry=\"src/lib.ak\"\nlib=\"src/lib.ak\"\n\n[dependencies]\npkg_b = { version = \"^1.0.0\" }\n");
+    {
+        char f[768]; snprintf(f, sizeof(f), "%s/lib.ak", a_src);
+        write_text_file(f, "import \"pkg_b\"\nfunc a_val(): int { return b_val() + 22; }\n");
+    }
+
+    int st = 0;
+    pid_t p1 = fork(); assert(p1 >= 0);
+    if (p1 == 0) {
+        assert(chdir(b_dir) == 0);
+        char *args[] = {"aksum", "pkg", "publish", "--repo", repo_dir, NULL};
+        _exit(pkg_cmd_dispatch(5, args));
+    }
+    while (waitpid(p1, &st, 0) < 0 && errno == EINTR) {}
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    pid_t p2 = fork(); assert(p2 >= 0);
+    if (p2 == 0) {
+        assert(chdir(a_dir) == 0);
+        char *args[] = {"aksum", "pkg", "publish", "--repo", repo_dir, NULL};
+        _exit(pkg_cmd_dispatch(5, args));
+    }
+    while (waitpid(p2, &st, 0) < 0 && errno == EINTR) {}
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    write_text_file(app_toml, "[package]\nname=\"app\"\nversion=\"0.1.0\"\nentry=\"src/main.ak\"\n\n[dependencies]\npkg_a = { version = \"^1.0.0\" }\n");
+    {
+        char f[768]; snprintf(f, sizeof(f), "%s/main.ak", app_src);
+        write_text_file(f, "import \"pkg_a\"\nfunc main(): int { return a_val(); }\n");
+    }
+
+    pid_t p3 = fork(); assert(p3 >= 0);
+    if (p3 == 0) {
+        assert(chdir(app_dir) == 0);
+        char *args[] = {"aksum", "pkg", "install", "--repo", repo_dir, "--allow-unsigned", NULL};
+        _exit(pkg_cmd_dispatch(6, args));
+    }
+    while (waitpid(p3, &st, 0) < 0 && errno == EINTR) {}
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    char b_inst[768], lock_p[768], audit_out[768];
+    snprintf(b_inst, sizeof(b_inst), "%s/.aksum/pkgs/pkg_b/aksum.toml", app_dir);
+    snprintf(lock_p, sizeof(lock_p), "%s/aksum.lock", app_dir);
+    snprintf(audit_out, sizeof(audit_out), "%s/audit.json", app_dir);
+    struct stat fst;
+    assert(stat(b_inst, &fst) == 0);
+    char *ltxt = test_read_file_str(lock_p);
+    assert(ltxt != NULL && strstr(ltxt, "name = \"pkg_a\"") != NULL && strstr(ltxt, "name = \"pkg_b\"") != NULL);
+    free(ltxt);
+
+    pid_t p_aud = fork(); assert(p_aud >= 0);
+    if (p_aud == 0) {
+        assert(chdir(app_dir) == 0);
+        FILE *fp = freopen(audit_out, "w", stdout); (void)fp;
+        char *args[] = {"aksum", "pkg", "audit", "--json", NULL};
+        int rc = pkg_cmd_dispatch(4, args);
+        fflush(stdout);
+        _exit(rc);
+    }
+    while (waitpid(p_aud, &st, 0) < 0 && errno == EINTR) {}
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    char *atxt = test_read_file_str(audit_out);
+    assert(atxt != NULL && strstr(atxt, "\"pkg_b\"") != NULL && strstr(atxt, "\"transitive\": true") != NULL);
+    free(atxt);
+
+    /* Conflict test: app requires pkg_b ^2.0.0 alongside pkg_a (^1.0.0 on pkg_b) */
+    write_text_file(app_toml, "[package]\nname=\"app\"\nversion=\"0.1.0\"\nentry=\"src/main.ak\"\n\n[dependencies]\npkg_a = { version = \"^1.0.0\" }\npkg_b = { version = \"^2.0.0\" }\n");
+    pid_t p_conf = fork(); assert(p_conf >= 0);
+    if (p_conf == 0) {
+        assert(chdir(app_dir) == 0);
+        FILE *dn = freopen("/dev/null", "w", stderr); (void)dn;
+        char *args[] = {"aksum", "pkg", "install", "--repo", repo_dir, "--allow-unsigned", NULL};
+        _exit(pkg_cmd_dispatch(6, args));
+    }
+    while (waitpid(p_conf, &st, 0) < 0 && errno == EINTR) {}
+    assert(WIFEXITED(st) && WEXITSTATUS(st) != 0);
+
+    /* Cycle test: pkg_b depends on pkg_a while pkg_a depends on pkg_b */
+    write_text_file(b_toml, "[package]\nname=\"pkg_b\"\nversion=\"1.2.0\"\nentry=\"src/lib.ak\"\nlib=\"src/lib.ak\"\n\n[dependencies]\npkg_a = { version = \"^1.0.0\" }\n");
+    pid_t p_pb = fork(); assert(p_pb >= 0);
+    if (p_pb == 0) {
+        assert(chdir(b_dir) == 0);
+        char *args[] = {"aksum", "pkg", "publish", "--repo", repo_dir, NULL};
+        _exit(pkg_cmd_dispatch(5, args));
+    }
+    while (waitpid(p_pb, &st, 0) < 0 && errno == EINTR) {}
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    write_text_file(app_toml, "[package]\nname=\"app\"\nversion=\"0.1.0\"\nentry=\"src/main.ak\"\n\n[dependencies]\npkg_a = { version = \"^1.0.0\" }\n");
+    pid_t p_cyc = fork(); assert(p_cyc >= 0);
+    if (p_cyc == 0) {
+        assert(chdir(app_dir) == 0);
+        FILE *dn = freopen("/dev/null", "w", stderr); (void)dn;
+        char *args[] = {"aksum", "pkg", "install", "--repo", repo_dir, "--allow-unsigned", NULL};
+        _exit(pkg_cmd_dispatch(6, args));
+    }
+    while (waitpid(p_cyc, &st, 0) < 0 && errno == EINTR) {}
+    assert(WIFEXITED(st) && WEXITSTATUS(st) != 0);
+
+    assert(project_rm_rf(tmp_dir));
+    diag_list_free(&diags);
+}
+
+static void test_v3_memory_safety_ownership_lifetimes_bounds(void) {
+    /* 1. Explicit lifetimes ('a, 'b, 'static) positive E2E + negative diagnostics */
+    {
+        const char *src =
+            "struct RefBox<'a> { ptr: &'a i64 }\n"
+            "func pick_first<'a, 'b>(x: &'a i64, y: &'b i64) -> &'a i64 {\n"
+            "  var dummy = *y;\n"
+            "  var _ = dummy;\n"
+            "  return x\n"
+            "}\n"
+            "func bump_ref<'a>(x: &'a mut i64, d: i64) -> void {\n"
+            "  *x += d\n"
+            "}\n"
+            "func static_id(r: &'static i64) -> &'static i64 { return r }\n"
+            "func main() -> i32 {\n"
+            "  var a: i64 = 12;\n"
+            "  var b: i64 = 30;\n"
+            "  bump_ref(&mut a, 8);\n"
+            "  var r: &i64 = pick_first(&a, &b);\n"
+            "  var hb = RefBox { ptr: &b };\n"
+            "  var total = *r + *hb.ptr;\n"
+            "  println(total);\n"
+            "  return total as i32\n" /* 20 + 30 = 50 */
+            "}\n";
+        E2EResult r = compile_and_exec_source(src, true);
+        assert(r.compiled);
+        assert(r.exit_code == 50);
+        assert(strcmp(r.stdout_buf, "50\n") == 0);
+        diag_list_free(&r.diags);
+    }
+
+    /* Negative: cross-lifetime mismatch, undeclared lifetime, struct local ref escape, closure local ref escape, &'static local reject */
+    {
+        const char *bad_cross_lt =
+            "func bad<'a, 'b>(x: &'a i64, y: &'b i64) -> &'a i64 {\n"
+            "  var _ = *x;\n"
+            "  return y\n"
+            "}\n"
+            "func main() -> i32 { return 0 }\n";
+        E2EResult r1 = compile_and_exec_source(bad_cross_lt, false);
+        assert(!r1.compiled && diag_has_errors(&r1.diags));
+        diag_list_free(&r1.diags);
+
+        const char *bad_undecl_lt =
+            "func bad<'a>(x: &'z i64) -> i64 { return *x }\n"
+            "func main() -> i32 { return 0 }\n";
+        E2EResult r2 = compile_and_exec_source(bad_undecl_lt, false);
+        assert(!r2.compiled && diag_has_errors(&r2.diags));
+        diag_list_free(&r2.diags);
+
+        const char *bad_struct_esc =
+            "struct Holder<'a> { ptr: &'a i64 }\n"
+            "func make_esc() -> Holder<'static> {\n"
+            "  var local_v = 77;\n"
+            "  var h = Holder { ptr: &local_v };\n"
+            "  return h\n"
+            "}\n"
+            "func main() -> i32 { return 0 }\n";
+        E2EResult r3 = compile_and_exec_source(bad_struct_esc, false);
+        assert(!r3.compiled && diag_has_errors(&r3.diags));
+        diag_list_free(&r3.diags);
+
+        const char *bad_closure_esc =
+            "func mk_fn() -> fn() -> i64 {\n"
+            "  var x = 10;\n"
+            "  var rx = &x;\n"
+            "  var f: fn() -> i64 = || -> i64 { return *rx };\n"
+            "  return f\n"
+            "}\n"
+            "func main() -> i32 { return 0 }\n";
+        E2EResult r4 = compile_and_exec_source(bad_closure_esc, false);
+        assert(!r4.compiled && diag_has_errors(&r4.diags));
+        diag_list_free(&r4.diags);
+
+        const char *bad_static =
+            "func need_static(r: &'static i64) -> i64 { return *r }\n"
+            "func main() -> i32 {\n"
+            "  var x = 5;\n"
+            "  return need_static(&x) as i32\n"
+            "}\n";
+        E2EResult r5 = compile_and_exec_source(bad_static, false);
+        assert(!r5.compiled && diag_has_errors(&r5.diags));
+        diag_list_free(&r5.diags);
+    }
+
+    /* 2. Control-flow move safety, transitive non-Copy struct, array repeat non-Copy */
+    {
+        const char *ok_if_moves =
+            "struct Token { v: i64 }\n"
+            "impl Drop for Token { func drop(&mut self) -> void {} }\n"
+            "struct Wrapper { tok: Token }\n"
+            "func consume(w: Wrapper) -> i64 { return w.tok.v }\n"
+            "func run(flag: bool) -> i64 {\n"
+            "  var w = Wrapper { tok: Token { v: 21 } };\n"
+            "  if flag {\n"
+            "    return consume(w) + 1\n"
+            "  } else {\n"
+            "    return consume(w) + 2\n"
+            "  }\n"
+            "}\n"
+            "func ok_break_loop() -> i64 {\n"
+            "  var w = Wrapper { tok: Token { v: 10 } };\n"
+            "  while true {\n"
+            "    var moved = w;\n"
+            "    return moved.tok.v\n"
+            "  }\n"
+            "  return 0\n"
+            "}\n"
+            "func main() -> i32 {\n"
+            "  return (run(true) + ok_break_loop()) as i32\n" /* 22 + 10 = 32 */
+            "}\n";
+        E2EResult r = compile_and_exec_source(ok_if_moves, true);
+        assert(r.compiled && r.exit_code == 32);
+        diag_list_free(&r.diags);
+
+        const char *bad_partial_if =
+            "struct Token { v: i64 }\n"
+            "impl Drop for Token { func drop(&mut self) -> void {} }\n"
+            "struct Wrapper { tok: Token }\n"
+            "func main() -> i32 {\n"
+            "  var w = Wrapper { tok: Token { v: 5 } };\n"
+            "  if true { var x = w; var _ = x.tok.v; }\n"
+            "  return w.tok.v as i32\n"
+            "}\n";
+        E2EResult r1 = compile_and_exec_source(bad_partial_if, false);
+        assert(!r1.compiled && diag_has_errors(&r1.diags));
+        diag_list_free(&r1.diags);
+
+        const char *bad_loop_move =
+            "struct Token { v: i64 }\n"
+            "impl Drop for Token { func drop(&mut self) -> void {} }\n"
+            "func main() -> i32 {\n"
+            "  var t = Token { v: 5 };\n"
+            "  var i = 0;\n"
+            "  while i < 2 { var u = t; i += 1; var _ = u.v; }\n"
+            "  return 0\n"
+            "}\n";
+        E2EResult r2 = compile_and_exec_source(bad_loop_move, false);
+        assert(!r2.compiled && diag_has_errors(&r2.diags));
+        diag_list_free(&r2.diags);
+
+        const char *bad_arr_repeat =
+            "struct Token { v: i64 }\n"
+            "impl Drop for Token { func drop(&mut self) -> void {} }\n"
+            "func main() -> i32 {\n"
+            "  var t = Token { v: 5 };\n"
+            "  var arr = [t; 3];\n"
+            "  return arr[0].v as i32\n"
+            "}\n";
+        E2EResult r3 = compile_and_exec_source(bad_arr_repeat, false);
+        assert(!r3.compiled && diag_has_errors(&r3.diags));
+        diag_list_free(&r3.diags);
+    }
+
+    /* 3. Nullability safety, compile-time array bounds, and FFI safety */
+    {
+        const char *ok_null_bounds =
+            "@repr(C)\n"
+            "struct CPoint { x: i64, y: i64 }\n"
+            "extern \"C\" func ak_dummy_c(p: *CPoint) -> i64;\n"
+            "func main() -> i32 {\n"
+            "  var p: *i64 = null;\n"
+            "  var x: i64 = 14;\n"
+            "  if p != null {\n"
+            "    unsafe { return (*p) as i32 }\n"
+            "  }\n"
+            "  p = &raw x;\n"
+            "  var fixed: [i64; 3] = [4, 8, 12];\n"
+            "  var rep: [i64; 4] = [3; 4];\n"
+            "  unsafe {\n"
+            "    return (*p + fixed[2] + rep[3]) as i32\n" /* 14 + 12 + 3 = 29 */
+            "  }\n"
+            "}\n";
+        E2EResult r = compile_and_exec_source(ok_null_bounds, true);
+        assert(r.compiled && r.exit_code == 29);
+        diag_list_free(&r.diags);
+
+        const char *bad_null_deref =
+            "func main() -> i32 {\n"
+            "  var p: *i64 = null;\n"
+            "  unsafe { return (*p) as i32 }\n"
+            "}\n";
+        E2EResult r1 = compile_and_exec_source(bad_null_deref, false);
+        assert(!r1.compiled && diag_has_errors(&r1.diags));
+        diag_list_free(&r1.diags);
+
+        const char *bad_zero_deref =
+            "func main() -> i32 {\n"
+            "  var p = 0 as *i64;\n"
+            "  unsafe { return (*p) as i32 }\n"
+            "}\n";
+        E2EResult r2 = compile_and_exec_source(bad_zero_deref, false);
+        assert(!r2.compiled && diag_has_errors(&r2.diags));
+        diag_list_free(&r2.diags);
+
+        const char *bad_null_ref =
+            "func main() -> i32 {\n"
+            "  var r: &i64 = null;\n"
+            "  return *r as i32\n"
+            "}\n";
+        E2EResult r3 = compile_and_exec_source(bad_null_ref, false);
+        assert(!r3.compiled && diag_has_errors(&r3.diags));
+        diag_list_free(&r3.diags);
+
+        const char *bad_oob =
+            "func main() -> i32 {\n"
+            "  var fixed: [i64; 3] = [1, 2, 3];\n"
+            "  return fixed[3] as i32\n"
+            "}\n";
+        E2EResult r4 = compile_and_exec_source(bad_oob, false);
+        assert(!r4.compiled && diag_has_errors(&r4.diags));
+        diag_list_free(&r4.diags);
+
+        const char *bad_neg_idx =
+            "func main() -> i32 {\n"
+            "  var fixed: [i64; 3] = [1, 2, 3];\n"
+            "  return fixed[-1] as i32\n"
+            "}\n";
+        E2EResult r5 = compile_and_exec_source(bad_neg_idx, false);
+        assert(!r5.compiled && diag_has_errors(&r5.diags));
+        diag_list_free(&r5.diags);
+
+        const char *bad_ffi =
+            "struct NonC { a: i64, b: i64 }\n"
+            "extern \"C\" func bad_c(x: NonC) -> i64;\n"
+            "func main() -> i32 { return 0 }\n";
+        E2EResult r6 = compile_and_exec_source(bad_ffi, false);
+        assert(!r6.compiled && diag_has_errors(&r6.diags));
+        diag_list_free(&r6.diags);
+    }
+}
+
+static void test_v3_generics_assoc_try_match_visibility_comptime(void) {
+    /* 1. Generic traits, multiple trait bounds (T: A + B), where clauses, and associated types */
+    {
+        const char *ok_src =
+            "trait Printable { func show(self) -> i64 }\n"
+            "trait Hash { func hash(self) -> i64 }\n"
+            "trait Into<T> { func into_val(self) -> T }\n"
+            "trait Container {\n"
+            "  type Item;\n"
+            "  func get(self) -> Self::Item\n"
+            "}\n"
+            "struct Box<T> { val: T }\n"
+            "impl<T> Container for Box<T> {\n"
+            "  type Item = T;\n"
+            "  func get(self) -> Self::Item { return self.val }\n"
+            "}\n"
+            "struct ItemBox { a: i64, b: i64 }\n"
+            "impl Printable for ItemBox { func show(self) -> i64 { return self.a } }\n"
+            "impl Hash for ItemBox { func hash(self) -> i64 { return self.b } }\n"
+            "impl Into<i64> for ItemBox { func into_val(self) -> i64 { return self.a + self.b } }\n"
+            "func combine<T: Printable + Hash>(x: T) -> i64 { return x.show() + x.hash() }\n"
+            "func convert<T>(x: T) -> i64 where T: Into<i64> + Printable {\n"
+            "  return x.into_val() + x.show()\n"
+            "}\n"
+            "func extract<C: Container>(c: C) -> C::Item { return c.get() }\n"
+            "func main() -> i32 {\n"
+            "  var it = ItemBox { a: 3, b: 4 };\n"
+            "  var bx = Box<i64> { val: 5 };\n"
+            "  var c_val: Box<i64>::Item = extract<Box<i64>>(bx);\n"
+            "  return (combine<ItemBox>(it) + convert<ItemBox>(it) + c_val) as i32\n"
+            "}\n";
+        /* combine = 7, convert = (3+4)+3 = 10, c_val = 5 -> total 22 */
+        E2EResult r = compile_and_exec_source(ok_src, true);
+        assert(r.compiled && r.exit_code == 22);
+        diag_list_free(&r.diags);
+
+        /* Negative: missing second bound in T: Printable + Hash */
+        const char *bad_bound =
+            "trait Printable { func show(self) -> i64 }\n"
+            "trait Hash { func hash(self) -> i64 }\n"
+            "struct OnlyPrint { a: i64 }\n"
+            "impl Printable for OnlyPrint { func show(self) -> i64 { return self.a } }\n"
+            "func need_both<T: Printable + Hash>(x: T) -> i64 { return x.show() }\n"
+            "func main() -> i32 {\n"
+            "  var p = OnlyPrint { a: 1 };\n"
+            "  return need_both<OnlyPrint>(p) as i32\n"
+            "}\n";
+        E2EResult rb = compile_and_exec_source(bad_bound, false);
+        assert(!rb.compiled && diag_has_errors(&rb.diags));
+        diag_list_free(&rb.diags);
+
+        /* Negative: missing associated type binding in impl Container */
+        const char *bad_assoc =
+            "trait Container {\n"
+            "  type Item;\n"
+            "  func get(self) -> i64\n"
+            "}\n"
+            "struct Bag { v: i64 }\n"
+            "impl Container for Bag { func get(self) -> i64 { return self.v } }\n"
+            "func main() -> i32 { return 0 }\n";
+        E2EResult ra = compile_and_exec_source(bad_assoc, false);
+        assert(!ra.compiled && diag_has_errors(&ra.diags));
+        diag_list_free(&ra.diags);
+    }
+
+    /* 2. Postfix ? operator on Option<T> and Result<T, E> with RAII Drop & defer */
+    {
+        const char *ok_try =
+            "var g_dropped: i64 = 0;\n"
+            "var g_deferred: i64 = 0;\n"
+            "struct Guard { tag: i64 }\n"
+            "impl Drop for Guard { func drop(&mut self) { g_dropped = g_dropped + self.tag; } }\n"
+            "func maybe_inc(flag: bool, x: i64) -> Option<i64> {\n"
+            "  if flag { return Some(x + 1) }\n"
+            "  return None\n"
+            "}\n"
+            "func chain_opt(flag: bool, x: i64) -> Option<i64> {\n"
+            "  var g = Guard { tag: 10 };\n"
+            "  defer { g_deferred = g_deferred + 1; }\n"
+            "  var v = maybe_inc(flag, x)?;\n"
+            "  return Some(v * 2 + g.tag)\n"
+            "}\n"
+            "func parse_pos(x: i64) -> Result<i64, i64> {\n"
+            "  if x < 0 { return Err(100) }\n"
+            "  return Ok(x + 5)\n"
+            "}\n"
+            "func chain_res(x: i64) -> Result<i64, i64> {\n"
+            "  var a = parse_pos(x)?;\n"
+            "  return Ok(a + 3)\n"
+            "}\n"
+            "func main() -> i32 {\n"
+            "  var s = 0;\n"
+            "  match chain_opt(true, 4) {\n"
+            "    Some(v) => { s = s + v; },\n"
+            "    None => { s = s + 100; }\n"
+            "  }\n"
+            "  match chain_opt(false, 4) {\n"
+            "    Some(v) => { s = s + v; },\n"
+            "    None => { s = s + 1; }\n"
+            "  }\n"
+            "  match chain_res(2) {\n"
+            "    Ok(v) => { s = s + v; },\n"
+            "    Err(e) => { s = s + e; }\n"
+            "  }\n"
+            "  match chain_res(-1) {\n"
+            "    Ok(v) => { s = s + v; },\n"
+            "    Err(e) => { s = s + e; }\n"
+            "  }\n"
+            "  return (s + g_dropped + g_deferred) as i32\n"
+            "}\n";
+        /* ok_opt=20, fail_opt=1, ok_res=10, fail_res=100, g_dropped=20 (2 calls), g_deferred=2 => 153 */
+        E2EResult r = compile_and_exec_source(ok_try, true);
+        assert(r.compiled && r.exit_code == 153);
+        diag_list_free(&r.diags);
+
+        /* Negative: using ? on Result inside Option-returning function */
+        const char *bad_try_mismatch =
+            "func f(r: Result<i64, i64>) -> Option<i64> {\n"
+            "  var x = r?;\n"
+            "  return Some(x)\n"
+            "}\n"
+            "func main() -> i32 { return 0 }\n";
+        E2EResult rt = compile_and_exec_source(bad_try_mismatch, false);
+        assert(!rt.compiled && diag_has_errors(&rt.diags));
+        diag_list_free(&rt.diags);
+    }
+
+    /* 3. Exhaustive Maranget match (nested tuples, enum, int/u8/char ranges, unreachable warning) & bidirectional inference */
+    {
+        const char *ok_match_bidir =
+            "func score_pair(p: (Option<i64>, bool)) -> i64 {\n"
+            "  var res = match p {\n"
+            "    (Some(v), true) => v + 10,\n"
+            "    (Some(v), false) => v,\n"
+            "    (None, _) => 1\n"
+            "  };\n"
+            "  return res\n"
+            "}\n"
+            "func classify_u8(x: u8) -> i64 {\n"
+            "  return match x {\n"
+            "    0..=99 => 1,\n"
+            "    100..=255 => 2\n"
+            "  }\n"
+            "}\n"
+            "func id_gen<T>(x: T) -> T { return x }\n"
+            "func main() -> i32 {\n"
+            "  var n: Option<i64> = None;\n"
+            "  var okv: Result<i64, i64> = Ok(4);\n"
+            "  var arr = [1, 2u8, 3];\n"
+            "  var a = score_pair((Some(5), true));\n"
+            "  var b = score_pair((n, false));\n"
+            "  var c = classify_u8(arr[1]);\n"
+            "  var d = id_gen(7);\n"
+            "  var e = match okv { Ok(v) => v, Err(_) => 0 };\n"
+            "  return (a + b + c + d + e) as i32\n"
+            "}\n";
+        /* 15 + 1 + 1 + 7 + 4 = 28 */
+        E2EResult r = compile_and_exec_source(ok_match_bidir, true);
+        assert(r.compiled && r.exit_code == 28);
+        diag_list_free(&r.diags);
+
+        /* Negative: non-exhaustive nested tuple match */
+        const char *bad_tuple_match =
+            "func f(p: (Option<i64>, bool)) -> i64 {\n"
+            "  return match p {\n"
+            "    (Some(v), true) => v,\n"
+            "    (None, _) => 0\n"
+            "  }\n"
+            "}\n"
+            "func main() -> i32 { return 0 }\n";
+        E2EResult rm1 = compile_and_exec_source(bad_tuple_match, false);
+        assert(!rm1.compiled && diag_has_errors(&rm1.diags));
+        diag_list_free(&rm1.diags);
+
+        /* Negative: u8 range gap */
+        const char *bad_u8_range =
+            "func f(x: u8) -> i64 {\n"
+            "  return match x {\n"
+            "    0..=99 => 1,\n"
+            "    101..=255 => 2\n"
+            "  }\n"
+            "}\n"
+            "func main() -> i32 { return 0 }\n";
+        E2EResult rm2 = compile_and_exec_source(bad_u8_range, false);
+        assert(!rm2.compiled && diag_has_errors(&rm2.diags));
+        diag_list_free(&rm2.diags);
+
+        /* Unreachable arm emits warning (still compiles cleanly) */
+        const char *warn_unreach =
+            "func f(b: bool) -> i64 {\n"
+            "  return match b {\n"
+            "    _ => 1,\n"
+            "    true => 2\n"
+            "  }\n"
+            "}\n"
+            "func main() -> i32 { return f(true) as i32 }\n";
+        E2EResult rw = compile_and_exec_source(warn_unreach, false);
+        assert(rw.compiled && rw.exit_code == 1 && rw.diags.warning_count > 0);
+        diag_list_free(&rw.diags);
+    }
+
+    /* 4. Module visibility (pub / private / default-private when visibility keywords used) */
+    {
+        DiagList diags;
+        diag_list_init(&diags);
+        char tmp_dir[256] = {0};
+        assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+
+        char p_mod[512], p_main[512], p_bad[512], p_exe[512];
+        snprintf(p_mod, sizeof(p_mod), "%s/vis_mod.ak", tmp_dir);
+        snprintf(p_main, sizeof(p_main), "%s/vis_main.ak", tmp_dir);
+        snprintf(p_bad, sizeof(p_bad), "%s/vis_bad.ak", tmp_dir);
+        snprintf(p_exe, sizeof(p_exe), "%s/vis_app", tmp_dir);
+
+        write_text_file(p_mod,
+            "pub var PUB_SCALE: i64 = 3;\n"
+            "private var SECRET_OFF: i64 = 2;\n"
+            "pub struct Pair { pub x: i64, private y: i64 }\n"
+            "impl Pair {\n"
+            "  pub func make(a: i64, b: i64) -> Pair { return Pair { x: a, y: b } }\n"
+            "  pub func sum(self) -> i64 { return self.x + self.y + SECRET_OFF }\n"
+            "}\n"
+            "func hidden_helper() -> i64 { return 99 }\n"
+            "pub func pub_add(v: i64) -> i64 { return v * PUB_SCALE }\n");
+
+        write_text_file(p_main,
+            "import \"vis_mod\";\n"
+            "func main() -> i32 {\n"
+            "  var p = Pair::make(4, 5);\n"
+            "  return (p.x + p.sum() + pub_add(2)) as i32\n"
+            "}\n");
+        /* 4 + (4+5+2) + (2*3) = 21 */
+        ModuleSearchConfig mcfg = {0};
+        mcfg.project_root = tmp_dir;
+        ASTNode *prog = module_load_program(p_main, &mcfg, &diags);
+        assert(prog != NULL && !diag_has_errors(&diags));
+        SemanticContext sctx = {0};
+        assert(semantic_analyze(prog, &sctx, &diags) && !diag_has_errors(&diags));
+        IRModule *mod = ir_lower(prog, &sctx, &diags);
+        assert(mod != NULL);
+        ir_optimize_level(mod, 2, false);
+        assert(ir_verify(mod, &diags));
+        assert(codegen_elf64_build_executable(mod, p_exe, &diags));
+        int ec = 0;
+        assert(toolchain_run_binary(p_exe, &ec, &diags) && ec == 21);
+        ir_module_free(mod);
+        semantic_context_free(&sctx);
+        ast_free(prog);
+        diag_list_free(&diags);
+
+        /* Negative: access private/default-private symbol and private field from outside module */
+        diag_list_init(&diags);
+        write_text_file(p_bad,
+            "import \"vis_mod\";\n"
+            "func main() -> i32 {\n"
+            "  var p = Pair::make(1, 2);\n"
+            "  return (p.y + hidden_helper() + SECRET_OFF) as i32\n"
+            "}\n");
+        ASTNode *bprog = module_load_program(p_bad, &mcfg, &diags);
+        assert(bprog != NULL && !diag_has_errors(&diags));
+        SemanticContext bsctx = {0};
+        bool bok = semantic_analyze(bprog, &bsctx, &diags);
+        assert(!bok && diag_has_errors(&diags));
+        semantic_context_free(&bsctx);
+        ast_free(bprog);
+        diag_list_free(&diags);
+
+        const char *cleanup[] = {p_mod, p_main, p_bad, p_exe};
+        toolchain_cleanup_temp_dir(tmp_dir, cleanup, 4);
+    }
+
+    /* 5. Compile-time static_assert! and extended const-eval (const func, AST_CHAR, AST_CAST) */
+    {
+        const char *ok_comptime =
+            "const func double_add(a: i64, b: i64) -> i64 { return (a + b) * 2 }\n"
+            "const LIMIT: i64 = double_add(3, 4);\n"
+            "static_assert!(LIMIT == 14, \"LIMIT should equal 14\");\n"
+            "static_assert!((('A' as i64) == 65) && (('አ' as i64) == 4768));\n"
+            "func main() -> i32 {\n"
+            "  const_assert(LIMIT > 10);\n"
+            "  return LIMIT as i32\n"
+            "}\n";
+        E2EResult r = compile_and_exec_source(ok_comptime, true);
+        assert(r.compiled && r.exit_code == 14);
+        diag_list_free(&r.diags);
+
+        const char *bad_static_assert =
+            "const VAL: i64 = 5;\n"
+            "static_assert!(VAL == 99, \"expected 99\");\n"
+            "func main() -> i32 { return 0 }\n";
+        E2EResult rsa = compile_and_exec_source(bad_static_assert, false);
+        assert(!rsa.compiled && diag_has_errors(&rsa.diags));
+        diag_list_free(&rsa.diags);
+    }
+}
+
+static bool wasm_contains_ascii(const uint8_t *buf, size_t len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || len < nlen) return false;
+    for (size_t i = 0; i + nlen <= len; i++) {
+        if (memcmp(buf + i, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static void test_v3_wasm_backend(void) {
+    /* 1. Target resolution & backend dispatch */
+    {
+        AksumTargetInfo tw = {0}, ts = {0};
+        assert(aksum_resolve_target("wasm32-wasi", &tw));
+        assert(tw.arch == AK_TARGET_WASM32_WASI && tw.pointer_size == 4 && tw.native_supported);
+        assert(strcmp(aksum_target_name(AK_TARGET_WASM32_WASI), "wasm32-wasi") == 0);
+
+        assert(aksum_resolve_target("wasm32", &ts));
+        assert(ts.arch == AK_TARGET_WASM32 && ts.pointer_size == 4 && ts.native_supported);
+        assert(strcmp(aksum_target_name(AK_TARGET_WASM32), "wasm32") == 0);
+
+        const AksumBackendOps *ops = aksum_get_backend_ops(AK_BACKEND_NATIVE, AK_TARGET_WASM32_WASI);
+        assert(ops != NULL && strcmp(ops->name, "wasm32-native") == 0);
+    }
+
+    /* 2. Full-feature WASI + standalone WASM emission across -O0 and -O2 */
+    const char *wasm_src =
+        "var g_acc: i64 = 10;\n"
+        "struct Vec2 { x: i64, y: i64 }\n"
+        "enum MyRes { OkVal(i64), ErrVal(str) }\n"
+        "impl Vec2 {\n"
+        "  func dot(self, o: Vec2) -> i64 { return self.x * o.x + self.y * o.y }\n"
+        "}\n"
+        "func apply_fn(f: fn(i64) -> i64, v: i64) -> i64 { return f(v) }\n"
+        "func bump(ptr: &mut i64) -> void {\n"
+        "  *ptr = *ptr + 5\n"
+        "}\n"
+        "func safe_div(a: i64, b: i64) -> Result<i64, str> {\n"
+        "  if b == 0 { return Err(\"zero\") }\n"
+        "  return Ok(a / b)\n"
+        "}\n"
+        "func chain_div(x: i64) -> Result<i64, str> {\n"
+        "  var q = safe_div(x, 2)?;\n"
+        "  return Ok(q + 3)\n"
+        "}\n"
+        "@export(\"wasm_add\")\n"
+        "func wasm_add(a: i32, b: i32) -> i32 { return a + b }\n"
+        "@export(\"wasm_mix\")\n"
+        "func wasm_mix(a: f64, b: f64) -> f64 { return a * 0.5 + b }\n"
+        "func main() -> i32 {\n"
+        "  var k: i64 = 12;\n"
+        "  bump(&mut k);\n"
+        "  var base: i64 = 4;\n"
+        "  var cl = func(n: i64) -> i64 { return n + base };\n"
+        "  var cval = apply_fn(cl, 6);\n"
+        "  var v = Vec2 { x: 2, y: 3 };\n"
+        "  var r = chain_div(10);\n"
+        "  var mval: i64 = match r {\n"
+        "    Ok(x) => x,\n"
+        "    Err(_e) => 0\n"
+        "  };\n"
+        "  var fsum = wasm_mix(4.0, 1.5);\n"
+        "  var arr = [1, 2, 3];\n"
+        "  println(\"ሰላም\", arr, fsum, k, cval, v.dot(v), mval, g_acc);\n"
+        "  return (k + cval + mval + g_acc) as i32\n"
+        "}\n";
+
+    for (int mode_idx = 0; mode_idx < 2; mode_idx++) {
+        for (int opt_idx = 0; opt_idx < 2; opt_idx++) {
+            int opt_lvl = opt_idx == 0 ? 0 : 2;
+            DiagList diags;
+            diag_list_init(&diags);
+            TokenList tokens = {0};
+            char *norm = NULL;
+            assert(lexer_tokenize(wasm_src, strlen(wasm_src), &tokens, &diags, &norm));
+            ASTNode *prog = parser_parse(&tokens, &diags);
+            assert(prog != NULL && !diag_has_errors(&diags));
+            SemanticContext sctx = {0};
+            assert(semantic_analyze(prog, &sctx, &diags) && !diag_has_errors(&diags));
+            IRModule *mod = ir_lower(prog, &sctx, &diags);
+            assert(mod != NULL);
+            if (opt_lvl > 0) ir_optimize_ssa(mod, opt_lvl, false, false);
+            assert(ir_verify(mod, &diags));
+
+            WasmEmitOpts wopts = {0};
+            wopts.mode = (mode_idx == 0) ? WASM_TARGET_WASI : WASM_TARGET_STANDALONE;
+            wopts.opt_level = opt_lvl;
+            wopts.emit_name_section = (opt_lvl == 0);
+            uint8_t *bytes = NULL;
+            size_t len = 0;
+            assert(codegen_wasm_emit_bytes(mod, &wopts, &bytes, &len, &diags));
+            assert(bytes != NULL && len > 32);
+            assert(codegen_wasm_validate_bytes(bytes, len, &diags));
+            assert(wasm_contains_ascii(bytes, len, "wasm_add"));
+            assert(wasm_contains_ascii(bytes, len, "wasm_mix"));
+            assert(wasm_contains_ascii(bytes, len, "memory"));
+            if (mode_idx == 0) {
+                assert(wasm_contains_ascii(bytes, len, "wasi_snapshot_preview1"));
+                assert(wasm_contains_ascii(bytes, len, "_start"));
+            } else {
+                assert(!wasm_contains_ascii(bytes, len, "wasi_snapshot_preview1"));
+            }
+
+            free(bytes);
+            ir_module_free(mod);
+            semantic_context_free(&sctx);
+            ast_free(prog);
+            token_list_free(&tokens);
+            free(norm);
+            diag_list_free(&diags);
+        }
+    }
+
+    /* 3. CLI `--target wasm32-wasi` and `--target wasm32` build smoke */
+    {
+        DiagList diags;
+        diag_list_init(&diags);
+        char tmp_dir[256] = {0};
+        assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+        char src_p[512], wasi_p[512], std_p[512];
+        snprintf(src_p, sizeof(src_p), "%s/cli_wasm.ak", tmp_dir);
+        snprintf(wasi_p, sizeof(wasi_p), "%s/cli_wasi.wasm", tmp_dir);
+        snprintf(std_p, sizeof(std_p), "%s/cli_std.wasm", tmp_dir);
+        write_text_file(src_p,
+            "@export(\"double_it\")\n"
+            "func double_it(x: i32) -> i32 { return x * 2 }\n"
+            "func main() -> i32 { println(\"ok\"); return double_it(21) }\n");
+        char *a1[] = {"./build/aksum", "build", "--target", "wasm32-wasi", src_p, "-o", wasi_p, NULL};
+        int ec1 = -1;
+        assert(toolchain_run_binary_args("./build/aksum", 7, &a1[1], &ec1, &diags) && ec1 == 0);
+        char *a2[] = {"./build/aksum", "build", "--target", "wasm32", src_p, "-o", std_p, NULL};
+        int ec2 = -1;
+        assert(toolchain_run_binary_args("./build/aksum", 7, &a2[1], &ec2, &diags) && ec2 == 0);
+
+        FILE *f1 = fopen(wasi_p, "rb");
+        assert(f1 != NULL);
+        uint8_t h1[8] = {0};
+        assert(fread(h1, 1, 8, f1) == 8);
+        fclose(f1);
+        assert(h1[0] == 0x00 && h1[1] == 'a' && h1[2] == 's' && h1[3] == 'm');
+
+        const char *cleanup[] = {src_p, wasi_p, std_p};
+        toolchain_cleanup_temp_dir(tmp_dir, cleanup, 3);
+        diag_list_free(&diags);
+    }
+}
+
 int main(void) {
     printf("Running AKSUM C Compiler Test Suite:\n");
     RUN_TEST(test_utf8_and_normalization);
@@ -4148,6 +5328,12 @@ int main(void) {
     RUN_TEST(test_v22_dwarf_dap_and_workspace_lsp);
     RUN_TEST(test_v22_ed25519_pkg_security_and_lockfile);
     RUN_TEST(test_v22_ssa_cfg_and_diff_opt);
+    RUN_TEST(test_v23_llvm_and_arm64_hardening);
+    RUN_TEST(test_v23_templates_target_and_arity_safety);
+    RUN_TEST(test_v23_pkg_security_transitive_and_http);
+    RUN_TEST(test_v3_memory_safety_ownership_lifetimes_bounds);
+    RUN_TEST(test_v3_generics_assoc_try_match_visibility_comptime);
+    RUN_TEST(test_v3_wasm_backend);
     printf("All %d/%d C compiler tests passed.\n", g_tests_passed, g_tests_run);
     return 0;
 }

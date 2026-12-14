@@ -80,6 +80,14 @@ TypeDesc *typedesc_clone(const TypeDesc *t) {
     c->name = t->name ? ak_strdup(t->name) : NULL;
     c->array_len = t->array_len;
     c->is_mut = t->is_mut;
+    c->lifetime = t->lifetime ? ak_strdup(t->lifetime) : NULL;
+    c->lifetime_arg_count = t->lifetime_arg_count;
+    if (t->lifetime_arg_count > 0 && t->lifetime_args) {
+        c->lifetime_args = (char **)ak_calloc(t->lifetime_arg_count, sizeof(char *));
+        for (size_t i = 0; i < t->lifetime_arg_count; i++) {
+            c->lifetime_args[i] = ak_strdup(t->lifetime_args[i]);
+        }
+    }
     c->inner = typedesc_clone(t->inner);
     c->param_count = t->param_count;
     if (t->param_count > 0) {
@@ -94,6 +102,11 @@ TypeDesc *typedesc_clone(const TypeDesc *t) {
 void typedesc_free(TypeDesc *t) {
     if (!t) return;
     free(t->name);
+    free(t->lifetime);
+    for (size_t i = 0; i < t->lifetime_arg_count; i++) {
+        free(t->lifetime_args[i]);
+    }
+    free(t->lifetime_args);
     typedesc_free(t->inner);
     for (size_t i = 0; i < t->param_count; i++) {
         typedesc_free(t->params[i]);
@@ -235,7 +248,12 @@ static void str_rec(const TypeDesc *t, char **buf, size_t *len, size_t *cap) {
             str_rec(t->inner, buf, len, cap);
             break;
         case TYPE_REF:
-            sb_add(buf, len, cap, t->is_mut ? "&mut " : "&");
+            sb_add(buf, len, cap, "&");
+            if (t->lifetime) {
+                sb_add(buf, len, cap, t->lifetime);
+                sb_add(buf, len, cap, " ");
+            }
+            if (t->is_mut) sb_add(buf, len, cap, "mut ");
             str_rec(t->inner, buf, len, cap);
             break;
         case TYPE_PTR:
@@ -267,6 +285,8 @@ ASTNode *ast_new(ASTNodeKind kind, size_t line, size_t column) {
     n->column = column;
     n->inferred_type = TYPE_VOID;
     n->resolved_variant_idx = -1;
+    n->borrow_origin_param = -1;
+    n->source_module_id = -1;
     return n;
 }
 
@@ -346,6 +366,11 @@ ASTNode *ast_clone(const ASTNode *node) {
     c->resolved_variant_idx = node->resolved_variant_idx;
     c->is_move_out = node->is_move_out;
     c->is_local_borrow = node->is_local_borrow;
+    c->borrow_origin_param = node->borrow_origin_param;
+    c->borrow_lifetime = node->borrow_lifetime ? ak_strdup(node->borrow_lifetime) : NULL;
+    c->is_pub = node->is_pub;
+    c->is_private = node->is_private;
+    c->source_module_id = node->source_module_id;
 
     switch (node->kind) {
         case AST_FUNCTION:
@@ -371,6 +396,13 @@ ASTNode *ast_clone(const ASTNode *node) {
                                                     ? ak_strdup(node->as.func.type_bounds[i]) : NULL;
                 }
             }
+            c->as.func.lifetime_param_count = node->as.func.lifetime_param_count;
+            if (c->as.func.lifetime_param_count > 0) {
+                c->as.func.lifetime_params = (char **)ak_calloc(c->as.func.lifetime_param_count, sizeof(char *));
+                for (size_t i = 0; i < c->as.func.lifetime_param_count; i++) {
+                    c->as.func.lifetime_params[i] = ak_strdup(node->as.func.lifetime_params[i]);
+                }
+            }
             c->as.func.is_const = node->as.func.is_const;
             c->as.func.is_inline = node->as.func.is_inline;
             c->as.func.is_unsafe = node->as.func.is_unsafe;
@@ -394,6 +426,8 @@ ASTNode *ast_clone(const ASTNode *node) {
                     c->as.struct_decl.fields[i].struct_name = node->as.struct_decl.fields[i].struct_name
                                                                   ? ak_strdup(node->as.struct_decl.fields[i].struct_name) : NULL;
                     c->as.struct_decl.fields[i].type_desc = typedesc_clone(node->as.struct_decl.fields[i].type_desc);
+                    c->as.struct_decl.fields[i].is_pub = node->as.struct_decl.fields[i].is_pub;
+                    c->as.struct_decl.fields[i].is_private = node->as.struct_decl.fields[i].is_private;
                     c->as.struct_decl.fields[i].line = node->as.struct_decl.fields[i].line;
                     c->as.struct_decl.fields[i].column = node->as.struct_decl.fields[i].column;
                 }
@@ -406,6 +440,13 @@ ASTNode *ast_clone(const ASTNode *node) {
                     c->as.struct_decl.type_params[i] = ak_strdup(node->as.struct_decl.type_params[i]);
                     c->as.struct_decl.type_bounds[i] = node->as.struct_decl.type_bounds && node->as.struct_decl.type_bounds[i]
                                                            ? ak_strdup(node->as.struct_decl.type_bounds[i]) : NULL;
+                }
+            }
+            c->as.struct_decl.lifetime_param_count = node->as.struct_decl.lifetime_param_count;
+            if (c->as.struct_decl.lifetime_param_count > 0) {
+                c->as.struct_decl.lifetime_params = (char **)ak_calloc(c->as.struct_decl.lifetime_param_count, sizeof(char *));
+                for (size_t i = 0; i < c->as.struct_decl.lifetime_param_count; i++) {
+                    c->as.struct_decl.lifetime_params[i] = ak_strdup(node->as.struct_decl.lifetime_params[i]);
                 }
             }
             break;
@@ -439,6 +480,13 @@ ASTNode *ast_clone(const ASTNode *node) {
                                                          ? ak_strdup(node->as.enum_decl.type_bounds[i]) : NULL;
                 }
             }
+            c->as.enum_decl.lifetime_param_count = node->as.enum_decl.lifetime_param_count;
+            if (c->as.enum_decl.lifetime_param_count > 0) {
+                c->as.enum_decl.lifetime_params = (char **)ak_calloc(c->as.enum_decl.lifetime_param_count, sizeof(char *));
+                for (size_t i = 0; i < c->as.enum_decl.lifetime_param_count; i++) {
+                    c->as.enum_decl.lifetime_params[i] = ak_strdup(node->as.enum_decl.lifetime_params[i]);
+                }
+            }
             break;
 
         case AST_TRAIT_DECL:
@@ -448,6 +496,13 @@ ASTNode *ast_clone(const ASTNode *node) {
                 c->as.trait_decl.type_params = (char **)ak_calloc(c->as.trait_decl.type_param_count, sizeof(char *));
                 for (size_t i = 0; i < c->as.trait_decl.type_param_count; i++) {
                     c->as.trait_decl.type_params[i] = ak_strdup(node->as.trait_decl.type_params[i]);
+                }
+            }
+            c->as.trait_decl.assoc_type_count = node->as.trait_decl.assoc_type_count;
+            if (c->as.trait_decl.assoc_type_count > 0) {
+                c->as.trait_decl.assoc_types = (char **)ak_calloc(c->as.trait_decl.assoc_type_count, sizeof(char *));
+                for (size_t i = 0; i < c->as.trait_decl.assoc_type_count; i++) {
+                    c->as.trait_decl.assoc_types[i] = ak_strdup(node->as.trait_decl.assoc_types[i]);
                 }
             }
             c->as.trait_decl.method_count = node->as.trait_decl.method_count;
@@ -461,6 +516,7 @@ ASTNode *ast_clone(const ASTNode *node) {
 
         case AST_IMPL_BLOCK:
             c->as.impl_block.trait_name = node->as.impl_block.trait_name ? ak_strdup(node->as.impl_block.trait_name) : NULL;
+            c->as.impl_block.trait_type = typedesc_clone(node->as.impl_block.trait_type);
             c->as.impl_block.target_name = node->as.impl_block.target_name ? ak_strdup(node->as.impl_block.target_name) : NULL;
             c->as.impl_block.target_type = typedesc_clone(node->as.impl_block.target_type);
             c->as.impl_block.type_param_count = node->as.impl_block.type_param_count;
@@ -473,11 +529,29 @@ ASTNode *ast_clone(const ASTNode *node) {
                                                          ? ak_strdup(node->as.impl_block.type_bounds[i]) : NULL;
                 }
             }
+            c->as.impl_block.assoc_type_count = node->as.impl_block.assoc_type_count;
+            if (c->as.impl_block.assoc_type_count > 0) {
+                c->as.impl_block.assoc_types = (ASTAssocType *)ak_calloc(c->as.impl_block.assoc_type_count, sizeof(ASTAssocType));
+                for (size_t i = 0; i < c->as.impl_block.assoc_type_count; i++) {
+                    c->as.impl_block.assoc_types[i].name = node->as.impl_block.assoc_types[i].name
+                                                               ? ak_strdup(node->as.impl_block.assoc_types[i].name) : NULL;
+                    c->as.impl_block.assoc_types[i].type = typedesc_clone(node->as.impl_block.assoc_types[i].type);
+                    c->as.impl_block.assoc_types[i].line = node->as.impl_block.assoc_types[i].line;
+                    c->as.impl_block.assoc_types[i].column = node->as.impl_block.assoc_types[i].column;
+                }
+            }
             c->as.impl_block.method_count = node->as.impl_block.method_count;
             if (c->as.impl_block.method_count > 0) {
                 c->as.impl_block.methods = (ASTNode **)ak_calloc(c->as.impl_block.method_count, sizeof(ASTNode *));
                 for (size_t i = 0; i < c->as.impl_block.method_count; i++) {
                     c->as.impl_block.methods[i] = ast_clone(node->as.impl_block.methods[i]);
+                }
+            }
+            c->as.impl_block.lifetime_param_count = node->as.impl_block.lifetime_param_count;
+            if (c->as.impl_block.lifetime_param_count > 0) {
+                c->as.impl_block.lifetime_params = (char **)ak_calloc(c->as.impl_block.lifetime_param_count, sizeof(char *));
+                for (size_t i = 0; i < c->as.impl_block.lifetime_param_count; i++) {
+                    c->as.impl_block.lifetime_params[i] = ak_strdup(node->as.impl_block.lifetime_params[i]);
                 }
             }
             break;
@@ -706,19 +780,27 @@ ASTNode *ast_clone(const ASTNode *node) {
             c->as.binary.right = ast_clone(node->as.binary.right);
             break;
 
+        case AST_STATIC_ASSERT:
+            c->as.static_assert.cond = ast_clone(node->as.static_assert.cond);
+            c->as.static_assert.message = node->as.static_assert.message ? ak_strdup(node->as.static_assert.message) : NULL;
+            break;
+
         case AST_UNARY_OP:
             c->as.unary.op = node->as.unary.op;
             c->as.unary.operand = ast_clone(node->as.unary.operand);
             c->as.unary.is_mut_ref = node->as.unary.is_mut_ref;
             c->as.unary.is_raw_addr = node->as.unary.is_raw_addr;
             c->as.unary.is_await = node->as.unary.is_await;
+            c->as.unary.is_try = node->as.unary.is_try;
             break;
 
         case AST_INTEGER:
             c->as.int_lit.value = node->as.int_lit.value;
+            c->as.int_lit.explicit_type = node->as.int_lit.explicit_type;
             break;
         case AST_FLOAT:
             c->as.float_lit.value = node->as.float_lit.value;
+            c->as.float_lit.explicit_type = node->as.float_lit.explicit_type;
             break;
         case AST_STRING:
             c->as.str_lit.value = ak_strdup(node->as.str_lit.value);
@@ -741,12 +823,16 @@ ASTNode *ast_clone(const ASTNode *node) {
 void ast_free(ASTNode *node) {
     if (!node) return;
     free(node->inferred_struct_name);
+    free(node->borrow_lifetime);
     typedesc_free(node->inferred_type_desc);
 
     switch (node->kind) {
         case AST_PROGRAM:
             for (size_t i = 0; i < node->as.program.import_count; i++) free(node->as.program.imports[i]);
             free(node->as.program.imports);
+            for (size_t i = 0; i < node->as.program.module_count; i++) free(node->as.program.module_paths[i]);
+            free(node->as.program.module_paths);
+            free(node->as.program.module_has_vis);
             for (size_t i = 0; i < node->as.program.struct_count; i++) ast_free(node->as.program.structs[i]);
             free(node->as.program.structs);
             for (size_t i = 0; i < node->as.program.enum_count; i++) ast_free(node->as.program.enums[i]);
@@ -779,6 +865,8 @@ void ast_free(ASTNode *node) {
             }
             free(node->as.func.type_params);
             free(node->as.func.type_bounds);
+            for (size_t i = 0; i < node->as.func.lifetime_param_count; i++) free(node->as.func.lifetime_params[i]);
+            free(node->as.func.lifetime_params);
             ast_free(node->as.func.body);
             break;
 
@@ -796,6 +884,8 @@ void ast_free(ASTNode *node) {
             }
             free(node->as.struct_decl.type_params);
             free(node->as.struct_decl.type_bounds);
+            for (size_t i = 0; i < node->as.struct_decl.lifetime_param_count; i++) free(node->as.struct_decl.lifetime_params[i]);
+            free(node->as.struct_decl.lifetime_params);
             break;
 
         case AST_ENUM_DECL:
@@ -817,6 +907,8 @@ void ast_free(ASTNode *node) {
             }
             free(node->as.enum_decl.type_params);
             free(node->as.enum_decl.type_bounds);
+            for (size_t i = 0; i < node->as.enum_decl.lifetime_param_count; i++) free(node->as.enum_decl.lifetime_params[i]);
+            free(node->as.enum_decl.lifetime_params);
             break;
 
         case AST_TRAIT_DECL:
@@ -825,6 +917,10 @@ void ast_free(ASTNode *node) {
                 free(node->as.trait_decl.type_params[i]);
             }
             free(node->as.trait_decl.type_params);
+            for (size_t i = 0; i < node->as.trait_decl.assoc_type_count; i++) {
+                free(node->as.trait_decl.assoc_types[i]);
+            }
+            free(node->as.trait_decl.assoc_types);
             for (size_t i = 0; i < node->as.trait_decl.method_count; i++) {
                 ast_free(node->as.trait_decl.methods[i]);
             }
@@ -833,6 +929,7 @@ void ast_free(ASTNode *node) {
 
         case AST_IMPL_BLOCK:
             free(node->as.impl_block.trait_name);
+            typedesc_free(node->as.impl_block.trait_type);
             free(node->as.impl_block.target_name);
             typedesc_free(node->as.impl_block.target_type);
             for (size_t i = 0; i < node->as.impl_block.type_param_count; i++) {
@@ -841,6 +938,13 @@ void ast_free(ASTNode *node) {
             }
             free(node->as.impl_block.type_params);
             free(node->as.impl_block.type_bounds);
+            for (size_t i = 0; i < node->as.impl_block.assoc_type_count; i++) {
+                free(node->as.impl_block.assoc_types[i].name);
+                typedesc_free(node->as.impl_block.assoc_types[i].type);
+            }
+            free(node->as.impl_block.assoc_types);
+            for (size_t i = 0; i < node->as.impl_block.lifetime_param_count; i++) free(node->as.impl_block.lifetime_params[i]);
+            free(node->as.impl_block.lifetime_params);
             for (size_t i = 0; i < node->as.impl_block.method_count; i++) {
                 ast_free(node->as.impl_block.methods[i]);
             }
@@ -1027,6 +1131,11 @@ void ast_free(ASTNode *node) {
             ast_free(node->as.binary.right);
             break;
 
+        case AST_STATIC_ASSERT:
+            ast_free(node->as.static_assert.cond);
+            free(node->as.static_assert.message);
+            break;
+
         case AST_UNARY_OP:
             ast_free(node->as.unary.operand);
             break;
@@ -1149,6 +1258,10 @@ void ast_dump(const ASTNode *node, int indent) {
             printf("Match (%zu arms)\n", node->as.match_stmt.arm_count);
             ast_dump(node->as.match_stmt.discriminant, indent + 2);
             break;
+        case AST_STATIC_ASSERT:
+            printf("StaticAssert\n");
+            ast_dump(node->as.static_assert.cond, indent + 2);
+            break;
         case AST_BREAK: printf("Break\n"); break;
         case AST_CONTINUE: printf("Continue\n"); break;
         case AST_CALL:
@@ -1205,6 +1318,7 @@ void ast_dump(const ASTNode *node, int indent) {
         case AST_STRING: printf("String \"%s\"\n", node->as.str_lit.value); break;
         case AST_CHAR: printf("Char '%s'\n", node->as.char_lit.value); break;
         case AST_BOOL: printf("Bool %s\n", node->as.bool_lit.value ? "true" : "false"); break;
+        case AST_NULL: printf("Null\n"); break;
         case AST_IDENTIFIER: printf("Identifier %s\n", node->as.ident.name); break;
         default: break;
     }

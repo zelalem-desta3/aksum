@@ -51,6 +51,34 @@ static bool match_ascii(LexerCursor *c, const char *lit) {
     return false;
 }
 
+static TokenNumSuffix scan_num_suffix(LexerCursor *c, bool allow_int, bool allow_float) {
+    static const struct { const char *lit; TokenNumSuffix sfx; bool is_flt; } SFXS[] = {
+        {"i16", TOK_SUFFIX_I16, false},
+        {"u16", TOK_SUFFIX_U16, false},
+        {"i32", TOK_SUFFIX_I32, false},
+        {"u32", TOK_SUFFIX_U32, false},
+        {"i64", TOK_SUFFIX_I64, false},
+        {"u64", TOK_SUFFIX_U64, false},
+        {"f32", TOK_SUFFIX_F32, true},
+        {"f64", TOK_SUFFIX_F64, true},
+        {"i8",  TOK_SUFFIX_I8,  false},
+        {"u8",  TOK_SUFFIX_U8,  false},
+    };
+    for (size_t i = 0; i < sizeof(SFXS) / sizeof(SFXS[0]); i++) {
+        if ((SFXS[i].is_flt && !allow_float) || (!SFXS[i].is_flt && !allow_int)) continue;
+        size_t sl = strlen(SFXS[i].lit);
+        if (c->pos + sl <= c->len && memcmp(c->src + c->pos, SFXS[i].lit, sl) == 0) {
+            if (c->pos + sl == c->len ||
+                !utf8_is_ident_continue((uint32_t)(unsigned char)c->src[c->pos + sl])) {
+                c->pos += sl;
+                c->column += sl;
+                return SFXS[i].sfx;
+            }
+        }
+    }
+    return TOK_SUFFIX_NONE;
+}
+
 static void push_simple(TokenList *out, TokenType type, const char *src,
                         size_t start, size_t len, size_t line, size_t col) {
     Token t = {0};
@@ -172,10 +200,12 @@ bool lexer_tokenize(const char *raw_utf8, size_t raw_len, TokenList *out_tokens,
                 while (cur.pos < cur.len && utf8_is_hex_digit(peek_cp(&cur, NULL))) {
                     advance_cp(&cur);
                 }
+                size_t num_len = cur.pos - start_pos;
+                TokenNumSuffix sfx = scan_num_suffix(&cur, true, false);
                 size_t len = cur.pos - start_pos;
-                char *clean = (char *)ak_malloc(len + 1);
+                char *clean = (char *)ak_malloc(num_len + 1);
                 size_t ci = 0;
-                for (size_t k = 2; k < len; k++) {
+                for (size_t k = 2; k < num_len; k++) {
                     if (cur.src[start_pos + k] != '_') clean[ci++] = cur.src[start_pos + k];
                 }
                 clean[ci] = '\0';
@@ -194,6 +224,7 @@ bool lexer_tokenize(const char *raw_utf8, size_t raw_len, TokenList *out_tokens,
                 t.column = start_col;
                 t.position = start_pos;
                 t.int_value = (int64_t)uval;
+                t.num_suffix = sfx;
                 token_list_push(out_tokens, &t);
                 continue;
             }
@@ -207,10 +238,12 @@ bool lexer_tokenize(const char *raw_utf8, size_t raw_len, TokenList *out_tokens,
                     if (ncp == '0' || ncp == '1' || ncp == '_') advance_cp(&cur);
                     else break;
                 }
+                size_t num_len = cur.pos - start_pos;
+                TokenNumSuffix sfx = scan_num_suffix(&cur, true, false);
                 size_t len = cur.pos - start_pos;
-                char *clean = (char *)ak_malloc(len + 1);
+                char *clean = (char *)ak_malloc(num_len + 1);
                 size_t ci = 0;
-                for (size_t k = 2; k < len; k++) {
+                for (size_t k = 2; k < num_len; k++) {
                     if (cur.src[start_pos + k] != '_') clean[ci++] = cur.src[start_pos + k];
                 }
                 clean[ci] = '\0';
@@ -229,6 +262,7 @@ bool lexer_tokenize(const char *raw_utf8, size_t raw_len, TokenList *out_tokens,
                 t.column = start_col;
                 t.position = start_pos;
                 t.int_value = (int64_t)uval;
+                t.num_suffix = sfx;
                 token_list_push(out_tokens, &t);
                 continue;
             }
@@ -250,10 +284,15 @@ bool lexer_tokenize(const char *raw_utf8, size_t raw_len, TokenList *out_tokens,
                     else break;
                 }
             }
+            size_t num_len = cur.pos - start_pos;
+            TokenNumSuffix sfx = scan_num_suffix(&cur, !is_float, true);
+            if (sfx == TOK_SUFFIX_F32 || sfx == TOK_SUFFIX_F64) {
+                is_float = true;
+            }
             size_t len = cur.pos - start_pos;
-            char *clean = (char *)ak_malloc(len + 1);
+            char *clean = (char *)ak_malloc(num_len + 1);
             size_t ci = 0;
-            for (size_t k = 0; k < len; k++) {
+            for (size_t k = 0; k < num_len; k++) {
                 if (cur.src[start_pos + k] != '_') clean[ci++] = cur.src[start_pos + k];
             }
             clean[ci] = '\0';
@@ -265,6 +304,7 @@ bool lexer_tokenize(const char *raw_utf8, size_t raw_len, TokenList *out_tokens,
             t.line = start_line;
             t.column = start_col;
             t.position = start_pos;
+            t.num_suffix = sfx;
             if (is_float) {
                 t.float_value = strtod(clean, NULL);
             } else {
@@ -344,8 +384,39 @@ bool lexer_tokenize(const char *raw_utf8, size_t raw_len, TokenList *out_tokens,
             continue;
         }
 
-        /* Char literal */
+        /* Lifetime `'ident` or Char literal `'c'` */
         if (cp == '\'') {
+            size_t look_pos = cur.pos + 1;
+            if (look_pos < cur.len) {
+                unsigned char c1 = (unsigned char)cur.src[look_pos];
+                if ((c1 >= 'a' && c1 <= 'z') || (c1 >= 'A' && c1 <= 'Z') || c1 == '_') {
+                    size_t ident_end = look_pos + 1;
+                    while (ident_end < cur.len) {
+                        unsigned char cn = (unsigned char)cur.src[ident_end];
+                        if ((cn >= 'a' && cn <= 'z') || (cn >= 'A' && cn <= 'Z') ||
+                            (cn >= '0' && cn <= '9') || cn == '_') {
+                            ident_end++;
+                        } else {
+                            break;
+                        }
+                    }
+                    bool is_char_lit = (ident_end == look_pos + 1 && ident_end < cur.len && cur.src[ident_end] == '\'');
+                    if (!is_char_lit) {
+                        while (cur.pos < ident_end) advance_cp(&cur);
+                        size_t len = cur.pos - start_pos;
+                        Token t = {0};
+                        t.type = TOKEN_LIFETIME;
+                        t.lexeme = ak_strndup(cur.src + start_pos, len);
+                        t.length = len;
+                        t.line = start_line;
+                        t.column = start_col;
+                        t.position = start_pos;
+                        t.string_value = ak_strdup(t.lexeme + 1);
+                        token_list_push(out_tokens, &t);
+                        continue;
+                    }
+                }
+            }
             advance_cp(&cur);
             char cbuf[8] = {0};
             size_t clen = 0;

@@ -521,6 +521,7 @@ typedef struct {
     char signer_key[128];
     char signer_fp[65];
     bool sig_verified;
+    bool transitive;
 } PkgLockEntry;
 
 static bool read_lockfile(const char *path, PkgLockEntry **out_entries, size_t *out_cnt) {
@@ -573,6 +574,7 @@ static bool read_lockfile(const char *path, PkgLockEntry **out_entries, size_t *
         else if (strcmp(k, "signer_key") == 0) snprintf(cur.signer_key, sizeof(cur.signer_key), "%s", v);
         else if (strcmp(k, "signer_fp") == 0) snprintf(cur.signer_fp, sizeof(cur.signer_fp), "%s", v);
         else if (strcmp(k, "sig_verified") == 0) cur.sig_verified = (strcmp(v, "true") == 0);
+        else if (strcmp(k, "transitive") == 0) cur.transitive = (strcmp(v, "true") == 0);
     }
     if (in_pkg && cur.name[0]) {
         if (cnt == cap) {
@@ -617,6 +619,91 @@ static void preserve_lock_sigs(const AksumManifest *m,
     }
 }
 
+typedef struct {
+    char *name;
+    char *version;
+    char *source;
+    char sha256[65];
+    PkgSigInfo sig;
+    bool transitive;
+} ResolvedDep;
+
+typedef struct {
+    ResolvedDep *items;
+    size_t count;
+    size_t cap;
+} ResolvedDepList;
+
+static void resolved_dep_list_free(ResolvedDepList *rl) {
+    for (size_t i = 0; i < rl->count; i++) {
+        free(rl->items[i].name);
+        free(rl->items[i].version);
+        free(rl->items[i].source);
+    }
+    free(rl->items);
+    memset(rl, 0, sizeof(*rl));
+}
+
+static ResolvedDep *resolved_dep_find(ResolvedDepList *rl, const char *name) {
+    if (!rl || !name) return NULL;
+    for (size_t i = 0; i < rl->count; i++) {
+        if (strcmp(rl->items[i].name, name) == 0) return &rl->items[i];
+    }
+    return NULL;
+}
+
+static ResolvedDep *resolved_dep_add(ResolvedDepList *rl,
+                                     const char *name,
+                                     const char *version,
+                                     const char *source,
+                                     const char *sha256,
+                                     const PkgSigInfo *sig,
+                                     bool transitive) {
+    if (rl->count == rl->cap) {
+        rl->cap = rl->cap == 0 ? 8 : rl->cap * 2;
+        rl->items = (ResolvedDep *)ak_realloc(rl->items, rl->cap * sizeof(ResolvedDep));
+    }
+    ResolvedDep *d = &rl->items[rl->count++];
+    memset(d, 0, sizeof(*d));
+    d->name = ak_strdup(name);
+    d->version = ak_strdup(version ? version : "0.1.0");
+    d->source = source ? ak_strdup(source) : NULL;
+    if (sha256 && sha256[0]) snprintf(d->sha256, sizeof(d->sha256), "%s", sha256);
+    if (sig) d->sig = *sig;
+    d->transitive = transitive;
+    return d;
+}
+
+static bool write_lockfile_resolved(const ResolvedDepList *rl) {
+    FILE *f = fopen("aksum.lock", "wb");
+    if (!f) return false;
+    fprintf(f, "# AKSUM native lockfile v2 (auto-generated)\n");
+    fprintf(f, "lock_version = 2\n\n");
+    for (size_t i = 0; i < rl->count; i++) {
+        const ResolvedDep *r = &rl->items[i];
+        fprintf(f, "[[package]]\n");
+        fprintf(f, "name = \"%s\"\n", r->name);
+        fprintf(f, "version = \"%s\"\n", r->version ? r->version : "0.1.0");
+        if (r->source && r->source[0]) fprintf(f, "source = \"%s\"\n", r->source);
+        fprintf(f, "sha256 = \"%s\"\n", r->sha256);
+        fprintf(f, "transitive = %s\n", r->transitive ? "true" : "false");
+        if (r->sig.tree_sha256[0]) {
+            fprintf(f, "tree_sha256 = \"%s\"\n", r->sig.tree_sha256);
+        }
+        if (r->sig.sig_verified) {
+            fprintf(f, "sig_verified = true\n");
+            fprintf(f, "sig_alg = \"%s\"\n", r->sig.alg);
+            fprintf(f, "signer_key = \"%s\"\n", r->sig.key_id);
+            fprintf(f, "signer_fp = \"%s\"\n", r->sig.fp);
+        } else {
+            fprintf(f, "sig_verified = false\n");
+        }
+        fputc('\n', f);
+    }
+    fclose(f);
+    return true;
+}
+
 static bool write_lockfile_ex(const AksumManifest *m, const PkgSigInfo *sigs) {
     FILE *f = fopen("aksum.lock", "wb");
     if (!f) return false;
@@ -629,6 +716,7 @@ static bool write_lockfile_ex(const AksumManifest *m, const PkgSigInfo *sigs) {
         fprintf(f, "version = \"%s\"\n", d->version ? d->version : "0.1.0");
         if (d->path && d->path[0]) fprintf(f, "source = \"%s\"\n", d->path);
         fprintf(f, "sha256 = \"%s\"\n", d->sha256 ? d->sha256 : "");
+        fprintf(f, "transitive = false\n");
         if (sigs && sigs[i].tree_sha256[0]) {
             fprintf(f, "tree_sha256 = \"%s\"\n", sigs[i].tree_sha256);
         }
@@ -861,47 +949,54 @@ static bool pkg_parse_content_length(const char *headers, size_t hlen, size_t *o
     return false;
 }
 
-static bool pkg_decode_chunked_body(const uint8_t *raw_body, size_t raw_len, uint8_t **out_buf, size_t *out_len) {
-    size_t cap = raw_len + 16;
-    uint8_t *dst = (uint8_t *)ak_malloc(cap);
-    size_t dlen = 0;
+bool pkg_http_decode_chunked(const uint8_t *in, size_t in_len, uint8_t **out_buf, size_t *out_len) {
+    if (!in || !out_buf || !out_len) return false;
+    *out_buf = NULL;
+    *out_len = 0;
+    size_t cap = in_len + 16;
+    uint8_t *out = (uint8_t *)ak_malloc(cap);
+    size_t len = 0;
     size_t pos = 0;
-    while (pos < raw_len) {
-        size_t line_end = pos;
-        while (line_end < raw_len && raw_body[line_end] != '\n') line_end++;
-        if (line_end >= raw_len) { free(dst); return false; }
-        size_t hex_end = line_end;
-        if (hex_end > pos && raw_body[hex_end - 1] == '\r') hex_end--;
+    while (pos < in_len) {
+        size_t line_start = pos;
+        while (pos + 1 < in_len && !(in[pos] == '\r' && in[pos + 1] == '\n')) pos++;
+        if (pos + 1 >= in_len) { free(out); return false; }
+        size_t line_len = pos - line_start;
+        pos += 2;
+        if (line_len == 0) { free(out); return false; }
+
+        size_t hex_len = 0;
+        while (hex_len < line_len && in[line_start + hex_len] != ';') hex_len++;
+        while (hex_len > 0 && (in[line_start + hex_len - 1] == ' ' || in[line_start + hex_len - 1] == '\t')) hex_len--;
+        if (hex_len == 0) { free(out); return false; }
+
         size_t chunk_sz = 0;
-        size_t digits = 0;
-        for (size_t i = pos; i < hex_end; i++) {
-            char c = (char)raw_body[i];
-            if (c == ';') break;
-            if (c == ' ' || c == '\t') continue;
-            if (!isxdigit((unsigned char)c)) { free(dst); return false; }
-            unsigned int d = (unsigned int)(isdigit((unsigned char)c) ? (c - '0') : (tolower((unsigned char)c) - 'a' + 10));
-            if (chunk_sz > (SIZE_MAX >> 4)) { free(dst); return false; }
-            chunk_sz = (chunk_sz << 4) | d;
-            digits++;
+        for (size_t i = 0; i < hex_len; i++) {
+            char c = (char)in[line_start + i];
+            if (!isxdigit((unsigned char)c)) { free(out); return false; }
+            size_t digit = (size_t)(isdigit((unsigned char)c) ? (c - '0') : (tolower((unsigned char)c) - 'a' + 10));
+            if (chunk_sz > (SIZE_MAX - digit) / 16u) { free(out); return false; }
+            chunk_sz = chunk_sz * 16u + digit;
         }
-        if (digits == 0) { free(dst); return false; }
-        pos = line_end + 1;
-        if (chunk_sz == 0) break;
-        if (chunk_sz > raw_len - pos) { free(dst); return false; }
-        if (dlen + chunk_sz + 1 > cap) {
-            while (dlen + chunk_sz + 1 > cap) cap *= 2;
-            dst = (uint8_t *)ak_realloc(dst, cap);
+        if (chunk_sz == 0) {
+            out[len] = '\0';
+            *out_buf = out;
+            *out_len = len;
+            return true;
         }
-        memcpy(dst + dlen, raw_body + pos, chunk_sz);
-        dlen += chunk_sz;
+        if (pos + chunk_sz + 2 > in_len) { free(out); return false; }
+        if (len + chunk_sz + 1 > cap) {
+            while (len + chunk_sz + 1 > cap) cap *= 2;
+            out = (uint8_t *)ak_realloc(out, cap);
+        }
+        memcpy(out + len, in + pos, chunk_sz);
+        len += chunk_sz;
         pos += chunk_sz;
-        if (pos < raw_len && raw_body[pos] == '\r') pos++;
-        if (pos < raw_len && raw_body[pos] == '\n') pos++;
+        if (in[pos] != '\r' || in[pos + 1] != '\n') { free(out); return false; }
+        pos += 2;
     }
-    dst[dlen] = '\0';
-    *out_buf = dst;
-    *out_len = dlen;
-    return true;
+    free(out);
+    return false;
 }
 
 static bool pkg_http_request(const char *method, const char *base_url, const char *path_qs,
@@ -1029,7 +1124,7 @@ static bool pkg_http_request(const char *method, const char *base_url, const cha
 
     if (pkg_header_has_ci((const char *)raw, hdr_len, "transfer-encoding:") &&
         pkg_header_has_ci((const char *)raw, hdr_len, "chunked")) {
-        if (!pkg_decode_chunked_body(raw + body_off, raw_blen, &body, &blen)) {
+        if (!pkg_http_decode_chunked(raw + body_off, raw_blen, &body, &blen)) {
             free(raw);
             return false;
         }
@@ -1091,11 +1186,11 @@ static bool pkg_json_find_bool(const char *obj, const char *end, const char *key
     return false;
 }
 
-static bool pkg_select_registry_version(const char *meta_json, const char *preferred_ver,
-                                        char out_ver[64], bool *out_saw_yanked) {
-    out_ver[0] = '\0';
-    if (out_saw_yanked) *out_saw_yanked = false;
-    if (!meta_json) return false;
+bool pkg_select_registry_version(const char *meta_json, const char *preferred_ver,
+                                 char *out_ver, size_t cap, bool *out_any_yanked) {
+    if (out_ver && cap > 0) out_ver[0] = '\0';
+    if (out_any_yanked) *out_any_yanked = false;
+    if (!meta_json || !out_ver || cap == 0) return false;
     const char *arr = strstr(meta_json, "\"versions\"");
     if (!arr) return false;
     const char *lb = strchr(arr, '[');
@@ -1133,17 +1228,17 @@ static bool pkg_select_registry_version(const char *meta_json, const char *prefe
         if (!ver[0] || !pkg_is_safe_rel_path(ver) || strchr(ver, '/') != NULL) continue;
         if (preferred_ver && preferred_ver[0] && !semver_satisfies(ver, preferred_ver)) continue;
         if (yanked) {
-            if (out_saw_yanked) *out_saw_yanked = true;
+            if (out_any_yanked) *out_any_yanked = true;
             continue;
         }
         int ma = 0, mi = 0, pa = 0;
         if (parse_semver(ver, &ma, &mi, &pa)) {
             if (best_maj < 0 || cmp_semver(ma, mi, pa, best_maj, best_min, best_pat) > 0) {
                 best_maj = ma; best_min = mi; best_pat = pa;
-                snprintf(out_ver, 64, "%s", ver);
+                snprintf(out_ver, cap, "%s", ver);
             }
         } else if (!out_ver[0]) {
-            snprintf(out_ver, 64, "%s", ver);
+            snprintf(out_ver, cap, "%s", ver);
         }
     }
     return out_ver[0] != '\0';
@@ -1194,7 +1289,8 @@ static bool install_from_source(const char *spec,
             status == 200 && meta_body) {
             char chosen_ver[64] = "";
             bool saw_yanked = false;
-            pkg_select_registry_version((const char *)meta_body, preferred_ver, chosen_ver, &saw_yanked);
+            pkg_select_registry_version((const char *)meta_body, preferred_ver,
+                                        chosen_ver, sizeof(chosen_ver), &saw_yanked);
             free(meta_body);
             if (!chosen_ver[0] && saw_yanked) {
                 fprintf(stderr, "aksum pkg error: requested package '%s' version has been yanked\n", spec);
@@ -1501,6 +1597,165 @@ static bool semver_satisfies(const char *ver, const char *req) {
     return cmp_semver(vmaj, vmin, vpat, rmaj, rmin, rpat) == 0;
 }
 
+static bool resolve_install_dep_rec(const AksumDep *d,
+                                    bool is_direct,
+                                    bool is_update,
+                                    bool offline,
+                                    bool allow_unsigned,
+                                    const char *repo_dir,
+                                    const char *registry_url,
+                                    const char *keys_dir,
+                                    const PkgLockEntry *lock_entries,
+                                    size_t lock_cnt,
+                                    AksumManifest *root_manifest,
+                                    ResolvedDepList *resolved,
+                                    const char **ancestors,
+                                    size_t depth) {
+    if (!d || !d->name || !d->name[0]) return false;
+    if (!pkg_is_safe_rel_path(d->name) || strchr(d->name, '/') != NULL) {
+        fprintf(stderr, "aksum pkg security error: unsafe dependency name '%s'\n", d->name);
+        return false;
+    }
+    for (size_t a = 0; a < depth; a++) {
+        if (strcmp(ancestors[a], d->name) == 0) {
+            fprintf(stderr, "aksum pkg error: dependency cycle detected involving '%s'\n", d->name);
+            return false;
+        }
+    }
+    if (depth >= 32) {
+        fprintf(stderr, "aksum pkg error: dependency depth limit exceeded at '%s'\n", d->name);
+        return false;
+    }
+
+    ResolvedDep *existing = resolved_dep_find(resolved, d->name);
+    if (existing) {
+        if (is_direct) existing->transitive = false;
+        if (d->version && !semver_satisfies(existing->version, d->version)) {
+            fprintf(stderr, "aksum pkg error: version conflict for '%s': %s does not satisfy '%s'\n",
+                    d->name, existing->version, d->version);
+            return false;
+        }
+        if (d->sha256 && d->sha256[0] && existing->sha256[0] && strcmp(d->sha256, existing->sha256) != 0) {
+            fprintf(stderr, "aksum pkg error: sha256 conflict for '%s'\n", d->name);
+            return false;
+        }
+        if (is_direct && root_manifest) {
+            manifest_set_dep(root_manifest, existing->name, existing->version,
+                             existing->source ? existing->source : d->path, existing->sha256);
+        }
+        return true;
+    }
+
+    const char *locked_sha = NULL;
+    const PkgLockEntry *lck = NULL;
+    if (!is_update && lock_entries) {
+        for (size_t li = 0; li < lock_cnt; li++) {
+            if (strcmp(lock_entries[li].name, d->name) == 0) {
+                lck = &lock_entries[li];
+                if (lock_entries[li].sha256[0]) locked_sha = lock_entries[li].sha256;
+                if (d->sha256 && d->sha256[0] && locked_sha && strcmp(d->sha256, locked_sha) != 0) {
+                    fprintf(stderr, "aksum pkg lockfile error: '%s' manifest sha256 disagrees with aksum.lock\n", d->name);
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+
+    PkgSigInfo sig;
+    memset(&sig, 0, sizeof(sig));
+    char *pname = NULL, *pver = NULL, *psrc = NULL;
+    char sha[65] = "";
+    bool used_offline = false;
+
+    if (offline && (!d->path || !d->path[0]) && !repo_dir) {
+        char local_pkg[4096], local_toml[4160];
+        snprintf(local_pkg, sizeof(local_pkg), ".aksum/pkgs/%s", d->name);
+        snprintf(local_toml, sizeof(local_toml), "%s/aksum.toml", local_pkg);
+        struct stat st;
+        if (stat(local_pkg, &st) == 0 && S_ISDIR(st.st_mode)) {
+            if (lck) {
+                if (lck->tree_sha256[0]) {
+                    snprintf(sig.tree_sha256, sizeof(sig.tree_sha256), "%s", lck->tree_sha256);
+                }
+                if (lck->sig_verified) {
+                    sig.sig_verified = true;
+                    snprintf(sig.alg, sizeof(sig.alg), "%s", lck->sig_alg[0] ? lck->sig_alg : "ed25519");
+                    snprintf(sig.key_id, sizeof(sig.key_id), "%s", lck->signer_key);
+                    snprintf(sig.fp, sizeof(sig.fp), "%s", lck->signer_fp);
+                }
+                if (lck->sha256[0]) snprintf(sha, sizeof(sha), "%s", lck->sha256);
+            }
+            AksumManifest pm;
+            if (stat(local_toml, &st) == 0 && manifest_load(local_toml, &pm, NULL)) {
+                pname = ak_strdup(pm.name ? pm.name : d->name);
+                pver = ak_strdup(pm.version ? pm.version : (d->version ? d->version : "0.1.0"));
+                manifest_free(&pm);
+            } else {
+                pname = ak_strdup(d->name);
+                pver = ak_strdup(d->version ? d->version : "0.1.0");
+            }
+            psrc = lck && lck->source[0] ? ak_strdup(lck->source) : NULL;
+            if (!sha[0]) dir_sha256_deterministic(local_pkg, sha);
+            printf("  Verified cached offline package %s@%s\n", pname, pver);
+            used_offline = true;
+        }
+    }
+
+    if (!used_offline) {
+        const char *eff_path = d->path;
+        const char *eff_reg = registry_url;
+        if (eff_path && strncmp(eff_path, "http://", 7) == 0) {
+            if (!eff_reg) eff_reg = eff_path;
+            eff_path = NULL;
+        }
+        const char *expected = is_update ? NULL : (locked_sha ? locked_sha : d->sha256);
+        if (!install_from_source(d->name, eff_path, repo_dir, eff_reg, d->version, expected,
+                                 allow_unsigned, keys_dir, NULL, &pname, &pver, &psrc, sha, &sig)) {
+            return false;
+        }
+        if (d->version && !semver_satisfies(pver, d->version)) {
+            fprintf(stderr, "aksum pkg error: '%s' version %s does not satisfy constraint '%s'\n",
+                    pname, pver, d->version);
+            free(pname); free(pver); free(psrc);
+            return false;
+        }
+        if (is_direct && root_manifest) {
+            manifest_set_dep(root_manifest, pname, pver, psrc, sha);
+        }
+        printf("  %s %s@%s%s (verified %.12s...)\n",
+               is_update ? "Updated" : "Installed", pname, pver,
+               is_direct ? "" : " [transitive]", sha);
+    }
+
+    resolved_dep_add(resolved, pname, pver, psrc, sha, &sig, !is_direct);
+
+    char sub_toml[4160];
+    snprintf(sub_toml, sizeof(sub_toml), ".aksum/pkgs/%s/aksum.toml", pname);
+    struct stat st;
+    bool sub_ok = true;
+    if (stat(sub_toml, &st) == 0) {
+        AksumManifest sub_m;
+        if (manifest_load(sub_toml, &sub_m, NULL)) {
+            ancestors[depth] = pname;
+            for (size_t si = 0; si < sub_m.dep_count; si++) {
+                if (!resolve_install_dep_rec(&sub_m.deps[si], false, is_update, offline, allow_unsigned,
+                                             repo_dir, registry_url, keys_dir, lock_entries, lock_cnt,
+                                             root_manifest, resolved, ancestors, depth + 1)) {
+                    sub_ok = false;
+                    break;
+                }
+            }
+            manifest_free(&sub_m);
+        }
+    }
+
+    free(pname);
+    free(pver);
+    free(psrc);
+    return sub_ok;
+}
+
 static int cmd_pkg_install_or_update(bool is_update, int argc, char **argv) {
     const char *repo_dir = NULL;
     const char *registry_url = NULL;
@@ -1529,88 +1784,38 @@ static int cmd_pkg_install_or_update(bool is_update, int argc, char **argv) {
         read_lockfile("aksum.lock", &lock_entries, &lock_cnt);
     }
 
-    PkgSigInfo *sigs = (PkgSigInfo *)ak_calloc(m.dep_count > 0 ? m.dep_count : 1, sizeof(PkgSigInfo));
-
+    ResolvedDepList resolved = {0};
+    const char *ancestors[32];
+    ancestors[0] = m.name ? m.name : "";
+    bool ok = true;
     for (size_t i = 0; i < m.dep_count; i++) {
-        AksumDep *d = &m.deps[i];
-        const char *locked_sha = NULL;
-        if (!is_update && lock_entries) {
-            for (size_t li = 0; li < lock_cnt; li++) {
-                if (strcmp(lock_entries[li].name, d->name) == 0 && lock_entries[li].sha256[0]) {
-                    locked_sha = lock_entries[li].sha256;
-                    if (d->sha256 && d->sha256[0] && strcmp(d->sha256, locked_sha) != 0) {
-                        fprintf(stderr, "aksum pkg lockfile error: '%s' manifest sha256 disagrees with aksum.lock\n", d->name);
-                        free(sigs); free(lock_entries); manifest_free(&m); diag_list_free(&diags);
-                        return 1;
-                    }
-                    break;
-                }
-            }
+        AksumDep dep_copy = m.deps[i];
+        dep_copy.name = m.deps[i].name ? ak_strdup(m.deps[i].name) : NULL;
+        dep_copy.version = m.deps[i].version ? ak_strdup(m.deps[i].version) : NULL;
+        dep_copy.path = m.deps[i].path ? ak_strdup(m.deps[i].path) : NULL;
+        dep_copy.sha256 = m.deps[i].sha256 ? ak_strdup(m.deps[i].sha256) : NULL;
+        bool rok = resolve_install_dep_rec(&dep_copy, true, is_update, offline, allow_unsigned,
+                                           repo_dir, registry_url, keys_dir, lock_entries, lock_cnt,
+                                           &m, &resolved, ancestors, 1);
+        free(dep_copy.name);
+        free(dep_copy.version);
+        free(dep_copy.path);
+        free(dep_copy.sha256);
+        if (!rok) {
+            ok = false;
+            break;
         }
-        if (offline && (!d->path || !d->path[0]) && !repo_dir) {
-            char local_pkg[4096];
-            snprintf(local_pkg, sizeof(local_pkg), ".aksum/pkgs/%s", d->name);
-            struct stat st;
-            if (stat(local_pkg, &st) == 0 && S_ISDIR(st.st_mode)) {
-                if (lock_entries) {
-                    for (size_t li = 0; li < lock_cnt; li++) {
-                        if (strcmp(lock_entries[li].name, d->name) == 0) {
-                            if (lock_entries[li].tree_sha256[0]) {
-                                snprintf(sigs[i].tree_sha256, sizeof(sigs[i].tree_sha256), "%s", lock_entries[li].tree_sha256);
-                            }
-                            if (lock_entries[li].sig_verified) {
-                                sigs[i].sig_verified = true;
-                                snprintf(sigs[i].alg, sizeof(sigs[i].alg), "%s",
-                                         lock_entries[li].sig_alg[0] ? lock_entries[li].sig_alg : "ed25519");
-                                snprintf(sigs[i].key_id, sizeof(sigs[i].key_id), "%s", lock_entries[li].signer_key);
-                                snprintf(sigs[i].fp, sizeof(sigs[i].fp), "%s", lock_entries[li].signer_fp);
-                            }
-                            break;
-                        }
-                    }
-                }
-                printf("  Verified cached offline package %s@%s\n", d->name, d->version ? d->version : "0.1.0");
-                continue;
-            }
-        }
-        const char *eff_path = d->path;
-        const char *eff_reg = registry_url;
-        if (eff_path && strncmp(eff_path, "http://", 7) == 0) {
-            if (!eff_reg) eff_reg = eff_path;
-            eff_path = NULL;
-        }
-        char *pname = NULL, *pver = NULL, *psrc = NULL;
-        char sha[65] = "";
-        const char *expected = is_update ? NULL : (locked_sha ? locked_sha : d->sha256);
-        if (!install_from_source(d->name, eff_path, repo_dir, eff_reg, d->version, expected,
-                                 allow_unsigned, keys_dir, NULL, &pname, &pver, &psrc, sha, &sigs[i])) {
-            free(sigs);
-            free(lock_entries);
-            manifest_free(&m);
-            diag_list_free(&diags);
-            return 1;
-        }
-        if (d->version && !semver_satisfies(pver, d->version)) {
-            fprintf(stderr, "aksum pkg error: '%s' version %s does not satisfy constraint '%s'\n",
-                    pname, pver, d->version);
-            free(pname); free(pver); free(psrc);
-            free(sigs); free(lock_entries);
-            manifest_free(&m);
-            diag_list_free(&diags);
-            return 1;
-        }
-        manifest_set_dep(&m, pname, pver, psrc, sha);
-        printf("  %s %s@%s (verified %.12s...)\n", is_update ? "Updated" : "Installed", pname, pver, sha);
-        free(pname); free(pver); free(psrc);
     }
 
-    manifest_save("aksum.toml", &m, &diags);
-    write_lockfile_ex(&m, sigs);
-    free(sigs);
+    if (ok) {
+        manifest_save("aksum.toml", &m, &diags);
+        write_lockfile_resolved(&resolved);
+    }
+    resolved_dep_list_free(&resolved);
     free(lock_entries);
     manifest_free(&m);
     diag_list_free(&diags);
-    return 0;
+    return ok ? 0 : 1;
 }
 
 static int cmd_pkg_list(void) {
@@ -2431,6 +2636,57 @@ static int cmd_pkg_audit(int argc, char **argv) {
     size_t lock_cnt = 0;
     read_lockfile("aksum.lock", &lock_entries, &lock_cnt);
 
+    typedef struct {
+        const char *name;
+        const char *ver_req;
+        const char *path;
+        const char *sha256;
+        const PkgLockEntry *lck;
+        bool transitive;
+    } AuditItem;
+
+    size_t audit_cap = m.dep_count + lock_cnt + 1;
+    AuditItem *items = (AuditItem *)ak_calloc(audit_cap, sizeof(AuditItem));
+    size_t audit_cnt = 0;
+
+    for (size_t i = 0; i < m.dep_count; i++) {
+        const AksumDep *d = &m.deps[i];
+        const PkgLockEntry *lck = NULL;
+        for (size_t li = 0; li < lock_cnt; li++) {
+            if (strcmp(lock_entries[li].name, d->name) == 0) {
+                lck = &lock_entries[li];
+                break;
+            }
+        }
+        items[audit_cnt++] = (AuditItem){
+            .name = d->name,
+            .ver_req = d->version,
+            .path = d->path,
+            .sha256 = d->sha256,
+            .lck = lck,
+            .transitive = false
+        };
+    }
+    for (size_t li = 0; li < lock_cnt; li++) {
+        bool in_direct = false;
+        for (size_t i = 0; i < m.dep_count; i++) {
+            if (strcmp(m.deps[i].name, lock_entries[li].name) == 0) {
+                in_direct = true;
+                break;
+            }
+        }
+        if (!in_direct) {
+            items[audit_cnt++] = (AuditItem){
+                .name = lock_entries[li].name,
+                .ver_req = lock_entries[li].version,
+                .path = NULL,
+                .sha256 = lock_entries[li].sha256,
+                .lck = &lock_entries[li],
+                .transitive = true
+            };
+        }
+    }
+
     size_t ok_cnt = 0, fail_cnt = 0;
     if (json_mode) {
         printf("{\n  \"sbom_format\": \"aksum-audit-1.0\",\n  \"package\": ");
@@ -2439,8 +2695,8 @@ static int cmd_pkg_audit(int argc, char **argv) {
         json_print_escaped(stdout, m.version ? m.version : "0.1.0");
         printf(",\n  \"dependencies\": [\n");
     }
-    for (size_t i = 0; i < m.dep_count; i++) {
-        const AksumDep *d = &m.deps[i];
+    for (size_t i = 0; i < audit_cnt; i++) {
+        const AuditItem *d = &items[i];
         char pkg_dir[4096], pkg_toml[4160];
         struct stat st;
         const char *status = "ok";
@@ -2454,14 +2710,7 @@ static int cmd_pkg_audit(int argc, char **argv) {
         } else {
             snprintf(pkg_dir, sizeof(pkg_dir), ".aksum/pkgs/%s", d->name);
             snprintf(pkg_toml, sizeof(pkg_toml), "%s/aksum.toml", pkg_dir);
-
-            const PkgLockEntry *lck = NULL;
-            for (size_t li = 0; li < lock_cnt; li++) {
-                if (strcmp(lock_entries[li].name, d->name) == 0) {
-                    lck = &lock_entries[li];
-                    break;
-                }
-            }
+            const PkgLockEntry *lck = d->lck;
 
             if (stat(pkg_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
                 status = "missing";
@@ -2471,12 +2720,12 @@ static int cmd_pkg_audit(int argc, char **argv) {
                 AksumManifest pm;
                 if (stat(pkg_toml, &st) == 0 && manifest_load(pkg_toml, &pm, NULL)) {
                     snprintf(inst_ver, sizeof(inst_ver), "%s", pm.version ? pm.version : "0.1.0");
-                    if (d->version && !semver_satisfies(pm.version, d->version)) {
+                    if (d->ver_req && !semver_satisfies(pm.version, d->ver_req)) {
                         status = "version_mismatch";
                         fail_cnt++;
                         if (!json_mode) {
                             fprintf(stderr, "AUDIT FAIL: package '%s' version %s fails constraint %s\n",
-                                    d->name, pm.version, d->version);
+                                    d->name, pm.version, d->ver_req);
                         }
                     }
                     manifest_free(&pm);
@@ -2527,7 +2776,7 @@ static int cmd_pkg_audit(int argc, char **argv) {
                 if (strcmp(status, "ok") == 0) {
                     ok_cnt++;
                     if (!json_mode) {
-                        printf("AUDIT OK: %s@%s (sha256=%.12s...)\n", d->name, d->version ? d->version : "*", cur_sha);
+                        printf("AUDIT OK: %s@%s (sha256=%.12s...)\n", d->name, d->ver_req ? d->ver_req : "*", cur_sha);
                     }
                 }
             }
@@ -2536,14 +2785,15 @@ static int cmd_pkg_audit(int argc, char **argv) {
             printf("    { \"name\": ");
             json_print_escaped(stdout, d->name);
             printf(", \"version_req\": ");
-            json_print_escaped(stdout, d->version ? d->version : "*");
+            json_print_escaped(stdout, d->ver_req ? d->ver_req : "*");
             printf(", \"installed_version\": ");
             json_print_escaped(stdout, inst_ver);
             printf(", \"sha256\": ");
             json_print_escaped(stdout, cur_sha);
+            printf(", \"transitive\": %s", d->transitive ? "true" : "false");
             printf(", \"status\": ");
             json_print_escaped(stdout, status);
-            printf(" }%s\n", (i + 1 < m.dep_count) ? "," : "");
+            printf(" }%s\n", (i + 1 < audit_cnt) ? "," : "");
         }
     }
     if (json_mode) {
@@ -2551,6 +2801,7 @@ static int cmd_pkg_audit(int argc, char **argv) {
     } else {
         printf("Audit summary: %zu passed, %zu failed\n", ok_cnt, fail_cnt);
     }
+    free(items);
     free(lock_entries);
     manifest_free(&m);
     diag_list_free(&diags);

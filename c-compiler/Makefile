@@ -32,6 +32,7 @@ LIB_SRCS := \
 	src/codegen_llvm.c \
 	src/arm64_enc.c \
 	src/codegen_arm64.c \
+	src/codegen_wasm.c \
 	src/module.c \
 	src/toolchain.c \
 	src/sha256.c \

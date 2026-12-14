@@ -539,6 +539,24 @@ bool ir_verify(const IRModule *mod, DiagList *diags) {
                              fn->name, bb->label ? bb->label : "<anon>");
                     return false;
                 }
+                if (ins->opcode == IR_GLOBAL_GET &&
+                    (ins->src1.kind != OP_IMM_I64 || ins->src1.as.imm_i64 < 0 ||
+                     (size_t)ins->src1.as.imm_i64 >= mod->global_count ||
+                     (ins->dest.kind != OP_TEMP && ins->dest.kind != OP_VAR))) {
+                    diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                             "IR verification failed: malformed IR_GLOBAL_GET in '%s:%s'",
+                             fn->name, bb->label ? bb->label : "<anon>");
+                    return false;
+                }
+                if (ins->opcode == IR_GLOBAL_SET &&
+                    (ins->src1.kind != OP_IMM_I64 || ins->src1.as.imm_i64 < 0 ||
+                     (size_t)ins->src1.as.imm_i64 >= mod->global_count ||
+                     ins->src2.kind == OP_NONE)) {
+                    diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,
+                             "IR verification failed: malformed IR_GLOBAL_SET in '%s:%s'",
+                             fn->name, bb->label ? bb->label : "<anon>");
+                    return false;
+                }
                 if (ins->opcode == IR_CALL_INDIRECT &&
                     (ins->src1.kind == OP_NONE || ins->call_argc < 0)) {
                     diag_add(diags, DIAG_ERROR, STAGE_IR, 0, 0,

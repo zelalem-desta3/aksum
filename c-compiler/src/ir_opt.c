@@ -31,6 +31,7 @@ static bool inst_writes_dest_op(const IRInst *ins) {
         case IR_STORE:
         case IR_ARRAY_SET:
         case IR_STRUCT_SET:
+        case IR_GLOBAL_SET:
         case IR_ARG:
         case IR_PRINT_VAL:
         case IR_PRINT_SPACE:

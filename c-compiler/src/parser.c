@@ -140,6 +140,9 @@ static TypeDesc *parse_type_desc(Parser *p) {
 
     if (match_tok(p, TOKEN_AMPERSAND)) {
         TypeDesc *td = typedesc_new(TYPE_REF);
+        if (match_tok(p, TOKEN_LIFETIME)) {
+            td->lifetime = ak_strdup(previous(p)->lexeme);
+        }
         td->is_mut = match_ctx_kw(p, "mut", NULL);
         td->inner = parse_type_desc(p);
         return td;
@@ -233,7 +236,17 @@ static TypeDesc *parse_type_desc(Parser *p) {
         TypeDesc *td = map_builtin_type_desc(p, id->lexeme);
         if (match_tok(p, TOKEN_LESS)) {
             size_t cap = 0;
+            size_t lt_cap = 0;
             while (!p->pending_gt && !check(p, TOKEN_GREATER) && !check(p, TOKEN_GREATER_GREATER) && !is_at_end(p)) {
+                if (match_tok(p, TOKEN_LIFETIME)) {
+                    if (td->lifetime_arg_count == lt_cap) {
+                        lt_cap = lt_cap == 0 ? 4 : lt_cap * 2;
+                        td->lifetime_args = (char **)ak_realloc(td->lifetime_args, lt_cap * sizeof(char *));
+                    }
+                    td->lifetime_args[td->lifetime_arg_count++] = ak_strdup(previous(p)->lexeme);
+                    if (!match_tok(p, TOKEN_COMMA)) break;
+                    continue;
+                }
                 TypeDesc *arg = parse_type_desc(p);
                 if (td->param_count == cap) {
                     cap = cap == 0 ? 4 : cap * 2;
@@ -243,6 +256,18 @@ static TypeDesc *parse_type_desc(Parser *p) {
                 if (!match_tok(p, TOKEN_COMMA)) break;
             }
             consume_gt_in_type(p);
+        }
+        if (match_tok(p, TOKEN_COLON_COLON)) {
+            const Token *assoc = consume(p, TOKEN_IDENTIFIER, "Expected associated type name after '::'");
+            if (assoc) {
+                const char *base = td->name ? td->name : datatype_name(td->kind);
+                size_t jlen = strlen(base) + 2 + strlen(assoc->lexeme) + 1;
+                char *joined = (char *)ak_malloc(jlen);
+                snprintf(joined, jlen, "%s::%s", base, assoc->lexeme);
+                free(td->name);
+                td->name = joined;
+                td->kind = TYPE_STRUCT;
+            }
         }
         if (td->kind == TYPE_STRUCT && td->name &&
             (strcmp(td->name, "Future") == 0 || strcmp(td->name, "ተስፋ") == 0) &&
@@ -289,6 +314,10 @@ static bool try_parse_generic_type_args(Parser *p, TypeDesc ***out_args, size_t 
     bool ok = true;
     if (!check(p, TOKEN_GREATER) && !check(p, TOKEN_GREATER_GREATER)) {
         for (;;) {
+            if (match_tok(p, TOKEN_LIFETIME)) {
+                if (!match_tok(p, TOKEN_COMMA)) break;
+                continue;
+            }
             size_t prev_d = p->diags->count;
             TypeDesc *td = parse_type_desc(p);
             if (p->diags->count > prev_d) {
@@ -505,14 +534,31 @@ static ASTNode *parse_primary(Parser *p) {
         const Token *t = previous(p);
         ASTNode *n = ast_new(AST_INTEGER, t->line, t->column);
         n->as.int_lit.value = t->int_value;
-        n->is_untyped_lit = true;
+        DataType st = TYPE_VOID;
+        switch (t->num_suffix) {
+            case TOK_SUFFIX_I8:  st = TYPE_I8;  break;
+            case TOK_SUFFIX_U8:  st = TYPE_U8;  break;
+            case TOK_SUFFIX_I16: st = TYPE_I16; break;
+            case TOK_SUFFIX_U16: st = TYPE_U16; break;
+            case TOK_SUFFIX_I32: st = TYPE_I32; break;
+            case TOK_SUFFIX_U32: st = TYPE_U32; break;
+            case TOK_SUFFIX_I64: st = TYPE_I64; break;
+            case TOK_SUFFIX_U64: st = TYPE_U64; break;
+            default: break;
+        }
+        n->as.int_lit.explicit_type = st;
+        n->is_untyped_lit = (st == TYPE_VOID);
         return n;
     }
     if (match_tok(p, TOKEN_FLOAT)) {
         const Token *t = previous(p);
         ASTNode *n = ast_new(AST_FLOAT, t->line, t->column);
         n->as.float_lit.value = t->float_value;
-        n->is_untyped_lit = true;
+        DataType st = TYPE_VOID;
+        if (t->num_suffix == TOK_SUFFIX_F32) st = TYPE_F32;
+        else if (t->num_suffix == TOK_SUFFIX_F64) st = TYPE_F64;
+        n->as.float_lit.explicit_type = st;
+        n->is_untyped_lit = (st == TYPE_VOID);
         return n;
     }
     if (match_tok(p, TOKEN_STRING)) {
@@ -532,6 +578,11 @@ static ASTNode *parse_primary(Parser *p) {
         ASTNode *n = ast_new(AST_BOOL, t->line, t->column);
         n->as.bool_lit.value = (t->type == TOKEN_KW_TRUE);
         return n;
+    }
+    if (is_tok_ident(peek(p), "null", "ባዶ_ጠቋሚ") &&
+        peek_n(p, 1)->type != TOKEN_LPAREN && peek_n(p, 1)->type != TOKEN_COLON_COLON) {
+        const Token *nt = advance_tok(p);
+        return ast_new(AST_NULL, nt->line, nt->column);
     }
     if (is_tok_ident(peek(p), "unsafe", "ያልተጠበቀ") && peek_n(p, 1)->type == TOKEN_LBRACE) {
         const Token *ut = advance_tok(p);
@@ -785,6 +836,13 @@ static ASTNode *parse_postfix(Parser *p) {
             }
             consume(p, TOKEN_RPAREN, "')' ተጠበቀ");
             expr = c;
+        } else if (match_tok(p, TOKEN_QUESTION)) {
+            const Token *t = previous(p);
+            ASTNode *n = ast_new(AST_UNARY_OP, t->line, t->column);
+            n->as.unary.op = TOKEN_QUESTION;
+            n->as.unary.operand = expr;
+            n->as.unary.is_try = true;
+            expr = n;
         } else {
             break;
         }
@@ -988,11 +1046,21 @@ static ASTPattern *parse_pattern(Parser *p) {
         ASTNode *lit = NULL;
         if (neg) {
             if (match_tok(p, TOKEN_INTEGER)) {
+                const Token *nt = previous(p);
                 lit = ast_new(AST_INTEGER, t->line, t->column);
-                lit->as.int_lit.value = -previous(p)->int_value;
+                lit->as.int_lit.value = -nt->int_value;
+                lit->is_untyped_lit = (nt->num_suffix == TOK_SUFFIX_NONE);
+                if (nt->num_suffix == TOK_SUFFIX_I8) lit->as.int_lit.explicit_type = TYPE_I8;
+                else if (nt->num_suffix == TOK_SUFFIX_I16) lit->as.int_lit.explicit_type = TYPE_I16;
+                else if (nt->num_suffix == TOK_SUFFIX_I32) lit->as.int_lit.explicit_type = TYPE_I32;
+                else if (nt->num_suffix == TOK_SUFFIX_I64) lit->as.int_lit.explicit_type = TYPE_I64;
             } else if (match_tok(p, TOKEN_FLOAT)) {
+                const Token *nt = previous(p);
                 lit = ast_new(AST_FLOAT, t->line, t->column);
-                lit->as.float_lit.value = -previous(p)->float_value;
+                lit->as.float_lit.value = -nt->float_value;
+                lit->is_untyped_lit = (nt->num_suffix == TOK_SUFFIX_NONE);
+                if (nt->num_suffix == TOK_SUFFIX_F32) lit->as.float_lit.explicit_type = TYPE_F32;
+                else if (nt->num_suffix == TOK_SUFFIX_F64) lit->as.float_lit.explicit_type = TYPE_F64;
             } else {
                 diag_add(p->diags, DIAG_ERROR, STAGE_PARSER, t->line, t->column, "Expected numeric literal after '-' in pattern");
                 lit = ast_new(AST_INTEGER, t->line, t->column);
@@ -1005,8 +1073,14 @@ static ASTPattern *parse_pattern(Parser *p) {
             ASTNode *end_lit = NULL;
             if (match_tok(p, TOKEN_MINUS)) {
                 if (match_tok(p, TOKEN_INTEGER)) {
-                    end_lit = ast_new(AST_INTEGER, previous(p)->line, previous(p)->column);
-                    end_lit->as.int_lit.value = -previous(p)->int_value;
+                    const Token *nt = previous(p);
+                    end_lit = ast_new(AST_INTEGER, nt->line, nt->column);
+                    end_lit->as.int_lit.value = -nt->int_value;
+                    end_lit->is_untyped_lit = (nt->num_suffix == TOK_SUFFIX_NONE);
+                    if (nt->num_suffix == TOK_SUFFIX_I8) end_lit->as.int_lit.explicit_type = TYPE_I8;
+                    else if (nt->num_suffix == TOK_SUFFIX_I16) end_lit->as.int_lit.explicit_type = TYPE_I16;
+                    else if (nt->num_suffix == TOK_SUFFIX_I32) end_lit->as.int_lit.explicit_type = TYPE_I32;
+                    else if (nt->num_suffix == TOK_SUFFIX_I64) end_lit->as.int_lit.explicit_type = TYPE_I64;
                 } else {
                     end_lit = ast_new(AST_INTEGER, t->line, t->column);
                 }
@@ -1324,6 +1398,40 @@ static ASTNode *parse_switch_stmt(Parser *p, const Token *stok) {
     return sw;
 }
 
+static bool is_static_assert_ahead(const Parser *p) {
+    if (!is_tok_ident(peek(p), "static_assert", "ቋሚ_ማረጋገጫ") &&
+        !is_tok_ident(peek(p), "const_assert", NULL)) {
+        return false;
+    }
+    const Token *n1 = peek_n(p, 1);
+    if (n1->type == TOKEN_LPAREN) return true;
+    if (n1->type == TOKEN_BANG && peek_n(p, 2)->type == TOKEN_LPAREN) return true;
+    return false;
+}
+
+static ASTNode *parse_static_assert(Parser *p) {
+    const Token *st = advance_tok(p);
+    (void)match_tok(p, TOKEN_BANG);
+    consume(p, TOKEN_LPAREN, "'(' expected in static_assert");
+    ASTNode *cond = parse_expression(p);
+    char *msg = NULL;
+    if (match_tok(p, TOKEN_COMMA)) {
+        if (match_tok(p, TOKEN_STRING)) {
+            msg = ak_strdup(previous(p)->string_value ? previous(p)->string_value : previous(p)->lexeme);
+        } else {
+            const Token *t = peek(p);
+            diag_add(p->diags, DIAG_ERROR, STAGE_PARSER, t->line, t->column,
+                     "Expected string literal message in static_assert");
+        }
+    }
+    consume(p, TOKEN_RPAREN, "')' expected after static_assert");
+    consume_optional_semi(p);
+    ASTNode *n = ast_new(AST_STATIC_ASSERT, st->line, st->column);
+    n->as.static_assert.cond = cond;
+    n->as.static_assert.message = msg;
+    return n;
+}
+
 static ASTNode *parse_statement(Parser *p) {
     if (p->depth > MAX_PARSE_DEPTH) {
         const Token *t = peek(p);
@@ -1335,7 +1443,9 @@ static ASTNode *parse_statement(Parser *p) {
     p->depth++;
     ASTNode *res = NULL;
 
-    if (match_tok(p, TOKEN_KW_VAR) || match_tok(p, TOKEN_KW_CONST)) {
+    if (is_static_assert_ahead(p)) {
+        res = parse_static_assert(p);
+    } else if (match_tok(p, TOKEN_KW_VAR) || match_tok(p, TOKEN_KW_CONST)) {
         res = parse_var_decl(p, previous(p), true);
     } else if (match_tok(p, TOKEN_KW_RETURN)) {
         const Token *rt = previous(p);
@@ -1413,19 +1523,101 @@ static ASTNode *parse_statement(Parser *p) {
     return res;
 }
 
-static void parse_type_params(Parser *p, char ***out_params, char ***out_bounds, size_t *out_count) {
+static char *parse_trait_bound_list(Parser *p) {
+    char *acc = NULL;
+    size_t alen = 0;
+    do {
+        TypeDesc *btd = parse_type_desc(p);
+        char *bstr = typedesc_to_string(btd);
+        typedesc_free(btd);
+        if (bstr && bstr[0]) {
+            size_t bl = strlen(bstr);
+            if (!acc) {
+                acc = bstr;
+                alen = bl;
+            } else {
+                acc = (char *)ak_realloc(acc, alen + 1 + bl + 1);
+                acc[alen] = '+';
+                memcpy(acc + alen + 1, bstr, bl + 1);
+                alen += 1 + bl;
+                free(bstr);
+            }
+        } else {
+            free(bstr);
+        }
+    } while (match_tok(p, TOKEN_PLUS));
+    return acc;
+}
+
+static void append_bound_to_slot(char **slot, const char *extra) {
+    if (!extra || !extra[0]) return;
+    if (!*slot || !(*slot)[0]) {
+        free(*slot);
+        *slot = ak_strdup(extra);
+        return;
+    }
+    size_t l1 = strlen(*slot), l2 = strlen(extra);
+    *slot = (char *)ak_realloc(*slot, l1 + 1 + l2 + 1);
+    (*slot)[l1] = '+';
+    memcpy(*slot + l1 + 1, extra, l2 + 1);
+}
+
+static void parse_where_clause(Parser *p, char *const *tparams, char ***tbounds, size_t tp_count) {
+    if (!match_ctx_kw(p, "where", "የት")) return;
+    while (!check(p, TOKEN_LBRACE) && !check(p, TOKEN_SEMICOLON) && !is_at_end(p)) {
+        const Token *tp = consume(p, TOKEN_IDENTIFIER, "Expected type parameter name in where clause");
+        if (!tp) break;
+        consume(p, TOKEN_COLON, "':' expected after type parameter in where clause");
+        char *blist = parse_trait_bound_list(p);
+        if (blist) {
+            bool found = false;
+            for (size_t i = 0; i < tp_count; i++) {
+                if (strcmp(tparams[i], tp->lexeme) == 0) {
+                    if (tbounds && *tbounds) append_bound_to_slot(&(*tbounds)[i], blist);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                diag_add(p->diags, DIAG_ERROR, STAGE_PARSER, tp->line, tp->column,
+                         "Unknown type parameter '%s' in where clause", tp->lexeme);
+            }
+            free(blist);
+        }
+        if (!match_tok(p, TOKEN_COMMA)) break;
+    }
+}
+
+static void parse_type_params_ex(Parser *p, char ***out_params, char ***out_bounds, size_t *out_count,
+                                   char ***out_lifetimes, size_t *out_lt_count) {
     *out_params = NULL;
     if (out_bounds) *out_bounds = NULL;
     *out_count = 0;
+    if (out_lifetimes) *out_lifetimes = NULL;
+    if (out_lt_count) *out_lt_count = 0;
     if (!match_tok(p, TOKEN_LESS)) return;
 
-    size_t cap = 0;
+    size_t cap = 0, lcap = 0;
     while (!p->pending_gt && !check(p, TOKEN_GREATER) && !check(p, TOKEN_GREATER_GREATER) && !is_at_end(p)) {
+        if (match_tok(p, TOKEN_LIFETIME)) {
+            const Token *lt = previous(p);
+            if (match_tok(p, TOKEN_COLON)) {
+                (void)match_tok(p, TOKEN_LIFETIME);
+            }
+            if (out_lifetimes && out_lt_count) {
+                if (*out_lt_count == lcap) {
+                    lcap = lcap == 0 ? 4 : lcap * 2;
+                    *out_lifetimes = (char **)ak_realloc(*out_lifetimes, lcap * sizeof(char *));
+                }
+                (*out_lifetimes)[(*out_lt_count)++] = ak_strdup(lt->lexeme);
+            }
+            if (!match_tok(p, TOKEN_COMMA)) break;
+            continue;
+        }
         const Token *tp = consume(p, TOKEN_IDENTIFIER, "Generic type parameter name expected");
         char *bound = NULL;
         if (match_tok(p, TOKEN_COLON)) {
-            const Token *bt = consume(p, TOKEN_IDENTIFIER, "Trait bound name expected");
-            if (bt) bound = ak_strdup(bt->lexeme);
+            bound = parse_trait_bound_list(p);
         }
         if (tp) {
             if (*out_count == cap) {
@@ -1451,12 +1643,20 @@ static ASTNode *parse_struct_decl(Parser *p, const Token *st, bool is_packed, bo
     n->as.struct_decl.name = ak_strdup(name ? name->lexeme : "_Anon");
     n->as.struct_decl.is_packed = is_packed;
     n->as.struct_decl.is_repr_c = is_repr_c;
-    parse_type_params(p, &n->as.struct_decl.type_params, &n->as.struct_decl.type_bounds,
-                      &n->as.struct_decl.type_param_count);
+    parse_type_params_ex(p, &n->as.struct_decl.type_params, &n->as.struct_decl.type_bounds,
+                         &n->as.struct_decl.type_param_count,
+                         &n->as.struct_decl.lifetime_params, &n->as.struct_decl.lifetime_param_count);
+    parse_where_clause(p, n->as.struct_decl.type_params, &n->as.struct_decl.type_bounds,
+                       n->as.struct_decl.type_param_count);
     consume(p, TOKEN_LBRACE, "'{' ተጠበቀ");
     size_t cap = 0;
 
     while (!check(p, TOKEN_RBRACE) && !is_at_end(p)) {
+        bool f_pub = false, f_priv = false;
+        if (peek_n(p, 1)->type == TOKEN_IDENTIFIER) {
+            if (match_ctx_kw(p, "pub", "ይፋ")) f_pub = true;
+            else if (match_ctx_kw(p, "private", "ግል")) f_priv = true;
+        }
         const Token *fn = consume(p, TOKEN_IDENTIFIER, "የመስክ ስም ተጠበቀ");
         DataType ft = TYPE_I64;
         char *fstruct = NULL;
@@ -1472,10 +1672,13 @@ static ASTNode *parse_struct_decl(Parser *p, const Token *st, bool is_packed, bo
                 n->as.struct_decl.fields, cap * sizeof(ASTStructField));
         }
         ASTStructField *f = &n->as.struct_decl.fields[n->as.struct_decl.field_count++];
+        memset(f, 0, sizeof(*f));
         f->name = ak_strdup(fn ? fn->lexeme : "");
         f->type = ft;
         f->struct_name = fstruct;
         f->type_desc = ftd;
+        f->is_pub = f_pub;
+        f->is_private = f_priv;
         f->line = fn ? fn->line : st->line;
         f->column = fn ? fn->column : st->column;
         if (!match_tok(p, TOKEN_COMMA)) match_tok(p, TOKEN_SEMICOLON);
@@ -1488,8 +1691,11 @@ static ASTNode *parse_enum_decl(Parser *p, const Token *et) {
     const Token *name = consume(p, TOKEN_IDENTIFIER, "የመረጃ ስም ተጠበቀ");
     ASTNode *n = ast_new(AST_ENUM_DECL, et->line, et->column);
     n->as.enum_decl.name = ak_strdup(name ? name->lexeme : "_AnonEnum");
-    parse_type_params(p, &n->as.enum_decl.type_params, &n->as.enum_decl.type_bounds,
-                      &n->as.enum_decl.type_param_count);
+    parse_type_params_ex(p, &n->as.enum_decl.type_params, &n->as.enum_decl.type_bounds,
+                         &n->as.enum_decl.type_param_count,
+                         &n->as.enum_decl.lifetime_params, &n->as.enum_decl.lifetime_param_count);
+    parse_where_clause(p, n->as.enum_decl.type_params, &n->as.enum_decl.type_bounds,
+                       n->as.enum_decl.type_param_count);
     consume(p, TOKEN_LBRACE, "'{' ተጠበቀ");
     size_t cap = 0;
 
@@ -1537,8 +1743,9 @@ static ASTNode *parse_function_ex(Parser *p, const Token *ft, bool allow_bodyles
     ASTNode *fn = ast_new(AST_FUNCTION, ft->line, ft->column);
     fn->as.func.name = ak_strdup(name ? name->lexeme : "anonymous");
     fn->as.func.return_type = TYPE_I64;
-    parse_type_params(p, &fn->as.func.type_params, &fn->as.func.type_bounds,
-                      &fn->as.func.type_param_count);
+    parse_type_params_ex(p, &fn->as.func.type_params, &fn->as.func.type_bounds,
+                         &fn->as.func.type_param_count,
+                         &fn->as.func.lifetime_params, &fn->as.func.lifetime_param_count);
 
     consume(p, TOKEN_LPAREN, "'(' ተጠበቀ");
     size_t pcap = 0;
@@ -1616,6 +1823,9 @@ static ASTNode *parse_function_ex(Parser *p, const Token *ft, bool allow_bodyles
         fn->as.func.return_type = TYPE_VOID;
     }
 
+    parse_where_clause(p, fn->as.func.type_params, &fn->as.func.type_bounds,
+                       fn->as.func.type_param_count);
+
     if (allow_bodyless && !check(p, TOKEN_LBRACE)) {
         consume_optional_semi(p);
         fn->as.func.body = NULL;
@@ -1630,11 +1840,22 @@ static ASTNode *parse_trait_decl(Parser *p, const Token *tt) {
     const Token *name = consume(p, TOKEN_IDENTIFIER, "የባህሪ ስም ተጠበቀ (Expected trait name)");
     ASTNode *tr = ast_new(AST_TRAIT_DECL, tt->line, tt->column);
     tr->as.trait_decl.name = ak_strdup(name ? name->lexeme : "_AnonTrait");
-    parse_type_params(p, &tr->as.trait_decl.type_params, NULL, &tr->as.trait_decl.type_param_count);
+    parse_type_params_ex(p, &tr->as.trait_decl.type_params, NULL, &tr->as.trait_decl.type_param_count, NULL, NULL);
     consume(p, TOKEN_LBRACE, "'{' ተጠበቀ");
-    size_t cap = 0;
+    size_t cap = 0, acap = 0;
     while (!check(p, TOKEN_RBRACE) && !is_at_end(p)) {
-        if (match_tok(p, TOKEN_KW_FUNC)) {
+        (void)match_ctx_kw(p, "pub", "ይፋ");
+        if (match_tok(p, TOKEN_KW_TYPE)) {
+            const Token *aname = consume(p, TOKEN_IDENTIFIER, "Expected associated type name");
+            if (aname) {
+                if (tr->as.trait_decl.assoc_type_count == acap) {
+                    acap = acap == 0 ? 4 : acap * 2;
+                    tr->as.trait_decl.assoc_types = (char **)ak_realloc(tr->as.trait_decl.assoc_types, acap * sizeof(char *));
+                }
+                tr->as.trait_decl.assoc_types[tr->as.trait_decl.assoc_type_count++] = ak_strdup(aname->lexeme);
+            }
+            consume_optional_semi(p);
+        } else if (match_tok(p, TOKEN_KW_FUNC)) {
             ASTNode *m = parse_function_ex(p, previous(p), true, NULL, NULL);
             if (tr->as.trait_decl.method_count == cap) {
                 cap = cap == 0 ? 4 : cap * 2;
@@ -1644,7 +1865,7 @@ static ASTNode *parse_trait_decl(Parser *p, const Token *tt) {
         } else {
             const Token *bad = peek(p);
             diag_add(p->diags, DIAG_ERROR, STAGE_PARSER, bad->line, bad->column,
-                     "Expected 'func'/'ተግባር' inside trait declaration");
+                     "Expected 'func'/'ተግባር' or 'type' inside trait declaration");
             advance_tok(p);
         }
     }
@@ -1654,12 +1875,13 @@ static ASTNode *parse_trait_decl(Parser *p, const Token *tt) {
 
 static ASTNode *parse_impl_block(Parser *p, const Token *it) {
     ASTNode *im = ast_new(AST_IMPL_BLOCK, it->line, it->column);
-    parse_type_params(p, &im->as.impl_block.type_params, &im->as.impl_block.type_bounds,
-                      &im->as.impl_block.type_param_count);
+    parse_type_params_ex(p, &im->as.impl_block.type_params, &im->as.impl_block.type_bounds,
+                         &im->as.impl_block.type_param_count,
+                         &im->as.impl_block.lifetime_params, &im->as.impl_block.lifetime_param_count);
     TypeDesc *first = parse_type_desc(p);
     if (match_ctx_kw(p, "for", NULL) || match_tok(p, TOKEN_KW_FOR)) {
         im->as.impl_block.trait_name = first->name ? ak_strdup(first->name) : NULL;
-        typedesc_free(first);
+        im->as.impl_block.trait_type = first;
         im->as.impl_block.target_type = parse_type_desc(p);
     } else {
         im->as.impl_block.target_type = first;
@@ -1667,9 +1889,36 @@ static ASTNode *parse_impl_block(Parser *p, const Token *it) {
     im->as.impl_block.target_name = im->as.impl_block.target_type && im->as.impl_block.target_type->name
                                         ? ak_strdup(im->as.impl_block.target_type->name)
                                         : typedesc_to_string(im->as.impl_block.target_type);
+    parse_where_clause(p, im->as.impl_block.type_params, &im->as.impl_block.type_bounds,
+                       im->as.impl_block.type_param_count);
     consume(p, TOKEN_LBRACE, "'{' ተጠበቀ");
-    size_t cap = 0;
+    size_t cap = 0, acap = 0;
     while (!check(p, TOKEN_RBRACE) && !is_at_end(p)) {
+        bool m_pub = false, m_priv = false;
+        if (match_ctx_kw(p, "pub", "ይፋ")) m_pub = true;
+        else if (match_ctx_kw(p, "private", "ግል")) m_priv = true;
+
+        if (match_tok(p, TOKEN_KW_TYPE)) {
+            const Token *aname = consume(p, TOKEN_IDENTIFIER, "Expected associated type name");
+            consume(p, TOKEN_EQUAL, "'=' expected in associated type definition");
+            TypeDesc *atd = parse_type_desc(p);
+            consume_optional_semi(p);
+            if (aname) {
+                if (im->as.impl_block.assoc_type_count == acap) {
+                    acap = acap == 0 ? 4 : acap * 2;
+                    im->as.impl_block.assoc_types = (ASTAssocType *)ak_realloc(
+                        im->as.impl_block.assoc_types, acap * sizeof(ASTAssocType));
+                }
+                ASTAssocType *at = &im->as.impl_block.assoc_types[im->as.impl_block.assoc_type_count++];
+                at->name = ak_strdup(aname->lexeme);
+                at->type = atd;
+                at->line = aname->line;
+                at->column = aname->column;
+            } else {
+                typedesc_free(atd);
+            }
+            continue;
+        }
         bool is_inline = match_ctx_kw(p, "inline", "ውስጠ_መስመር");
         bool is_unsafe = match_ctx_kw(p, "unsafe", "ያልተጠበቀ");
         if (match_tok(p, TOKEN_KW_FUNC)) {
@@ -1678,6 +1927,8 @@ static ASTNode *parse_impl_block(Parser *p, const Token *it) {
                                            im->as.impl_block.target_type);
             m->as.func.is_inline = is_inline;
             m->as.func.is_unsafe = is_unsafe;
+            m->is_pub = m_pub;
+            m->is_private = m_priv;
             if (im->as.impl_block.method_count == cap) {
                 cap = cap == 0 ? 4 : cap * 2;
                 im->as.impl_block.methods = (ASTNode **)ak_realloc(im->as.impl_block.methods, cap * sizeof(ASTNode *));
@@ -1686,7 +1937,7 @@ static ASTNode *parse_impl_block(Parser *p, const Token *it) {
         } else {
             const Token *bad = peek(p);
             diag_add(p->diags, DIAG_ERROR, STAGE_PARSER, bad->line, bad->column,
-                     "Expected 'func'/'ተግባር' inside impl block");
+                     "Expected 'func'/'ተግባር' or 'type' inside impl block");
             advance_tok(p);
         }
     }
@@ -1704,6 +1955,18 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
     size_t icap = 0, scap = 0, ecap = 0, tcap = 0, mcap = 0, fcap = 0, xcap = 0, stcap = 0;
 
     while (!is_at_end(&p)) {
+        bool mod_pub = false, mod_priv = false;
+        const Token *nx_vis = peek_n(&p, 1);
+        if ((is_tok_ident(peek(&p), "pub", "ይፋ") || is_tok_ident(peek(&p), "private", "ግል")) &&
+            (nx_vis->type == TOKEN_AT || nx_vis->type == TOKEN_KW_FUNC || nx_vis->type == TOKEN_KW_STRUCT ||
+             nx_vis->type == TOKEN_KW_ENUM || nx_vis->type == TOKEN_KW_VAR || nx_vis->type == TOKEN_KW_CONST ||
+             nx_vis->type == TOKEN_KW_TYPE ||
+             is_tok_ident(nx_vis, "trait", "ባህሪ") || is_tok_ident(nx_vis, "inline", "ውስጠ_መስመር") ||
+             is_tok_ident(nx_vis, "unsafe", "ያልተጠበቀ") || is_tok_ident(nx_vis, "async", "ያልተመሳሰለ"))) {
+            if (match_ctx_kw(&p, "pub", "ይፋ")) mod_pub = true;
+            else if (match_ctx_kw(&p, "private", "ግል")) mod_priv = true;
+        }
+
         bool attr_packed = false, attr_repr_c = false, attr_inline = false;
         char *attr_export = NULL;
         while (match_tok(&p, TOKEN_AT)) {
@@ -1732,7 +1995,16 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
 
         bool mod_const = false, mod_inline = attr_inline, mod_unsafe = false, mod_async = false;
         while (true) {
-            if (check(&p, TOKEN_KW_CONST) && peek_n(&p, 1)->type == TOKEN_KW_FUNC) {
+            if ((is_tok_ident(peek(&p), "pub", "ይፋ") || is_tok_ident(peek(&p), "private", "ግል")) &&
+                (peek_n(&p, 1)->type == TOKEN_KW_FUNC || peek_n(&p, 1)->type == TOKEN_KW_STRUCT ||
+                 peek_n(&p, 1)->type == TOKEN_KW_ENUM || peek_n(&p, 1)->type == TOKEN_KW_VAR ||
+                 peek_n(&p, 1)->type == TOKEN_KW_CONST || is_tok_ident(peek_n(&p, 1), "trait", "ባህሪ") ||
+                 is_tok_ident(peek_n(&p, 1), "inline", "ውስጠ_መስመር") ||
+                 is_tok_ident(peek_n(&p, 1)->type == TOKEN_KW_FUNC ? peek_n(&p, 1) : peek_n(&p, 1), "unsafe", "ያልተጠበቀ") ||
+                 is_tok_ident(peek_n(&p, 1), "async", "ያልተመሳሰለ"))) {
+                if (match_ctx_kw(&p, "pub", "ይፋ")) mod_pub = true;
+                else if (match_ctx_kw(&p, "private", "ግል")) mod_priv = true;
+            } else if (check(&p, TOKEN_KW_CONST) && peek_n(&p, 1)->type == TOKEN_KW_FUNC) {
                 advance_tok(&p);
                 mod_const = true;
             } else if (match_ctx_kw(&p, "inline", "ውስጠ_መስመር")) {
@@ -1750,6 +2022,8 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
 
         if (match_tok(&p, TOKEN_KW_FUNC)) {
             ASTNode *fn = parse_function_ex(&p, previous(&p), false, NULL, NULL);
+            fn->is_pub = mod_pub;
+            fn->is_private = mod_priv;
             fn->as.func.is_const = mod_const;
             fn->as.func.is_inline = mod_inline;
             fn->as.func.is_unsafe = mod_unsafe;
@@ -1769,6 +2043,8 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
         } else if (match_tok(&p, TOKEN_KW_STRUCT)) {
             free(attr_export);
             ASTNode *st = parse_struct_decl(&p, previous(&p), attr_packed, attr_repr_c);
+            st->is_pub = mod_pub;
+            st->is_private = mod_priv;
             if (prog->as.program.struct_count == scap) {
                 scap = scap == 0 ? 4 : scap * 2;
                 prog->as.program.structs = (ASTNode **)ak_realloc(
@@ -1778,6 +2054,8 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
         } else if (match_tok(&p, TOKEN_KW_ENUM)) {
             free(attr_export);
             ASTNode *en = parse_enum_decl(&p, previous(&p));
+            en->is_pub = mod_pub;
+            en->is_private = mod_priv;
             if (prog->as.program.enum_count == ecap) {
                 ecap = ecap == 0 ? 4 : ecap * 2;
                 prog->as.program.enums = (ASTNode **)ak_realloc(
@@ -1787,6 +2065,8 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
         } else if (match_ctx_kw(&p, "trait", "ባህሪ")) {
             free(attr_export);
             ASTNode *tr = parse_trait_decl(&p, previous(&p));
+            tr->is_pub = mod_pub;
+            tr->is_private = mod_priv;
             if (prog->as.program.trait_count == tcap) {
                 tcap = tcap == 0 ? 4 : tcap * 2;
                 prog->as.program.traits = (ASTNode **)ak_realloc(
@@ -1873,6 +2153,10 @@ ASTNode *parser_parse(const TokenList *tokens, DiagList *diags) {
             free(attr_export);
             ASTNode *stmt = parse_statement(&p);
             if (stmt) {
+                if (stmt->kind == AST_VAR_DECL) {
+                    stmt->is_pub = mod_pub;
+                    stmt->is_private = mod_priv;
+                }
                 if (prog->as.program.stmt_count == stcap) {
                     stcap = stcap == 0 ? 4 : stcap * 2;
                     prog->as.program.statements = (ASTNode **)ak_realloc(

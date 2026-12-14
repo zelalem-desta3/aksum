@@ -25,10 +25,11 @@ h3=$(sha256sum "${TMP_BOOT}/stage3" | awk '{print $1}')
 test "$h2" = "$h3"
 echo "Bootstrap fixpoint OK: sha256=${h2}"
 
-echo "[3/8] Conformance, concurrency stress, 23-module stdlib stability, and AKSUM 2.2 TLS/typography..."
+echo "[3/8] Conformance, concurrency stress, 24-module stdlib stability, and AKSUM 2.3 async/TLS/typography..."
 "$AKSUM" run tests/conformance_v21.ak
 "$AKSUM" run tests/concurrency_stress.ak
 "$AKSUM" run tests/stdlib_stability.ak
+"$AKSUM" run tests/async_runtime_v23.ak
 "$AKSUM" run tests/net_tls_v22.ak
 "$AKSUM" run tests/ethiopic_typography_v22.ak
 "$AKSUM" run tests/std_tests.ak -- --hello
@@ -61,8 +62,9 @@ bash benchmarks/run_benchmarks.sh
 echo "[7/8] Distribution tarball, SBOM, and offline install/uninstall..."
 bash scripts/build_dist.sh
 
-echo "[8/8] Web workbench tests & TypeScript lint..."
+echo "[8/8] WebAssembly E2E parity, Web workbench tests & TypeScript lint..."
+node --test tests/wasm_e2e.test.mjs
 npm run lint
 npm test
 
-echo "AKSUM 2.1 CI VERIFICATION COMPLETE — ALL GATES PASSED"
+echo "AKSUM 3.0 CI VERIFICATION COMPLETE — ALL GATES PASSED"

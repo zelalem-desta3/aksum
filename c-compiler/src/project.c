@@ -425,7 +425,7 @@ int project_cmd_new_ex(const char *name, const char *tmpl) {
             "import \"./lib.ak\";\n\n"
             "func main(): int {\n"
             "    io_println(lib_greet(\"Library\"));\n"
-            "    io_println(\"lib_add(20, 22) =\", lib_add(20, 22));\n"
+            "    println(\"lib_add(20, 22) =\", lib_add(20, 22));\n"
             "    return 0;\n"
             "}\n");
         write_if_missing(test_path,
@@ -460,7 +460,7 @@ int project_cmd_new_ex(const char *name, const char *tmpl) {
             "        async_loop_poll(lp, 5);\n"
             "        msg = async_conn_try_read(srv, 64);\n"
             "    }\n"
-            "    io_println(\"Echoed:\", msg);\n"
+            "    io_println(\"Echoed: \" + msg);\n"
             "    async_loop_free(lp);\n"
             "    return 0;\n"
             "}\n");
@@ -562,7 +562,7 @@ int project_cmd_new_ex(const char *name, const char *tmpl) {
             "import \"std/io\";\n"
             "import \"./lib.ak\";\n\n"
             "func main(): int {\n"
-            "    io_println(\"ak_exported_sum(19, 23) =\", ak_exported_sum(19, 23));\n"
+            "    println(\"ak_exported_sum(19, 23) =\", ak_exported_sum(19, 23));\n"
             "    return 0;\n"
             "}\n");
         write_if_missing(test_path,
@@ -604,6 +604,10 @@ int project_cmd_new_ex(const char *name, const char *tmpl) {
 
 int project_cmd_new(const char *name) {
     return project_cmd_new_ex(name, "cli");
+}
+
+int project_cmd_new_template(const char *name, const char *tmpl) {
+    return project_cmd_new_ex(name, tmpl);
 }
 
 int project_cmd_init(const char *dir) {

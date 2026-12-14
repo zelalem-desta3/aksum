@@ -108,6 +108,8 @@ typedef enum {
     IR_CALL,
     IR_CALL_INDIRECT,
     IR_FN_ADDR,
+    IR_GLOBAL_GET,
+    IR_GLOBAL_SET,
     IR_PRINT_VAL,
     IR_PRINT_SPACE,
     IR_PRINT_NL,
@@ -178,10 +180,18 @@ typedef struct {
 } IRExternFn;
 
 typedef struct {
+    char *name;
+    IRType type;
+} IRGlobal;
+
+typedef struct {
     char *source_file;
     char **strings;
     size_t string_count;
     size_t string_cap;
+    IRGlobal *globals;
+    size_t global_count;
+    size_t global_cap;
     IRFunction *functions;
     size_t function_count;
     size_t function_cap;

@@ -534,6 +534,89 @@ func net_poll_cancelable(fd: int, pair: int, events: int, timeout_ms: int): int 
     return rev0;
 }
 
+func _net_write_u64_unaligned(ptr: int, off: int, val: int): void {
+    var i = 0;
+    while (i < 8) {
+        __ak_mem_write8(ptr, off + i, (val >> (i * 8)) & 255);
+        i += 1;
+    }
+}
+
+func _net_read_u64_unaligned(ptr: int, off: int): int {
+    var v = 0;
+    var i = 0;
+    while (i < 8) {
+        var b = __ak_mem_read8(ptr, off + i);
+        v = v | (b << (i * 8));
+        i += 1;
+    }
+    return v;
+}
+
+/// Create a Linux epoll instance with EPOLL_CLOEXEC. Returns epfd >= 0 or < 0 on error.
+func net_epoll_create(): int {
+    return __ak_syscall6(291, 524288, 0, 0, 0, 0, 0);
+}
+
+func _net_epoll_ctl(epfd: int, op: int, fd: int, events: int, tag: int): int {
+    if (epfd < 0 || fd < 0) { return -9; }
+    var ev = __ak_alloc(12);
+    _net_write_u32(ev, 0, events);
+    _net_write_u64_unaligned(ev, 4, tag);
+    var r = __ak_syscall6(233, epfd, op, fd, ev, 0, 0);
+    __ak_free(ev);
+    return r;
+}
+
+/// Register fd with epoll instance (EPOLLIN=1, EPOLLOUT=4, EPOLLET=0x80000000).
+func net_epoll_add(epfd: int, fd: int, events: int, tag: int): int {
+    return _net_epoll_ctl(epfd, 1, fd, events, tag);
+}
+
+/// Modify epoll interest events and user tag for registered fd.
+func net_epoll_mod(epfd: int, fd: int, events: int, tag: int): int {
+    return _net_epoll_ctl(epfd, 3, fd, events, tag);
+}
+
+/// Remove fd from epoll instance.
+func net_epoll_del(epfd: int, fd: int): int {
+    if (epfd < 0 || fd < 0) { return -9; }
+    return __ak_syscall6(233, epfd, 2, fd, 0, 0, 0);
+}
+
+/// Allocate an epoll_event batch buffer for `max_events` (12 bytes per struct epoll_event on x86_64).
+func net_epoll_events_alloc(max_events: int): int {
+    var cap = max_events;
+    if (cap <= 0) { cap = 1; }
+    return __ak_alloc(cap * 12);
+}
+
+func net_epoll_events_free(ev_buf: int): void {
+    if (ev_buf != 0) { __ak_free(ev_buf); }
+}
+
+/// Wait for up to `max_events` ready fds on `epfd`. Returns ready count, 0 on timeout, or < 0 on error.
+func net_epoll_wait(epfd: int, ev_buf: int, max_events: int, timeout_ms: int): int {
+    if (epfd < 0 || ev_buf == 0 || max_events <= 0) { return -22; }
+    return __ak_syscall6(232, epfd, ev_buf, max_events, timeout_ms, 0, 0);
+}
+
+func net_epoll_event_flags(ev_buf: int, idx: int): int {
+    if (ev_buf == 0 || idx < 0) { return 0; }
+    return _net_read_u32(ev_buf, idx * 12);
+}
+
+func net_epoll_event_tag(ev_buf: int, idx: int): int {
+    if (ev_buf == 0 || idx < 0) { return 0; }
+    return _net_read_u64_unaligned(ev_buf, idx * 12 + 4);
+}
+
+func net_epoll_close(epfd: int): void {
+    if (epfd >= 0) {
+        __ak_syscall6(3, epfd, 0, 0, 0, 0, 0);
+    }
+}
+
 func _net_format_sockaddr_ip(family: int, sa: int): str {
     if (sa == 0) { return ""; }
     if (family == 2) {
@@ -1050,53 +1133,6 @@ func http_response(status: int, status_text: str, content_type: str, body: str):
     return sb_finish(sb);
 }
 
-/// ---------------- Linux epoll Non-Blocking Multiplexing ----------------
-/// x86-64 struct epoll_event (12 bytes packed): [0..3]=uint32 events, [4..11]=uint64 data.
-/// Standard flags: EPOLLIN=1, EPOLLOUT=4, EPOLLERR=8, EPOLLHUP=16, EPOLLET=0x80000000.
-
-func _net_write_u64_unaligned(ptr: int, off: int, val: int): void {
-    _net_write_u32(ptr, off, val & 0xFFFFFFFF);
-    _net_write_u32(ptr, off + 4, (val >> 32) & 0xFFFFFFFF);
-}
-
-func _net_read_u64_unaligned(ptr: int, off: int): int {
-    var lo = _net_read_u32(ptr, off) & 0xFFFFFFFF;
-    var hi = _net_read_u32(ptr, off + 4) & 0xFFFFFFFF;
-    return lo | (hi << 32);
-}
-
-/// Create a Linux epoll instance via epoll_create1(EPOLL_CLOEXEC=0x80000).
-/// Returns epoll fd >= 0, or <0 on error.
-func net_epoll_create(): int {
-    return __ak_syscall6(291, 0x80000, 0, 0, 0, 0, 0);
-}
-
-func _net_epoll_ctl(epfd: int, op: int, fd: int, events: int, data: int): int {
-    if (epfd < 0 || fd < 0) { return -9; }
-    var ev = __ak_alloc(16);
-    _net_write_u32(ev, 0, events);
-    _net_write_u64_unaligned(ev, 4, data);
-    var r = __ak_syscall6(233, epfd, op, fd, ev, 0, 0);
-    __ak_free(ev);
-    return r;
-}
-
-/// Register `fd` in epoll instance `epfd` with `events` (e.g. 1=EPOLLIN, 4=EPOLLOUT) and opaque `data`.
-func net_epoll_add(epfd: int, fd: int, events: int, data: int): int {
-    return _net_epoll_ctl(epfd, 1, fd, events, data);
-}
-
-/// Modify watched events/data for `fd` in `epfd`.
-func net_epoll_mod(epfd: int, fd: int, events: int, data: int): int {
-    return _net_epoll_ctl(epfd, 3, fd, events, data);
-}
-
-/// Remove `fd` from `epfd`.
-func net_epoll_del(epfd: int, fd: int): int {
-    if (epfd < 0 || fd < 0) { return -9; }
-    return __ak_syscall6(233, epfd, 2, fd, 0, 0, 0);
-}
-
 /// Wait for a single ready event on `epfd` up to `timeout_ms` (-1 blocks indefinitely, 0 polls).
 /// If `out_data_ptr != 0`, stores the 64-bit event `data`; if `out_events_ptr != 0`, stores `events`.
 /// Returns 1 if an event fired, 0 on timeout, or <0 (-errno) on error.
@@ -1140,9 +1176,5 @@ func net_epoll_wait_batch(epfd: int, timeout_ms: int, max_events: int, out_data_
     }
     __ak_free(evs);
     return n;
-}
-
-func net_epoll_close(epfd: int): void {
-    net_close(epfd);
 }
 

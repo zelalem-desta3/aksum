@@ -574,6 +574,18 @@ static void emit_function(FILE *out, const IRFunction *fn, size_t fn_idx) {
                     break;
                 }
 
+                case IR_GLOBAL_GET:
+                    fprintf(out, "    movq __ak_globals+%lld(%%rip), %%rax\n",
+                            (long long)ins->src1.as.imm_i64 * 8LL);
+                    emit_store_reg(out, fn, &ins->dest, "rax");
+                    break;
+
+                case IR_GLOBAL_SET:
+                    emit_load_reg(out, fn, &ins->src2, "rax");
+                    fprintf(out, "    movq %%rax, __ak_globals+%lld(%%rip)\n",
+                            (long long)ins->src1.as.imm_i64 * 8LL);
+                    break;
+
                 case IR_ARG:
                     if (pending_count == pending_cap) {
                         pending_cap = pending_cap == 0 ? 8 : pending_cap * 2;
@@ -735,6 +747,10 @@ bool codegen_x86_64_emit(const IRModule *mod, const char *asm_path, DiagList *di
     for (size_t i = 0; i < mod->string_count; i++) {
         fprintf(out, ".L_str_%zu:\n", i);
         emit_escaped_asciz(out, mod->strings[i]);
+    }
+    if (mod->global_count > 0) {
+        fprintf(out, "\n.section .bss\n.align 8\n__ak_globals:\n    .zero %zu\n",
+                mod->global_count * 8u);
     }
     fprintf(out, "\n.section .text\n");
 

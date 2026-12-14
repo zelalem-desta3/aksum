@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AKSUM 3.0 Standalone WebAssembly Module</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; background: #0f172a; color: #e2e8f0; }
+    h1 { font-size: 1.5rem; margin-bottom: 0.5rem; }
+    .card { background: #1e293b; border: 1px solid #334155; padding: 20px; border-radius: 6px; margin-top: 16px; }
+    label { display: block; margin-top: 10px; font-size: 0.9rem; color: #94a3b8; }
+    input { width: 100%; padding: 8px; margin-top: 4px; background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 4px; box-sizing: border-box; }
+    button { margin-top: 16px; padding: 10px 16px; background: #0284c7; color: #fff; border: 0; border-radius: 4px; cursor: pointer; font-weight: 600; }
+    pre { background: #020617; padding: 14px; border-radius: 4px; overflow-x: auto; font-size: 0.875rem; }
+  </style>
+</head>
+<body>
+  <h1>AKSUM 3.0 Standalone WASM Demo</h1>
+  <p>Instantiates <code>05_browser_module.wasm</code> with zero external imports via <code>WebAssembly.instantiateStreaming</code>.</p>
+  <div class="card">
+    <label>Position (f64)<input id="pos" type="number" step="0.5" value="10" /></label>
+    <label>Velocity (f64)<input id="vel" type="number" step="0.5" value="2.5" /></label>
+    <label>Delta Time (f64)<input id="dt" type="number" step="0.5" value="4" /></label>
+    <label>Checksum Rounds (i32)<input id="rounds" type="number" value="5" /></label>
+    <button id="run">Compute in AKSUM WASM</button>
+    <pre id="out">Loading 05_browser_module.wasm...</pre>
+  </div>
+  <script type="module">
+    const out = document.getElementById('out');
+    let wasmExports = null;
+    try {
+      const resp = await fetch('05_browser_module.wasm');
+      const { instance } = await WebAssembly.instantiateStreaming(resp, {});
+      wasmExports = instance.exports;
+      runCalc();
+    } catch (err) {
+      out.textContent = 'Load failed (serve directory over HTTP): ' + err.message;
+    }
+    function runCalc() {
+      if (!wasmExports) return;
+      const pos = Number(document.getElementById('pos').value);
+      const vel = Number(document.getElementById('vel').value);
+      const dt = Number(document.getElementById('dt').value);
+      const rounds = Number(document.getElementById('rounds').value) | 0;
+      const nextPos = wasmExports.step_particle(pos, vel, dt);
+      const mixed = wasmExports.mix_color(100, 200, 128);
+      const checksum = wasmExports.calc_checksum(17n, rounds);
+      const lerped = wasmExports.lerp_f64(0.0, 50.0, 0.25);
+      out.textContent =
+        `step_particle = ${nextPos}\n` +
+        `mix_color     = ${mixed}\n` +
+        `calc_checksum = ${checksum}\n` +
+        `lerp_f64      = ${lerped}`;
+    }
+    document.getElementById('run').addEventListener('click', runCalc);
+  </script>
+</body>
+</html>

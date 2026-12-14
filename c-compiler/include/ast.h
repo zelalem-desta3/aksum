@@ -44,6 +44,9 @@ struct TypeDesc {
     TypeDesc *inner;
     size_t array_len;
     bool is_mut;
+    char *lifetime;
+    char **lifetime_args;
+    size_t lifetime_arg_count;
 };
 
 const char *datatype_name(DataType t);
@@ -81,6 +84,7 @@ typedef enum {
     AST_MATCH,
     AST_UNSAFE_BLOCK,
     AST_EXTERN_BLOCK,
+    AST_STATIC_ASSERT,
     AST_BREAK,
     AST_CONTINUE,
     AST_CALL,
@@ -99,6 +103,7 @@ typedef enum {
     AST_STRING,
     AST_CHAR,
     AST_BOOL,
+    AST_NULL,
     AST_IDENTIFIER
 } ASTNodeKind;
 
@@ -123,9 +128,18 @@ typedef struct {
     DataType type;
     char *struct_name;
     TypeDesc *type_desc;
+    bool is_pub;
+    bool is_private;
     size_t line;
     size_t column;
 } ASTStructField;
+
+typedef struct {
+    char *name;
+    TypeDesc *type;
+    size_t line;
+    size_t column;
+} ASTAssocType;
 
 typedef struct {
     TypeDesc **types;
@@ -197,11 +211,19 @@ struct ASTNode {
     int resolved_variant_idx;
     bool is_move_out;
     bool is_local_borrow;
+    int borrow_origin_param;
+    char *borrow_lifetime;
+    bool is_pub;
+    bool is_private;
+    int source_module_id;
 
     union {
         struct {
             char **imports;
             size_t import_count;
+            char **module_paths;
+            bool *module_has_vis;
+            size_t module_count;
             ASTNode **structs;
             size_t struct_count;
             ASTNode **enums;
@@ -229,6 +251,8 @@ struct ASTNode {
             char **type_params;
             char **type_bounds;
             size_t type_param_count;
+            char **lifetime_params;
+            size_t lifetime_param_count;
             bool is_const;
             bool is_inline;
             bool is_unsafe;
@@ -246,6 +270,8 @@ struct ASTNode {
             char **type_params;
             char **type_bounds;
             size_t type_param_count;
+            char **lifetime_params;
+            size_t lifetime_param_count;
             bool is_packed;
             bool is_repr_c;
         } struct_decl;
@@ -258,23 +284,32 @@ struct ASTNode {
             char **type_params;
             char **type_bounds;
             size_t type_param_count;
+            char **lifetime_params;
+            size_t lifetime_param_count;
         } enum_decl;
 
         struct {
             char *name;
             char **type_params;
             size_t type_param_count;
+            char **assoc_types;
+            size_t assoc_type_count;
             ASTNode **methods;
             size_t method_count;
         } trait_decl;
 
         struct {
             char *trait_name;
+            TypeDesc *trait_type;
             char *target_name;
             TypeDesc *target_type;
             char **type_params;
             char **type_bounds;
             size_t type_param_count;
+            char **lifetime_params;
+            size_t lifetime_param_count;
+            ASTAssocType *assoc_types;
+            size_t assoc_type_count;
             ASTNode **methods;
             size_t method_count;
         } impl_block;
@@ -357,6 +392,11 @@ struct ASTNode {
             ASTNode **functions;
             size_t function_count;
         } extern_block;
+
+        struct {
+            ASTNode *cond;
+            char *message;
+        } static_assert;
 
         struct {
             char *callee;
@@ -442,14 +482,17 @@ struct ASTNode {
             bool is_mut_ref;
             bool is_raw_addr;
             bool is_await;
+            bool is_try;
         } unary;
 
         struct {
             int64_t value;
+            DataType explicit_type;
         } int_lit;
 
         struct {
             double value;
+            DataType explicit_type;
         } float_lit;
 
         struct {

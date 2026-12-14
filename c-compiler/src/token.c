@@ -134,6 +134,7 @@ const char *token_type_name(TokenType type) {
         case TOKEN_FLOAT: return "FLOAT";
         case TOKEN_STRING: return "STRING";
         case TOKEN_CHAR: return "CHAR";
+        case TOKEN_LIFETIME: return "LIFETIME";
         case TOKEN_PLUS: return "+";
         case TOKEN_MINUS: return "-";
         case TOKEN_STAR: return "*";
