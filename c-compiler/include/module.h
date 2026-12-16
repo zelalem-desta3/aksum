@@ -8,6 +8,8 @@
 
 typedef struct {
     const char *project_root;
+    const char *entry_dir;
+    const char *workspace_root;
     const char *std_dir;
     const char * const *extra_dirs;
     size_t extra_dir_count;

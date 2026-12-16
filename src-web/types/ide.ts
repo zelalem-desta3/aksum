@@ -101,6 +101,44 @@ export interface TerminalEntry {
   durationMs?: number;
 }
 
+export type IdeTarget = 'x86_64-linux-gnu' | 'aarch64-linux-gnu' | 'wasm32-wasi' | 'wasm32';
+export type ProjectTemplate = 'cli' | 'lib' | 'net' | 'gui' | 'sys' | 'shared';
+export type EditorFontSize = 'xs' | 'sm' | 'md' | 'lg';
+
+export interface WorkspaceTestItem {
+  path: string;
+  name: string;
+  projectDir: string;
+}
+
+export interface TestRunResult {
+  ok: boolean;
+  exitCode?: number;
+  stdout: string;
+  stderr: string;
+  durationMs?: number;
+}
+
+export interface GitFileEntry {
+  path: string;
+  status: string;
+  staged: boolean;
+}
+
+export interface GitStatusResponse {
+  initialized: boolean;
+  branch: string;
+  files: GitFileEntry[];
+}
+
+export interface IdeSettings {
+  backend: 'native' | 'llvm';
+  target: IdeTarget;
+  optLevel: '-O0' | '-O1' | '-O2' | '-O3';
+  showGeezBar: boolean;
+  fontSize: EditorFontSize;
+}
+
 export interface RunBuildResponse {
   ok: boolean;
   exitCode?: number;
@@ -109,6 +147,8 @@ export interface RunBuildResponse {
   durationMs?: number;
   llvmText?: string;
   elfHeader?: string;
+  artifactInfo?: string;
   formatted?: string;
   error?: string;
 }
+

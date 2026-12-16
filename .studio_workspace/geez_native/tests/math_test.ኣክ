@@ -1,0 +1,11 @@
+ጨምር "../src/math.ኣክ"
+ጨምር "../src/greetings.ኣክ"
+import "std/test"
+
+ተግባር ዋና(): int {
+    test_suite_begin("geez_native");
+    test_eq_i("range_sum_1_to_10", ድምር_ክልል(፩, ፲), 55);
+    test_eq_i("factorial_5", ፋክቶሪያል(፭), 120);
+    test_eq_s("greeting", ሰላምታ("አክሱም"), "ሰላም አክሱም!");
+    ተመለስ 0
+}

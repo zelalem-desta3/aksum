@@ -5903,7 +5903,21 @@ static void analyze_stmt(Analyzer *a, ASTNode *node) {
     }
 }
 
+static const char *push_diag_file(Analyzer *a, int mod_id) {
+    if (!a || !a->diags) return NULL;
+    const char *prev = a->diags->default_file;
+    if (a->program && mod_id >= 0 &&
+        (size_t)mod_id < a->program->as.program.module_count &&
+        a->program->as.program.module_paths &&
+        a->program->as.program.module_paths[mod_id] &&
+        a->program->as.program.module_paths[mod_id][0]) {
+        a->diags->default_file = a->program->as.program.module_paths[mod_id];
+    }
+    return prev;
+}
+
 static void analyze_concrete_function(Analyzer *a, ASTNode *fn) {
+    const char *prev_diag_file = push_diag_file(a, fn->source_module_id);
     Scope *prev = a->scope;
     int prev_unsafe = a->unsafe_depth;
     const ASTNode *prev_fn = a->current_fn;
@@ -5986,6 +6000,7 @@ static void analyze_concrete_function(Analyzer *a, ASTNode *fn) {
     a->current_fn = prev_fn;
     scope_free(a->scope);
     a->scope = prev;
+    if (a->diags) a->diags->default_file = prev_diag_file;
 }
 
 static bool func_signatures_same(const ASTNode *a, const ASTNode *b) {
@@ -6099,6 +6114,7 @@ bool semantic_analyze_with_opts(ASTNode *program, SemanticContext *out_ctx,
     /* Partition structs, enums, traits, impls, functions into concrete vs generic templates */
     for (size_t i = 0; i < program->as.program.struct_count; i++) {
         const ASTNode *st = program->as.program.structs[i];
+        const char *pf = push_diag_file(&a, st->source_module_id);
         if (st->as.struct_decl.type_param_count > 0) {
             a.struct_templates = (const ASTNode **)ak_realloc(
                 a.struct_templates, (a.struct_template_count + 1) * sizeof(ASTNode *));
@@ -6111,10 +6127,12 @@ bool semantic_analyze_with_opts(ASTNode *program, SemanticContext *out_ctx,
                 out_ctx->structs, (out_ctx->struct_count + 1) * sizeof(ASTNode *));
             out_ctx->structs[out_ctx->struct_count++] = st;
         }
+        if (diags) diags->default_file = pf;
     }
 
     for (size_t i = 0; i < program->as.program.enum_count; i++) {
         const ASTNode *en = program->as.program.enums[i];
+        const char *pf = push_diag_file(&a, en->source_module_id);
         if (en->as.enum_decl.type_param_count > 0) {
             a.enum_templates = (const ASTNode **)ak_realloc(
                 a.enum_templates, (a.enum_template_count + 1) * sizeof(ASTNode *));
@@ -6127,6 +6145,7 @@ bool semantic_analyze_with_opts(ASTNode *program, SemanticContext *out_ctx,
                 out_ctx->enums, (out_ctx->enum_count + 1) * sizeof(ASTNode *));
             out_ctx->enums[out_ctx->enum_count++] = en;
         }
+        if (diags) diags->default_file = pf;
     }
 
     for (size_t i = 0; i < program->as.program.trait_count; i++) {
@@ -6152,6 +6171,7 @@ bool semantic_analyze_with_opts(ASTNode *program, SemanticContext *out_ctx,
     size_t init_st_cnt = out_ctx->struct_count;
     for (size_t i = 0; i < init_st_cnt; i++) {
         const ASTNode *st = out_ctx->structs[i];
+        const char *pf = push_diag_file(&a, st->source_module_id);
         for (size_t f = 0; f < st->as.struct_decl.field_count; f++) {
             if (st->as.struct_decl.fields[f].type_desc) {
                 normalize_td_rec(&a, st->as.struct_decl.fields[f].type_desc, NULL, 0,
@@ -6164,11 +6184,13 @@ bool semantic_analyze_with_opts(ASTNode *program, SemanticContext *out_ctx,
                     st->as.struct_decl.fields[f].type_desc->kind;
             }
         }
+        if (diags) diags->default_file = pf;
     }
     size_t init_en_cnt = out_ctx->enum_count;
     for (size_t i = 0; i < init_en_cnt; i++) {
         const ASTNode *en = out_ctx->enums[i];
         if (!en->as.enum_decl.variant_payloads) continue;
+        const char *pf = push_diag_file(&a, en->source_module_id);
         for (size_t v = 0; v < en->as.enum_decl.variant_count; v++) {
             for (size_t p = 0; p < en->as.enum_decl.variant_payloads[v].count; p++) {
                 normalize_td_rec(&a, en->as.enum_decl.variant_payloads[v].types[p], NULL, 0, en->line, en->column);
@@ -6178,12 +6200,14 @@ bool semantic_analyze_with_opts(ASTNode *program, SemanticContext *out_ctx,
                                       en->line, en->column);
             }
         }
+        if (diags) diags->default_file = pf;
     }
 
     /* Collect functions (handling overloading cleanly!) */
     size_t orig_fn_cnt = program->as.program.function_count;
     for (size_t i = 0; i < orig_fn_cnt; i++) {
         ASTNode *fn = program->as.program.functions[i];
+        const char *pf = push_diag_file(&a, fn->source_module_id);
         if (fn->as.func.type_param_count > 0) {
             for (size_t p = 0; p < fn->as.func.param_count; p++) {
                 normalize_td_rec(&a, fn->as.func.params[p].type_desc,
@@ -6200,6 +6224,7 @@ bool semantic_analyze_with_opts(ASTNode *program, SemanticContext *out_ctx,
             a.func_templates = (const ASTNode **)ak_realloc(
                 a.func_templates, (a.func_template_count + 1) * sizeof(ASTNode *));
             a.func_templates[a.func_template_count++] = fn;
+            if (diags) diags->default_file = pf;
             continue;
         }
 
@@ -6238,11 +6263,13 @@ bool semantic_analyze_with_opts(ASTNode *program, SemanticContext *out_ctx,
                 out_ctx->functions, (out_ctx->function_count + 1) * sizeof(ASTNode *));
             out_ctx->functions[out_ctx->function_count++] = fn;
         }
+        if (diags) diags->default_file = pf;
     }
 
     /* Register, normalize, and FFI-validate extern "C" function declarations */
     for (size_t i = 0; i < program->as.program.extern_fn_count; i++) {
         ASTNode *xfn = program->as.program.extern_fns[i];
+        const char *pf = push_diag_file(&a, xfn->source_module_id);
         for (size_t p = 0; p < xfn->as.func.param_count; p++) {
             if (xfn->as.func.params[p].type_desc) {
                 normalize_td_rec(&a, xfn->as.func.params[p].type_desc, NULL, 0,
@@ -6263,16 +6290,19 @@ bool semantic_analyze_with_opts(ASTNode *program, SemanticContext *out_ctx,
                 out_ctx->extern_fns, (out_ctx->extern_fn_count + 1) * sizeof(ASTNode *));
             out_ctx->extern_fns[out_ctx->extern_fn_count++] = xfn;
         }
+        if (diags) diags->default_file = pf;
     }
 
     /* Validate and lower non-generic impl blocks before function analysis */
     for (size_t i = 0; i < out_ctx->impl_count; i++) {
         const ASTNode *im = out_ctx->impls[i];
         if (im->as.impl_block.type_param_count == 0) {
+            const char *pf = push_diag_file(&a, im->source_module_id);
             if (im->as.impl_block.target_type) {
                 normalize_td_rec(&a, im->as.impl_block.target_type, NULL, 0, im->line, im->column);
             }
             validate_and_lower_impl(&a, im, im->as.impl_block.target_type);
+            if (diags) diags->default_file = pf;
         }
     }
 
@@ -6291,7 +6321,9 @@ bool semantic_analyze_with_opts(ASTNode *program, SemanticContext *out_ctx,
     a.current_stmt_mod_id = -1;
     for (size_t i = 0; i < program->as.program.stmt_count; i++) {
         a.current_stmt_mod_id = program->as.program.statements[i]->source_module_id;
+        const char *pf = push_diag_file(&a, a.current_stmt_mod_id);
         analyze_stmt(&a, program->as.program.statements[i]);
+        if (diags) diags->default_file = pf;
     }
     a.current_stmt_mod_id = -1;
 

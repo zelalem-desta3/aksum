@@ -3,7 +3,7 @@
 ## 1. End-to-End Compilation & Execution Pipeline
 
 ```
-Source (.ak / .aksum / .አክ)
+Source (.ኣክ / .ak / .aks / .aksum / .አክ)
   │
   ▼
 [source.c + utf8.c]       Load UTF-8, strip BOM, reject lone surrogates & NFD->NFC normalize

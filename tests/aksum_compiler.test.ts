@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileAndRun } from '../src-web/compiler/index.ts';
-import { tokenize, parseEthiopicNumeral } from '../src-web/compiler/lexer.ts';
+import { tokenize, parseEthiopicNumeral, parseEthiopicNumeralChecked } from '../src-web/compiler/lexer.ts';
 import { SAMPLE_PROGRAMS } from '../src-web/compiler/samples.ts';
 import { TokenType } from '../src-web/compiler/types.ts';
 
@@ -39,7 +39,7 @@ test('Unicode Normalization: NFD combining marks normalize cleanly without skewi
   assert.equal(tokens[1].lexeme, 'á');
 });
 
-test('Original Repository Samples: geez.አክ, hello.አክ, test.አክ, simple.አክ, program.አክ', () => {
+test('Original Repository Samples: geez.ኣክ, hello.ኣክ, test.ኣክ, simple.ኣክ, program.ኣክ', () => {
   const expected: Record<string, { exitCode: number; stdout: string[] }> = {
     geez: { exitCode: 0, stdout: [] },
     hello: { exitCode: 0, stdout: ['Hello World!'] },
@@ -178,3 +178,93 @@ test('Runtime Safety: division by zero and infinite loop step guard', () => {
   assert.equal(infLoop.success, false);
   assert.ok(infLoop.diagnostics.some((d) => d.stage === 'runtime'));
 });
+
+test('AKSUM 3.0.2 Native Ge\'ez: let/fn/all 15 pairs, Ethiopic validation/overflow, longest-match, and identifiers', () => {
+  for (const [src, val] of [
+    ['፩', 1],
+    ['፲', 10],
+    ['፳፭', 25],
+    ['፻', 100],
+    ['፪፻፴፬', 234],
+    ['፼', 10000],
+  ] as const) {
+    const p = parseEthiopicNumeralChecked(src);
+    assert.equal(p.ok, true);
+    assert.equal(p.value, val);
+  }
+
+  for (const invalid of ['፩፪', '፲፳', '፩፲', '፻፻']) {
+    const p = parseEthiopicNumeralChecked(invalid);
+    assert.equal(p.ok, false);
+    assert.equal(p.invalidSequence, true);
+    const lex = tokenize(`ተግባር ዋና(): ኢ32 { ለውጥ x = ${invalid}; ተመለስ 0 }`);
+    assert.ok(lex.diagnostics.some((d) => d.stage === 'lexer' && d.severity === 'error'));
+  }
+
+  const ov = parseEthiopicNumeralChecked('፼፼፼፼፼');
+  assert.equal(ov.ok, false);
+  assert.equal(ov.overflow, true);
+  const ovLex = tokenize('ተግባር ዋና(): ኢ32 { ለውጥ x = ፼፼፼፼፼; ተመለስ 0 }');
+  assert.ok(ovLex.diagnostics.some((d) => d.stage === 'lexer' && d.severity === 'error'));
+
+  // Longest-match prefix safety: ለውጥ/ለምሳሌ must not split into keyword `ለ`
+  const lm = tokenize('ለውጥ ለምሳሌ = 0\nለ x ውስጥ 1..3 { }');
+  assert.equal(lm.diagnostics.length, 0);
+  assert.equal(lm.tokens[0].type, TokenType.KW_VAR);
+  assert.equal(lm.tokens[1].type, TokenType.IDENTIFIER);
+  assert.equal(lm.tokens[1].lexeme, 'ለምሳሌ');
+  assert.equal(lm.tokens[4].type, TokenType.KW_FOR);
+
+  // Equivalence between English (fn/let) and Ge'ez programs
+  const enProg = `
+    import "std/io"
+    struct Pair { a: int, b: int }
+    const OFF: int = 100
+    fn add_pair(x: int, y: int): int {
+      if x > y { return x + y } else { return y - x }
+    }
+    fn main(): int {
+      let p = Pair { a: 25, b: 10 }
+      var sum = OFF + add_pair(p.a, p.b)
+      var k = 1
+      while k <= 3 { sum += k; k += 1 }
+      for n in 1..=5 { sum += n }
+      if true && !false { sum += 234 + 10000 }
+      println("out=", sum)
+      return sum
+    }
+  `;
+  const gzProg = `
+    ጨምር "std/io"
+    መዋቅር Pair { a: ኢ32, b: ኢ32 }
+    ቋሚ OFF: ኢ32 = ፻
+    ተግባር add_pair(x: ኢ32, y: ኢ32): ኢ32 {
+      ከሆነ x > y { ተመለስ x + y } ሌላ { ተመለስ y - x }
+    }
+    ተግባር ዋና(): ኢ32 {
+      ለውጥ p = Pair { a: ፳፭, b: ፲ }
+      ለውጥ sum = OFF + add_pair(p.a, p.b)
+      ለውጥ k = ፩
+      እስከ k <= ፫ { sum += k; k += ፩ }
+      ለ n ውስጥ ፩..=፭ { sum += n }
+      ከሆነ እውነት && !ሐሰት { sum += ፪፻፴፬ + ፼ }
+      አትም("out=", sum)
+      ተመለስ sum
+    }
+  `;
+  const rEn = compileAndRun(enProg, 'x86_64', { constantFolding: true, deadCodeElimination: true });
+  const rGz = compileAndRun(gzProg, 'x86_64', { constantFolding: true, deadCodeElimination: true });
+  assert.equal(rEn.success, true, JSON.stringify(rEn.diagnostics));
+  assert.equal(rGz.success, true, JSON.stringify(rGz.diagnostics));
+  assert.equal(rEn.exitCode, rGz.exitCode);
+  assert.deepEqual(rEn.stdout, rGz.stdout);
+
+  // Distinct Ge'ez syllables must not collide
+  const distinct = compileAndRun('ተግባር ዋና(): ኢ32 { ለውጥ ሰላም = 10; ለውጥ ሳላም = 22; ተመለስ ሰላም + ሳላም }', 'x86_64', {
+    constantFolding: true,
+    deadCodeElimination: true,
+  });
+  assert.equal(distinct.success, true);
+  assert.equal(distinct.exitCode, 32);
+});
+

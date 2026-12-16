@@ -1,0 +1,7 @@
+[package]
+name = "geez_native"
+version = "0.1.0"
+entry = "src/main.ኣክ"
+
+[test]
+dir = "tests"

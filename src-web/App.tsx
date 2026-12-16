@@ -24,24 +24,69 @@ import {
   X,
 } from 'lucide-react';
 import { compileAndRun } from './compiler';
+import { highlightAksumSource } from './compiler/highlight';
 import { SAMPLE_PROGRAMS } from './compiler/samples';
 import { TargetArch, TokenType } from './compiler/types';
 import { AstInspector } from './components/AstInspector';
 import { WorkspaceSidebar } from './components/WorkspaceSidebar';
 import {
   DapSessionState,
+  EditorFontSize,
+  GitStatusResponse,
+  IdeSettings,
+  IdeTarget,
   LspCompletionItem,
   LspDiagnostic,
   LspLocation,
   LspSymbol,
   OpenTab,
   PkgInfo,
+  ProjectTemplate,
   RunBuildResponse,
   TerminalEntry,
+  TestRunResult,
   TreeNode,
+  WorkspaceTestItem,
 } from './types/ide';
 
 type BottomTab = 'terminal' | 'problems' | 'debug' | 'shell' | 'ir_llvm' | 'browser_ast';
+
+const SETTINGS_STORAGE_KEY = 'aksum_ide_settings_v3';
+
+const FONT_SIZE_ORDER: EditorFontSize[] = ['xs', 'sm', 'md', 'lg'];
+const EDITOR_FONT_CLASSES: Record<EditorFontSize, string> = {
+  xs: 'text-[11px] leading-5',
+  sm: 'text-xs leading-6',
+  md: 'text-sm leading-7',
+  lg: 'text-base leading-8',
+};
+
+const DEFAULT_SETTINGS: IdeSettings = {
+  backend: 'native',
+  target: 'x86_64-linux-gnu',
+  optLevel: '-O2',
+  showGeezBar: true,
+  fontSize: 'sm',
+};
+
+function loadStoredSettings(): IdeSettings {
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<IdeSettings>;
+    const validTargets: IdeTarget[] = ['x86_64-linux-gnu', 'aarch64-linux-gnu', 'wasm32-wasi', 'wasm32'];
+    const validOpts: IdeSettings['optLevel'][] = ['-O0', '-O1', '-O2', '-O3'];
+    return {
+      backend: parsed.backend === 'llvm' ? 'llvm' : 'native',
+      target: parsed.target && validTargets.includes(parsed.target) ? parsed.target : DEFAULT_SETTINGS.target,
+      optLevel: parsed.optLevel && validOpts.includes(parsed.optLevel) ? parsed.optLevel : DEFAULT_SETTINGS.optLevel,
+      showGeezBar: typeof parsed.showGeezBar === 'boolean' ? parsed.showGeezBar : DEFAULT_SETTINGS.showGeezBar,
+      fontSize: parsed.fontSize && FONT_SIZE_ORDER.includes(parsed.fontSize) ? parsed.fontSize : DEFAULT_SETTINGS.fontSize,
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
 
 const GEEZ_QUICK_KEYS = [
   { label: 'ተግባር', hint: 'func', insert: 'ተግባር ' },
@@ -101,6 +146,27 @@ function firstTreeFile(nodes: TreeNode[]): string | null {
   return null;
 }
 
+function isAksumFile(filePath: string): boolean {
+  return (
+    filePath.endsWith('.ኣክ') ||
+    filePath.endsWith('.ak') ||
+    filePath.endsWith('.aks') ||
+    filePath.endsWith('.aksum') ||
+    filePath.endsWith('.አክ')
+  );
+}
+
+async function parseJsonSafe<T>(res: Response): Promise<T & { ok?: boolean; error?: string; code?: string }> {
+  try {
+    return (await res.json()) as T & { ok?: boolean; error?: string; code?: string };
+  } catch {
+    return {
+      ok: false,
+      error: `Server returned HTTP ${res.status} (${res.statusText || 'unexpected response'})`,
+    } as T & { ok?: boolean; error?: string; code?: string };
+  }
+}
+
 export default function App() {
   const [workspaceRoot, setWorkspaceRoot] = useState<string>('');
   const [compilerAvailable, setCompilerAvailable] = useState<boolean>(true);
@@ -108,12 +174,15 @@ export default function App() {
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activePath, setActivePath] = useState<string>('');
 
-  const [backend, setBackend] = useState<'native' | 'llvm'>('native');
-  const [target, setTarget] = useState<'x86_64-linux-gnu' | 'aarch64-linux-gnu'>('x86_64-linux-gnu');
-  const [optLevel, setOptLevel] = useState<'-O0' | '-O1' | '-O2' | '-O3'>('-O2');
+  const [initialSettings] = useState<IdeSettings>(() => loadStoredSettings());
+  const [backend, setBackend] = useState<'native' | 'llvm'>(initialSettings.backend);
+  const [target, setTarget] = useState<IdeTarget>(initialSettings.target);
+  const [optLevel, setOptLevel] = useState<'-O0' | '-O1' | '-O2' | '-O3'>(initialSettings.optLevel);
 
   const [bottomTab, setBottomTab] = useState<BottomTab>('terminal');
-  const [showGeezBar, setShowGeezBar] = useState<boolean>(true);
+  const [showGeezBar, setShowGeezBar] = useState<boolean>(initialSettings.showGeezBar);
+  const [fontSize, setFontSize] = useState<EditorFontSize>(initialSettings.fontSize);
+  const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const [terminalOut, setTerminalOut] = useState<{
@@ -124,10 +193,11 @@ export default function App() {
     stdout: string;
     stderr: string;
     elfHeader?: string;
+    artifactInfo?: string;
   }>({
     action: 'ready',
     ok: true,
-    stdout: 'AKSUM Native 2.2 IDE ready. Click Run, Build, or Test to invoke the standalone C11 compiler.',
+    stdout: 'AKSUM Native 3.0 IDE ready. Click Run, Build, or Test to invoke the standalone C11 compiler.',
     stderr: '',
   });
 
@@ -138,6 +208,15 @@ export default function App() {
   const [diagnostics, setDiagnostics] = useState<LspDiagnostic[]>([]);
   const [symbols, setSymbols] = useState<LspSymbol[]>([]);
   const [pkgInfo, setPkgInfo] = useState<PkgInfo | null>(null);
+
+  const [tests, setTests] = useState<WorkspaceTestItem[]>([]);
+  const [testResults, setTestResults] = useState<Record<string, TestRunResult>>({});
+  const [runningTestPath, setRunningTestPath] = useState<string | null>(null);
+
+  const [gitStatus, setGitStatus] = useState<GitStatusResponse | null>(null);
+  const [gitDiffText, setGitDiffText] = useState<string>('');
+  const [gitSelectedFile, setGitSelectedFile] = useState<string>('');
+  const [gitBusy, setGitBusy] = useState<boolean>(false);
 
   const [cursorOffset, setCursorOffset] = useState<number>(0);
   const [lspPanel, setLspPanel] = useState<{
@@ -159,9 +238,74 @@ export default function App() {
 
   const [shellInput, setShellInput] = useState<string>('aksum version');
   const [shellHistory, setShellHistory] = useState<TerminalEntry[]>([]);
+  const [saveError, setSaveError] = useState<string>('');
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const highlightRef = useRef<HTMLPreElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
+  const csrfTokenRef = useRef<string>('');
+
+  const refreshCsrfToken = useCallback(async (): Promise<string> => {
+    try {
+      const res = await fetch('/api/health', { credentials: 'same-origin' });
+      const data = await parseJsonSafe<{ ok: boolean; csrfToken?: string }>(res);
+      if (data.ok && data.csrfToken) {
+        csrfTokenRef.current = data.csrfToken;
+        return data.csrfToken;
+      }
+    } catch {
+      // Ignore transient health refresh error
+    }
+    return csrfTokenRef.current;
+  }, []);
+
+  const studioFetch = useCallback(
+    async (url: string, init: RequestInit = {}): Promise<Response> => {
+      const method = (init.method || 'GET').toUpperCase();
+      const isMutating = method === 'POST' || method === 'PUT' || method === 'DELETE' || method === 'PATCH';
+      const buildHeaders = (token: string) => {
+        const hdrs = new Headers(init.headers);
+        if (isMutating) {
+          hdrs.set('X-AKSUM-Studio', '1');
+          if (token) hdrs.set('X-AKSUM-CSRF', token);
+        }
+        return hdrs;
+      };
+
+      if (isMutating && !csrfTokenRef.current) {
+        await refreshCsrfToken();
+      }
+      let res = await fetch(url, {
+        ...init,
+        credentials: 'same-origin',
+        headers: buildHeaders(csrfTokenRef.current),
+      });
+      if (isMutating && res.status === 403) {
+        const peek = await parseJsonSafe<{ code?: string }>(res.clone());
+        if (peek.code === 'CSRF_INVALID') {
+          const fresh = await refreshCsrfToken();
+          if (fresh) {
+            res = await fetch(url, {
+              ...init,
+              credentials: 'same-origin',
+              headers: buildHeaders(fresh),
+            });
+          }
+        }
+      }
+      return res;
+    },
+    [refreshCsrfToken],
+  );
+
+  useEffect(() => {
+    try {
+      const next: IdeSettings = { backend, target, optLevel, showGeezBar, fontSize };
+      window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota / private mode failures
+    }
+  }, [backend, target, optLevel, showGeezBar, fontSize]);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.path === activePath) ?? null,
@@ -191,30 +335,66 @@ export default function App() {
   }, [activeCode, target, optLevel]);
 
   const loadFilesTree = useCallback(async (): Promise<TreeNode[]> => {
-    const res = await fetch('/api/files');
-    const data = (await res.json()) as { ok: boolean; tree?: TreeNode[] };
-    if (data.ok && data.tree) {
-      setTree(data.tree);
-      return data.tree;
+    try {
+      const res = await fetch('/api/files', { credentials: 'same-origin' });
+      const data = await parseJsonSafe<{ ok: boolean; tree?: TreeNode[] }>(res);
+      if (res.ok && data.ok && data.tree) {
+        setTree(data.tree);
+        return data.tree;
+      }
+    } catch {
+      // Keep existing tree on transient error
     }
     return [];
   }, []);
 
   const refreshPkg = useCallback(async (forPath?: string) => {
-    const p = forPath ?? activePath;
-    const qs = p ? `?path=${encodeURIComponent(p)}` : '';
-    const res = await fetch(`/api/pkg${qs}`);
-    const data = (await res.json()) as { ok: boolean } & Partial<PkgInfo>;
-    if (data.ok) {
-      setPkgInfo({
-        projectDir: data.projectDir ?? '.',
-        manifest: data.manifest ?? '',
-        lockfile: data.lockfile ?? '',
-        packagesText: data.packagesText ?? '',
-        graphText: data.graphText ?? '',
-      });
+    try {
+      const p = forPath ?? activePath;
+      const qs = p ? `?path=${encodeURIComponent(p)}` : '';
+      const res = await fetch(`/api/pkg${qs}`, { credentials: 'same-origin' });
+      const data = await parseJsonSafe<{ ok: boolean } & Partial<PkgInfo>>(res);
+      if (res.ok && data.ok) {
+        setPkgInfo({
+          projectDir: data.projectDir ?? '.',
+          manifest: data.manifest ?? '',
+          lockfile: data.lockfile ?? '',
+          packagesText: data.packagesText ?? '',
+          graphText: data.graphText ?? '',
+        });
+      }
+    } catch {
+      // Ignore transient package metadata error
     }
   }, [activePath]);
+
+  const loadTests = useCallback(async () => {
+    try {
+      const res = await fetch('/api/tests', { credentials: 'same-origin' });
+      const data = await parseJsonSafe<{ ok: boolean; tests?: WorkspaceTestItem[] }>(res);
+      if (res.ok && data.ok && Array.isArray(data.tests)) {
+        setTests(data.tests);
+      }
+    } catch {
+      // Keep existing test list
+    }
+  }, []);
+
+  const loadGitStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/git/status', { credentials: 'same-origin' });
+      const data = await parseJsonSafe<{ ok: boolean } & Partial<GitStatusResponse>>(res);
+      if (res.ok && data.ok) {
+        setGitStatus({
+          initialized: Boolean(data.initialized),
+          branch: data.branch ?? '',
+          files: Array.isArray(data.files) ? data.files : [],
+        });
+      }
+    } catch {
+      // Ignore transient error
+    }
+  }, []);
 
   const openFile = useCallback(
     async (relPath: string, jumpPos?: { line: number; character: number }) => {
@@ -234,9 +414,14 @@ export default function App() {
         return;
       }
 
-      const res = await fetch(`/api/file?path=${encodeURIComponent(relPath)}`);
-      const data = (await res.json()) as { ok: boolean; content?: string; error?: string };
-      if (!data.ok || typeof data.content !== 'string') return;
+      const res = await fetch(`/api/file?path=${encodeURIComponent(relPath)}`, {
+        credentials: 'same-origin',
+      });
+      const data = await parseJsonSafe<{ ok: boolean; content?: string; error?: string }>(res);
+      if (!res.ok || !data.ok || typeof data.content !== 'string') {
+        if (data.error) setSaveError(data.error);
+        return;
+      }
       const loadedContent = data.content;
       setTabs((prev) => {
         if (prev.some((t) => t.path === relPath)) return prev;
@@ -260,12 +445,14 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
-        const hRes = await fetch('/api/health');
-        const hData = (await hRes.json()) as {
+        const hRes = await fetch('/api/health', { credentials: 'same-origin' });
+        const hData = await parseJsonSafe<{
           ok: boolean;
           compilerAvailable?: boolean;
           workspaceRoot?: string;
-        };
+          csrfToken?: string;
+        }>(hRes);
+        if (hData.csrfToken) csrfTokenRef.current = hData.csrfToken;
         if (hData.workspaceRoot) setWorkspaceRoot(hData.workspaceRoot);
         if (typeof hData.compilerAvailable === 'boolean') {
           setCompilerAvailable(hData.compilerAvailable);
@@ -274,13 +461,18 @@ export default function App() {
         // Ignore transient startup failure
       }
       const initialTree = await loadFilesTree();
-      const defaultPath = 'geez_project/src/main.ak';
-      const hasDefault = JSON.stringify(initialTree).includes(defaultPath);
-      const first = hasDefault ? defaultPath : firstTreeFile(initialTree);
+      const serializedTree = JSON.stringify(initialTree);
+      const preferredDefaults = [
+        'geez_native/src/main.ኣክ',
+        'geez_project/src/main.ኣክ',
+        'geez_project/src/main.ak',
+      ];
+      const matchedDefault = preferredDefaults.find((p) => serializedTree.includes(p));
+      const first = matchedDefault ?? firstTreeFile(initialTree);
       if (first) {
         await openFile(first);
       }
-      await refreshPkg(first ?? '');
+      await Promise.all([refreshPkg(first ?? ''), loadTests(), loadGitStatus()]);
     })();
     // Initial boot only
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -288,23 +480,23 @@ export default function App() {
 
   const syncDiagnosticsAndSymbols = useCallback(
     async (filePath: string, text: string) => {
-      if (!filePath.endsWith('.ak')) {
+      if (!isAksumFile(filePath)) {
         setDiagnostics([]);
         setSymbols([]);
         return;
       }
       try {
         const [diagRes, symRes] = await Promise.all([
-          fetch('/api/lsp', {
+          studioFetch('/api/lsp', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ path: filePath, text, action: 'diagnostics' }),
-          }).then((r) => r.json() as Promise<{ ok: boolean; diagnostics?: LspDiagnostic[] }>),
-          fetch('/api/lsp', {
+          }).then((r) => parseJsonSafe<{ ok: boolean; diagnostics?: LspDiagnostic[] }>(r)),
+          studioFetch('/api/lsp', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ path: filePath, text, action: 'documentSymbol' }),
-          }).then((r) => r.json() as Promise<{ ok: boolean; result?: LspSymbol[] }>),
+          }).then((r) => parseJsonSafe<{ ok: boolean; result?: LspSymbol[] }>(r)),
         ]);
         if (diagRes.ok && Array.isArray(diagRes.diagnostics)) {
           setDiagnostics(diagRes.diagnostics);
@@ -316,7 +508,7 @@ export default function App() {
         // Keep current diagnostics on transient error
       }
     },
-    [],
+    [studioFetch],
   );
 
   useEffect(() => {
@@ -338,59 +530,219 @@ export default function App() {
       const tab = tabs.find((t) => t.path === targetPath);
       const content = overrideText ?? tab?.content;
       if (!targetPath || typeof content !== 'string') return false;
-      const res = await fetch('/api/file', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: targetPath, content }),
-      });
-      const data = (await res.json()) as { ok: boolean; error?: string };
-      if (data.ok) {
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.path === targetPath ? { ...t, content, savedContent: content } : t,
-          ),
-        );
-        return true;
+      try {
+        const res = await studioFetch('/api/file', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: targetPath, content }),
+        });
+        const data = await parseJsonSafe<{ ok: boolean; error?: string }>(res);
+        if (res.ok && data.ok) {
+          setSaveError('');
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.path === targetPath ? { ...t, content, savedContent: content } : t,
+            ),
+          );
+          return true;
+        }
+        const errMsg = data.error || `Failed to save '${targetPath}' (HTTP ${res.status})`;
+        setSaveError(errMsg);
+        setTerminalOut({
+          action: 'save',
+          ok: false,
+          exitCode: res.status || 1,
+          stdout: '',
+          stderr: errMsg,
+        });
+        return false;
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : 'Network error saving file';
+        setSaveError(errMsg);
+        setTerminalOut({
+          action: 'save',
+          ok: false,
+          exitCode: 1,
+          stdout: '',
+          stderr: errMsg,
+        });
+        return false;
       }
-      setTerminalOut({
-        action: 'save',
-        ok: false,
-        stdout: '',
-        stderr: data.error || 'Failed to save file',
-      });
-      return false;
     },
-    [activePath, tabs],
+    [activePath, studioFetch, tabs],
   );
 
-  const saveDirtyTabs = async () => {
+  const saveDirtyTabs = async (): Promise<boolean> => {
     for (const t of tabs) {
       if (t.content !== t.savedContent) {
-        await saveFile(t.path, t.content);
+        const ok = await saveFile(t.path, t.content);
+        if (!ok) return false;
       }
     }
+    return true;
   };
 
   const handleCreateFile = async (relPath: string) => {
-    const res = await fetch('/api/file', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        path: relPath,
-        content: relPath.endsWith('.ak')
-          ? `// ${relPath}\nfunc helper(x: int): int {\n    return x * 2;\n}\n`
-          : '',
-      }),
-    });
-    const data = (await res.json()) as { ok: boolean };
-    if (data.ok) {
-      await loadFilesTree();
-      await openFile(relPath);
+    try {
+      const res = await studioFetch('/api/file', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: relPath,
+          content: isAksumFile(relPath)
+            ? `// ${relPath}\nfunc helper(x: int): int {\n    return x * 2;\n}\n`
+            : '',
+        }),
+      });
+      const data = await parseJsonSafe<{ ok: boolean; error?: string }>(res);
+      if (res.ok && data.ok) {
+        setSaveError('');
+        await loadFilesTree();
+        await openFile(relPath);
+        await loadTests();
+      } else {
+        const errMsg = data.error || `Failed to create '${relPath}' (HTTP ${res.status})`;
+        setSaveError(errMsg);
+        setTerminalOut({
+          action: 'create file',
+          ok: false,
+          exitCode: res.status || 1,
+          stdout: '',
+          stderr: errMsg,
+        });
+        setBottomTab('terminal');
+      }
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : 'Failed to create file';
+      setSaveError(errMsg);
     }
   };
 
+  const handleCreateProject = async (name: string, template: ProjectTemplate): Promise<string> => {
+    const res = await studioFetch('/api/project/new', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, template }),
+    });
+    const data = await parseJsonSafe<{
+      ok: boolean;
+      entryPath?: string;
+      error?: string;
+      stderr?: string;
+      stdout?: string;
+    }>(res);
+    if (!res.ok || !data.ok) {
+      return data.error || data.stderr || `Failed to create project (HTTP ${res.status})`;
+    }
+    await loadFilesTree();
+    await loadTests();
+    if (data.entryPath) {
+      await openFile(data.entryPath);
+      await refreshPkg(data.entryPath);
+    }
+    setTerminalOut({
+      action: `aksum new ${name} (${template})`,
+      ok: true,
+      stdout: data.stdout || `Created AKSUM project '${name}' (template: ${template})`,
+      stderr: '',
+    });
+    return '';
+  };
+
+  const handleRunSingleTest = async (testPath: string) => {
+    setRunningTestPath(testPath);
+    try {
+      if (!(await saveDirtyTabs())) {
+        setBottomTab('terminal');
+        return;
+      }
+      const res = await studioFetch('/api/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ testFile: testPath }),
+      });
+      const data = await parseJsonSafe<RunBuildResponse>(res);
+      setTestResults((prev) => ({
+        ...prev,
+        [testPath]: {
+          ok: Boolean(res.ok && data.ok),
+          exitCode: data.exitCode ?? (res.ok ? 0 : res.status || 1),
+          stdout: data.stdout ?? '',
+          stderr: data.stderr || data.error || '',
+          durationMs: data.durationMs,
+        },
+      }));
+    } finally {
+      setRunningTestPath(null);
+    }
+  };
+
+  const handleRunAllTests = async () => {
+    if (tests.length === 0) return;
+    setRunningTestPath('__all__');
+    try {
+      if (!(await saveDirtyTabs())) {
+        setBottomTab('terminal');
+        return;
+      }
+      for (const item of tests) {
+        const res = await studioFetch('/api/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ testFile: item.path }),
+        });
+        const data = await parseJsonSafe<RunBuildResponse>(res);
+        setTestResults((prev) => ({
+          ...prev,
+          [item.path]: {
+            ok: Boolean(res.ok && data.ok),
+            exitCode: data.exitCode ?? (res.ok ? 0 : res.status || 1),
+            stdout: data.stdout ?? '',
+            stderr: data.stderr || data.error || '',
+            durationMs: data.durationMs,
+          },
+        }));
+      }
+    } finally {
+      setRunningTestPath(null);
+    }
+  };
+
+  const handleGitInit = async () => {
+    setGitBusy(true);
+    try {
+      const res = await studioFetch('/api/git/init', { method: 'POST' });
+      const data = await parseJsonSafe<{ ok: boolean } & Partial<GitStatusResponse>>(res);
+      if (res.ok && data.ok) {
+        setGitStatus({
+          initialized: true,
+          branch: data.branch ?? 'main',
+          files: Array.isArray(data.files) ? data.files : [],
+        });
+      }
+    } finally {
+      setGitBusy(false);
+    }
+  };
+
+  const handleGitSelectFile = async (relPath: string) => {
+    setGitSelectedFile(relPath);
+    const res = await fetch(`/api/git/diff?file=${encodeURIComponent(relPath)}`, {
+      credentials: 'same-origin',
+    });
+    const data = await parseJsonSafe<{ ok: boolean; diff?: string; error?: string }>(res);
+    setGitDiffText(res.ok && data.ok ? data.diff ?? '' : data.error || 'Failed to read diff');
+  };
+
   const handleDeletePath = async (relPath: string) => {
-    await fetch(`/api/file?path=${encodeURIComponent(relPath)}`, { method: 'DELETE' });
+    const res = await studioFetch(`/api/file?path=${encodeURIComponent(relPath)}`, {
+      method: 'DELETE',
+    });
+    const data = await parseJsonSafe<{ ok: boolean; error?: string }>(res);
+    if (!res.ok || !data.ok) {
+      setSaveError(data.error || `Failed to delete '${relPath}'`);
+      return;
+    }
     setTabs((prev) => prev.filter((t) => t.path !== relPath && !t.path.startsWith(`${relPath}/`)));
     if (activePath === relPath || activePath.startsWith(`${relPath}/`)) {
       setActivePath('');
@@ -416,17 +768,20 @@ export default function App() {
     if (!activePath) return;
     setBusyAction('run');
     try {
-      await saveDirtyTabs();
-      const res = await fetch('/api/run', {
+      if (!(await saveDirtyTabs())) {
+        setBottomTab('terminal');
+        return;
+      }
+      const res = await studioFetch('/api/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: activePath, target, backend, optLevel }),
       });
-      const data = (await res.json()) as RunBuildResponse;
+      const data = await parseJsonSafe<RunBuildResponse>(res);
       setTerminalOut({
         action: 'aksum run',
-        ok: data.ok,
-        exitCode: data.exitCode,
+        ok: Boolean(res.ok && data.ok),
+        exitCode: data.exitCode ?? (res.ok ? 0 : res.status || 1),
         durationMs: data.durationMs,
         stdout: data.stdout ?? '',
         stderr: data.stderr || data.error || '',
@@ -450,7 +805,7 @@ export default function App() {
       : [...prev, line1].sort((a, b) => a - b);
     setBreakpointsByFile((m) => ({ ...m, [activePath]: next }));
     if (debugSessionId) {
-      await fetch('/api/debug/command', {
+      await studioFetch('/api/debug/command', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -463,20 +818,23 @@ export default function App() {
   };
 
   const handleDebugStart = async () => {
-    if (!activePath || !activePath.endsWith('.ak')) return;
+    if (!activePath || !isAksumFile(activePath)) return;
     setBusyAction('debug');
     setDebugError('');
     setEvalOut('');
     try {
-      await saveDirtyTabs();
+      if (!(await saveDirtyTabs())) {
+        setBottomTab('terminal');
+        return;
+      }
       if (debugSessionId) {
-        await fetch('/api/debug/command', {
+        await studioFetch('/api/debug/command', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ sessionId: debugSessionId, action: 'stop' }),
         });
       }
-      const res = await fetch('/api/debug/start', {
+      const res = await studioFetch('/api/debug/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -485,13 +843,13 @@ export default function App() {
           stopOnEntry: activeBreakpoints.length === 0,
         }),
       });
-      const data = (await res.json()) as {
+      const data = await parseJsonSafe<{
         ok: boolean;
         sessionId?: string;
         state?: DapSessionState;
         error?: string;
-      };
-      if (!data.ok || !data.sessionId || !data.state) {
+      }>(res);
+      if (!res.ok || !data.ok || !data.sessionId || !data.state) {
         setDebugError(data.error || 'Failed to launch debugger');
         setDebugSessionId(null);
         setDebugState(null);
@@ -510,23 +868,23 @@ export default function App() {
     setBusyAction('debug_step');
     setDebugError('');
     try {
-      const res = await fetch('/api/debug/command', {
+      const res = await studioFetch('/api/debug/command', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: debugSessionId, action }),
       });
-      const data = (await res.json()) as {
+      const data = await parseJsonSafe<{
         ok: boolean;
         state?: DapSessionState;
         stopped?: boolean;
         error?: string;
-      };
+      }>(res);
       if (action === 'stop') {
         setDebugSessionId(null);
         setDebugState(null);
         return;
       }
-      if (!data.ok || !data.state) {
+      if (!res.ok || !data.ok || !data.state) {
         setDebugError(data.error || 'Debug command failed');
       } else {
         setDebugState(data.state);
@@ -542,7 +900,7 @@ export default function App() {
   const handleDebugEvaluate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!debugSessionId || !evalExpr.trim()) return;
-    const res = await fetch('/api/debug/command', {
+    const res = await studioFetch('/api/debug/command', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -551,12 +909,12 @@ export default function App() {
         expression: evalExpr.trim(),
       }),
     });
-    const data = (await res.json()) as {
+    const data = await parseJsonSafe<{
       ok: boolean;
       evalResult?: { result: string; type?: string };
       error?: string;
-    };
-    if (data.ok && data.evalResult) {
+    }>(res);
+    if (res.ok && data.ok && data.evalResult) {
       setEvalOut(`${evalExpr.trim()} => ${data.evalResult.result}`);
     } else {
       setEvalOut(`Error: ${data.error || 'Expression could not be evaluated'}`);
@@ -569,14 +927,14 @@ export default function App() {
     version?: string;
     localPath?: string;
   }): Promise<string> => {
-    const res = await fetch('/api/pkg/action', {
+    const res = await studioFetch('/api/pkg/action', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: activePath, ...payload }),
     });
-    const data = (await res.json()) as RunBuildResponse;
+    const data = await parseJsonSafe<RunBuildResponse>(res);
     const out = [data.stdout, data.stderr, data.error].filter((s) => s && s.trim()).join('\n');
-    return (out || (data.ok ? 'Done' : 'Failed')).trim();
+    return (out || (res.ok && data.ok ? 'Done' : 'Failed')).trim();
   };
 
   const handleRunShell = async (e: React.FormEvent) => {
@@ -585,18 +943,18 @@ export default function App() {
     if (!cmd) return;
     setBusyAction('shell');
     try {
-      const res = await fetch('/api/terminal', {
+      const res = await studioFetch('/api/terminal', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ command: cmd, path: activePath || undefined }),
       });
-      const data = (await res.json()) as RunBuildResponse;
+      const data = await parseJsonSafe<RunBuildResponse>(res);
       setShellHistory((prev) => [
         ...prev.slice(-24),
         {
           id: Date.now(),
           command: cmd,
-          ok: data.ok,
+          ok: Boolean(res.ok && data.ok),
           stdout: data.stdout ?? '',
           stderr: data.stderr || data.error || '',
           durationMs: data.durationMs,
@@ -612,9 +970,12 @@ export default function App() {
     if (!activePath) return;
     setBusyAction('build');
     try {
-      await saveDirtyTabs();
+      if (!(await saveDirtyTabs())) {
+        setBottomTab('terminal');
+        return;
+      }
       const [binRes, llvmRes] = await Promise.all([
-        fetch('/api/build', {
+        studioFetch('/api/build', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -624,8 +985,8 @@ export default function App() {
             optLevel,
             emitIr: true,
           }),
-        }).then((r) => r.json() as Promise<RunBuildResponse>),
-        fetch('/api/build', {
+        }).then((r) => parseJsonSafe<RunBuildResponse>(r)),
+        studioFetch('/api/build', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -635,20 +996,24 @@ export default function App() {
             optLevel,
             emitLlvm: true,
           }),
-        }).then((r) => r.json() as Promise<RunBuildResponse>),
+        }).then((r) => parseJsonSafe<RunBuildResponse>(r)),
       ]);
+      const isWasmTarget = target === 'wasm32-wasi' || target === 'wasm32';
       setIrText(binRes.stdout ?? '');
       setLlvmText(llvmRes.llvmText ?? '');
       setTerminalOut({
         action: `aksum build (${target}, ${backend})`,
-        ok: binRes.ok,
-        exitCode: binRes.exitCode,
+        ok: Boolean(binRes.ok),
+        exitCode: binRes.exitCode ?? (binRes.ok ? 0 : 1),
         durationMs: binRes.durationMs,
         stdout: binRes.ok
-          ? `Native ELF64 build succeeded (${target}, ${optLevel}).\nSee IR / LLVM tab for lowered IR and LLVM bitcode text.`
+          ? isWasmTarget
+            ? `WebAssembly build succeeded (${target}, ${optLevel}).\nSee artifact summary below or IR / LLVM tab.`
+            : `Native ELF64 build succeeded (${target}, ${optLevel}).\nSee IR / LLVM tab for lowered IR and LLVM bitcode text.`
           : '',
         stderr: binRes.stderr || binRes.error || '',
         elfHeader: binRes.elfHeader,
+        artifactInfo: binRes.artifactInfo || binRes.elfHeader,
       });
       setBottomTab('terminal');
     } finally {
@@ -660,17 +1025,20 @@ export default function App() {
     if (!activePath) return;
     setBusyAction('test');
     try {
-      await saveDirtyTabs();
-      const res = await fetch('/api/test', {
+      if (!(await saveDirtyTabs())) {
+        setBottomTab('terminal');
+        return;
+      }
+      const res = await studioFetch('/api/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: activePath }),
       });
-      const data = (await res.json()) as RunBuildResponse;
+      const data = await parseJsonSafe<RunBuildResponse>(res);
       setTerminalOut({
         action: 'aksum test',
-        ok: data.ok,
-        exitCode: data.exitCode,
+        ok: Boolean(res.ok && data.ok),
+        exitCode: data.exitCode ?? (res.ok ? 0 : res.status || 1),
         durationMs: data.durationMs,
         stdout: data.stdout ?? '',
         stderr: data.stderr || data.error || '',
@@ -685,16 +1053,21 @@ export default function App() {
     if (!activePath) return;
     setBusyAction('fmt');
     try {
-      await saveFile();
-      const res = await fetch('/api/fmt', {
+      if (!(await saveFile())) {
+        setBottomTab('terminal');
+        return;
+      }
+      const res = await studioFetch('/api/fmt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: activePath, write: true }),
       });
-      const data = (await res.json()) as RunBuildResponse;
-      if (data.ok) {
-        const reload = await fetch(`/api/file?path=${encodeURIComponent(activePath)}`);
-        const rdata = (await reload.json()) as { ok: boolean; content?: string };
+      const data = await parseJsonSafe<RunBuildResponse>(res);
+      if (res.ok && data.ok) {
+        const reload = await fetch(`/api/file?path=${encodeURIComponent(activePath)}`, {
+          credentials: 'same-origin',
+        });
+        const rdata = await parseJsonSafe<{ ok: boolean; content?: string }>(reload);
         if (rdata.ok && typeof rdata.content === 'string') {
           setTabs((prev) =>
             prev.map((t) =>
@@ -708,6 +1081,7 @@ export default function App() {
         setTerminalOut({
           action: 'aksum fmt',
           ok: false,
+          exitCode: data.exitCode ?? (res.status || 1),
           stdout: data.stdout ?? '',
           stderr: data.stderr || data.error || 'Format failed',
         });
@@ -722,17 +1096,20 @@ export default function App() {
     if (!activePath) return;
     setBusyAction('lint');
     try {
-      await saveFile();
-      const res = await fetch('/api/lint', {
+      if (!(await saveFile())) {
+        setBottomTab('terminal');
+        return;
+      }
+      const res = await studioFetch('/api/lint', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: activePath }),
       });
-      const data = (await res.json()) as RunBuildResponse;
+      const data = await parseJsonSafe<RunBuildResponse>(res);
       setTerminalOut({
         action: 'aksum lint',
-        ok: data.ok,
-        exitCode: data.exitCode,
+        ok: Boolean(res.ok && data.ok),
+        exitCode: data.exitCode ?? (res.ok ? 0 : res.status || 1),
         durationMs: data.durationMs,
         stdout: data.stdout ?? '',
         stderr: data.stderr || data.error || '',
@@ -747,7 +1124,7 @@ export default function App() {
     action: 'hover' | 'definition' | 'references' | 'signatureHelp' | 'completion',
   ) => {
     if (!activePath) return;
-    const res = await fetch('/api/lsp', {
+    const res = await studioFetch('/api/lsp', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -758,13 +1135,13 @@ export default function App() {
         character: cursorPos.col,
       }),
     });
-    const data = (await res.json()) as {
+    const data = await parseJsonSafe<{
       ok: boolean;
       result?: unknown;
       diagnostics?: LspDiagnostic[];
       error?: string;
-    };
-    if (!data.ok) {
+    }>(res);
+    if (!res.ok || !data.ok) {
       setLspPanel({ title: `LSP ${action}`, text: data.error || 'Request failed' });
       return;
     }
@@ -818,7 +1195,7 @@ export default function App() {
       const items = Array.isArray(raw) ? raw : raw?.items ?? [];
       setLspPanel({
         title: `Completions (${items.length})`,
-        completions: items.slice(0, 24),
+        completions: items.slice(0, 64),
         text: items.length === 0 ? 'No completion items.' : undefined,
       });
     }
@@ -827,7 +1204,7 @@ export default function App() {
   const handleLspRename = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activePath || !renameNewName.trim()) return;
-    const res = await fetch('/api/lsp', {
+    const res = await studioFetch('/api/lsp', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -839,7 +1216,7 @@ export default function App() {
         newName: renameNewName.trim(),
       }),
     });
-    const data = (await res.json()) as {
+    const data = await parseJsonSafe<{
       ok: boolean;
       result?: {
         changes?: Record<
@@ -851,9 +1228,9 @@ export default function App() {
         >;
       };
       error?: string;
-    };
+    }>(res);
     const changes = data.result?.changes;
-    if (!data.ok || !changes) {
+    if (!res.ok || !data.ok || !changes) {
       setLspPanel({ title: 'Rename Symbol', text: data.error || 'No symbol at cursor to rename.' });
       return;
     }
@@ -863,8 +1240,10 @@ export default function App() {
       const rel = uriToRelPath(uri, workspaceRoot);
       let fileText = tabs.find((t) => t.path === rel)?.content;
       if (typeof fileText !== 'string') {
-        const fRes = await fetch(`/api/file?path=${encodeURIComponent(rel)}`);
-        const fData = (await fRes.json()) as { ok: boolean; content?: string };
+        const fRes = await fetch(`/api/file?path=${encodeURIComponent(rel)}`, {
+          credentials: 'same-origin',
+        });
+        const fData = await parseJsonSafe<{ ok: boolean; content?: string }>(fRes);
         if (fData.ok && typeof fData.content === 'string') fileText = fData.content;
       }
       if (typeof fileText !== 'string') continue;
@@ -881,8 +1260,9 @@ export default function App() {
         const eOff = lineColToOffset(updated, ed.range.end.line, ed.range.end.character);
         updated = updated.slice(0, sOff) + ed.newText + updated.slice(eOff);
       }
-      await saveFile(rel, updated);
-      filesUpdated++;
+      if (await saveFile(rel, updated)) {
+        filesUpdated++;
+      }
     }
     setRenameOpen(false);
     setRenameNewName('');
@@ -895,12 +1275,27 @@ export default function App() {
   const handleLoadSample = async (sampleId: string) => {
     const sample = SAMPLE_PROGRAMS.find((s) => s.id === sampleId);
     if (!sample) return;
-    const rel = `examples/${sample.id}.ak`;
-    await fetch('/api/file', {
+    const rel = `examples/${sample.id}.ኣክ`;
+    const res = await studioFetch('/api/file', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: rel, content: sample.code }),
     });
+    const data = await parseJsonSafe<{ ok: boolean; error?: string }>(res);
+    if (!res.ok || !data.ok) {
+      const errMsg = data.error || `Failed to load sample (HTTP ${res.status})`;
+      setSaveError(errMsg);
+      setTerminalOut({
+        action: 'load sample',
+        ok: false,
+        exitCode: res.status || 1,
+        stdout: '',
+        stderr: errMsg,
+      });
+      setBottomTab('terminal');
+      return;
+    }
+    setSaveError('');
     await loadFilesTree();
     await openFile(rel);
   };
@@ -932,14 +1327,43 @@ export default function App() {
     setCursorOffset(off);
   };
 
+  const stepFontSize = (delta: -1 | 1) => {
+    setFontSize((cur) => {
+      const idx = FONT_SIZE_ORDER.indexOf(cur);
+      const nextIdx = Math.min(FONT_SIZE_ORDER.length - 1, Math.max(0, idx + delta));
+      return FONT_SIZE_ORDER[nextIdx];
+    });
+  };
+
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void saveFile();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        void handleBuildNative();
+      } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        void handleRunNative();
+      } else if (e.key === 'F5') {
+        e.preventDefault();
+        if (debugSessionId && debugState?.status === 'stopped') {
+          void handleDebugCommand('continue');
+        } else {
+          void handleDebugStart();
+        }
+      } else if (e.key === 'F12') {
+        e.preventDefault();
+        void handleLspAction('definition');
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  });
+
   const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-      e.preventDefault();
-      void saveFile();
-    } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-      e.preventDefault();
-      void handleRunNative();
-    } else if (e.key === 'Tab') {
+    if (e.key === 'Tab') {
       e.preventDefault();
       insertAtCursor('    ');
     }
@@ -981,7 +1405,7 @@ export default function App() {
             </div>
             <div>
               <div className="text-xs font-semibold tracking-tight text-white leading-none">
-                AKSUM 2.2 Studio
+                AKSUM 3.0 Studio
               </div>
               <div className="text-[10px] font-mono text-slate-400 leading-tight">
                 {compilerAvailable ? 'Native C11 Compiler + LSP' : 'Compiler Binary Missing'}
@@ -1004,11 +1428,13 @@ export default function App() {
           <select
             aria-label="Target Architecture"
             value={target}
-            onChange={(e) => setTarget(e.target.value as 'x86_64-linux-gnu' | 'aarch64-linux-gnu')}
+            onChange={(e) => setTarget(e.target.value as IdeTarget)}
             className="bg-[#111827] border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200 focus:outline-none focus:border-amber-500"
           >
             <option value="x86_64-linux-gnu">x86_64-linux-gnu</option>
             <option value="aarch64-linux-gnu">aarch64-linux-gnu</option>
+            <option value="wasm32-wasi">wasm32-wasi</option>
+            <option value="wasm32">wasm32</option>
           </select>
 
           <select
@@ -1067,7 +1493,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => void handleDebugStart()}
-            disabled={!activePath.endsWith('.ak') || busyAction !== null}
+            disabled={!isAksumFile(activePath) || busyAction !== null}
             className="flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium bg-cyan-700 hover:bg-cyan-600 disabled:opacity-50 text-white whitespace-nowrap shrink-0"
           >
             <Bug className="w-3.5 h-3.5" />
@@ -1138,13 +1564,27 @@ export default function App() {
           dirtyPaths={dirtyPaths}
           symbols={symbols}
           pkgInfo={pkgInfo}
+          tests={tests}
+          testResults={testResults}
+          runningTestPath={runningTestPath}
+          gitStatus={gitStatus}
+          gitDiffText={gitDiffText}
+          gitSelectedFile={gitSelectedFile}
+          gitBusy={gitBusy}
           onSelectFile={(p, pos) => void openFile(p, pos)}
           onCreateFile={handleCreateFile}
+          onCreateProject={handleCreateProject}
           onDeletePath={handleDeletePath}
           onRefreshTree={() => void loadFilesTree()}
           onJumpToLine={jumpToEditorLine}
           onRefreshPkg={() => void refreshPkg()}
           onPkgAction={handlePkgAction}
+          onRefreshTests={() => void loadTests()}
+          onRunSingleTest={handleRunSingleTest}
+          onRunAllTests={handleRunAllTests}
+          onRefreshGit={() => void loadGitStatus()}
+          onGitInit={handleGitInit}
+          onGitSelectFile={handleGitSelectFile}
         />
 
         {/* Center Editor + Bottom Output */}
@@ -1190,7 +1630,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleLspAction('hover')}
-                disabled={!activePath.endsWith('.ak')}
+                disabled={!isAksumFile(activePath)}
                 className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-[11px]"
               >
                 Hover
@@ -1198,7 +1638,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleLspAction('definition')}
-                disabled={!activePath.endsWith('.ak')}
+                disabled={!isAksumFile(activePath)}
                 className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-[11px]"
               >
                 Definition
@@ -1206,7 +1646,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleLspAction('references')}
-                disabled={!activePath.endsWith('.ak')}
+                disabled={!isAksumFile(activePath)}
                 className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-[11px]"
               >
                 <Search className="w-3 h-3" />
@@ -1215,7 +1655,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleLspAction('signatureHelp')}
-                disabled={!activePath.endsWith('.ak')}
+                disabled={!isAksumFile(activePath)}
                 className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-[11px]"
               >
                 Signature
@@ -1223,7 +1663,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleLspAction('completion')}
-                disabled={!activePath.endsWith('.ak')}
+                disabled={!isAksumFile(activePath)}
                 className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-[11px]"
               >
                 Complete
@@ -1231,7 +1671,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setRenameOpen((v) => !v)}
-                disabled={!activePath.endsWith('.ak')}
+                disabled={!isAksumFile(activePath)}
                 className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-cyan-300 border border-slate-700 text-[11px]"
               >
                 <Edit3 className="w-3 h-3" />
@@ -1239,15 +1679,56 @@ export default function App() {
               </button>
             </div>
 
-            <div className="flex items-center gap-3 font-mono text-[11px] text-slate-400">
-              <span>
+            <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
+              <div className="flex items-center border border-slate-700 rounded-sm overflow-hidden">
+                <button
+                  type="button"
+                  title="Decrease editor font size"
+                  onClick={() => stepFontSize(-1)}
+                  disabled={fontSize === 'xs'}
+                  className="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 whitespace-nowrap"
+                >
+                  A-
+                </button>
+                <button
+                  type="button"
+                  title="Increase editor font size"
+                  onClick={() => stepFontSize(1)}
+                  disabled={fontSize === 'lg'}
+                  className="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border-l border-slate-700 whitespace-nowrap"
+                >
+                  A+
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowShortcuts((v) => !v)}
+                className={`px-2 py-0.5 rounded-sm border text-[11px] whitespace-nowrap ${
+                  showShortcuts
+                    ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
+                    : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                }`}
+              >
+                Keys
+              </button>
+              <span className="tabular-nums">
                 Ln {cursorPos.line + 1}, Col {cursorPos.col + 1}
               </span>
-              <span className={errorCount > 0 ? 'text-rose-400' : 'text-emerald-400'}>
+              <span className={`tabular-nums ${errorCount > 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
                 {errorCount} err / {warnCount} warn
               </span>
             </div>
           </div>
+
+          {showShortcuts && (
+            <div className="flex flex-wrap items-center gap-4 px-3 py-1.5 bg-[#0D1322] border-b border-slate-800 text-[11px] font-mono text-slate-300 shrink-0">
+              <span>Ctrl/Cmd+S: Save</span>
+              <span>Ctrl/Cmd+Enter: Run</span>
+              <span>Ctrl/Cmd+B: Build</span>
+              <span>F5: Debug / Continue</span>
+              <span>F12: Go to Definition</span>
+            </div>
+          )}
 
           {renameOpen && (
             <form
@@ -1294,11 +1775,27 @@ export default function App() {
             </div>
           )}
 
+          {saveError && (
+            <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-rose-950/70 border-b border-rose-800/80 text-xs text-rose-200 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                <span className="truncate font-mono">Save error (unsaved buffer preserved): {saveError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSaveError('')}
+                className="text-rose-300 hover:text-white shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Code Editor Surface */}
           <div className="relative flex-1 flex min-h-0 bg-[#0B0F19]">
             <div
               ref={gutterRef}
-              className="w-14 py-3 px-1.5 text-right text-xs font-mono tabular-nums leading-6 select-none bg-[#0D1322] border-r border-slate-800/90 overflow-hidden shrink-0"
+              className={`w-14 py-3 px-1.5 text-right font-mono tabular-nums select-none bg-[#0D1322] border-r border-slate-800/90 overflow-hidden shrink-0 ${EDITOR_FONT_CLASSES[fontSize]}`}
             >
               {lineNumbers.map((ln) => {
                 const sev = diagByLine.get(ln);
@@ -1321,7 +1818,7 @@ export default function App() {
                     }`}
                   >
                     {hasBp ? (
-                      <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
+                      <span className="w-2 h-2 rounded-sm bg-rose-500 shrink-0" />
                     ) : sev ? (
                       <span
                         className={`w-1.5 h-1.5 rounded-sm shrink-0 ${
@@ -1335,26 +1832,41 @@ export default function App() {
               })}
             </div>
 
-            <textarea
-              ref={textareaRef}
-              value={activeCode}
-              onChange={(e) => {
-                updateActiveContent(e.target.value);
-                setCursorOffset(e.target.selectionStart);
-              }}
-              onClick={(e) => setCursorOffset(e.currentTarget.selectionStart)}
-              onKeyUp={(e) => setCursorOffset(e.currentTarget.selectionStart)}
-              onScroll={() => {
-                if (gutterRef.current && textareaRef.current) {
-                  gutterRef.current.scrollTop = textareaRef.current.scrollTop;
-                }
-              }}
-              onKeyDown={handleEditorKeyDown}
-              spellCheck={false}
-              disabled={!activePath}
-              placeholder="Select or create a workspace file..."
-              className="code-editor flex-1 w-full h-full py-3 px-4 bg-[#0B0F19] text-slate-100 text-xs font-mono leading-6 resize-none focus:outline-none overflow-auto"
-            />
+            <div className="relative flex-1 min-w-0 h-full overflow-hidden bg-[#0B0F19]">
+              <pre
+                ref={highlightRef}
+                aria-hidden="true"
+                className={`pointer-events-none absolute inset-0 m-0 py-3 px-4 font-mono whitespace-pre overflow-hidden text-slate-100 ${EDITOR_FONT_CLASSES[fontSize]}`}
+              >
+                {highlightAksumSource(activeCode)}
+                {'\n'}
+              </pre>
+              <textarea
+                ref={textareaRef}
+                value={activeCode}
+                wrap="off"
+                onChange={(e) => {
+                  updateActiveContent(e.target.value);
+                  setCursorOffset(e.target.selectionStart);
+                }}
+                onClick={(e) => setCursorOffset(e.currentTarget.selectionStart)}
+                onKeyUp={(e) => setCursorOffset(e.currentTarget.selectionStart)}
+                onScroll={() => {
+                  const ta = textareaRef.current;
+                  if (!ta) return;
+                  if (gutterRef.current) gutterRef.current.scrollTop = ta.scrollTop;
+                  if (highlightRef.current) {
+                    highlightRef.current.scrollTop = ta.scrollTop;
+                    highlightRef.current.scrollLeft = ta.scrollLeft;
+                  }
+                }}
+                onKeyDown={handleEditorKeyDown}
+                spellCheck={false}
+                disabled={!activePath}
+                placeholder="Select or create a workspace file..."
+                className={`code-editor relative z-10 w-full h-full py-3 px-4 bg-transparent text-transparent caret-amber-300 selection:bg-amber-500/30 font-mono resize-none focus:outline-none overflow-auto whitespace-pre placeholder:text-slate-600 ${EDITOR_FONT_CLASSES[fontSize]}`}
+              />
+            </div>
 
             {lspPanel && (
               <div className="absolute right-4 top-3 w-96 max-h-64 bg-[#111827] border border-slate-700 rounded shadow-xl flex flex-col overflow-hidden z-20">
@@ -1525,13 +2037,15 @@ export default function App() {
                       {terminalOut.stderr}
                     </pre>
                   )}
-                  {terminalOut.elfHeader && (
+                  {(terminalOut.artifactInfo || terminalOut.elfHeader) && (
                     <div>
-                      <div className="text-[11px] uppercase tracking-wider text-slate-400 mb-1">
-                        readelf -h (ELF64 Header)
+                      <div className="text-[11px] text-slate-400 mb-1">
+                        {terminalOut.elfHeader
+                          ? 'readelf -h (ELF64 Header)'
+                          : 'WebAssembly Binary Artifact'}
                       </div>
                       <pre className="text-cyan-300 bg-[#0B0F19] border border-slate-800 rounded p-2 whitespace-pre-wrap">
-                        {terminalOut.elfHeader}
+                        {terminalOut.artifactInfo || terminalOut.elfHeader}
                       </pre>
                     </div>
                   )}
@@ -1730,7 +2244,7 @@ export default function App() {
                       type="text"
                       value={shellInput}
                       onChange={(e) => setShellInput(e.target.value)}
-                      placeholder="aksum test | aksum check src/main.ak | ls | help"
+                      placeholder="aksum test | aksum check src/main.ኣክ | ls | help"
                       className="flex-1 px-2.5 py-1.5 bg-[#0B0F19] border border-slate-700 rounded text-xs text-slate-100 focus:outline-none focus:border-amber-500"
                     />
                     <button

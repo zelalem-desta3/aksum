@@ -12,6 +12,7 @@ const KEYWORD_MAP: Record<string, { type: TokenType; isGeez: boolean }> = {
   return: { type: TokenType.KW_RETURN, isGeez: false },
   struct: { type: TokenType.KW_STRUCT, isGeez: false },
   var: { type: TokenType.KW_VAR, isGeez: false },
+  let: { type: TokenType.KW_VAR, isGeez: false },
   const: { type: TokenType.KW_CONST, isGeez: false },
   type: { type: TokenType.KW_TYPE, isGeez: false },
   enum: { type: TokenType.KW_ENUM, isGeez: false },
@@ -69,25 +70,76 @@ export function isEthiopicNumeral(cp: number): boolean {
   return cp >= 0x1369 && cp <= 0x137c;
 }
 
-export function parseEthiopicNumeral(str: string): number {
-  let total = 0;
-  let current = 0;
+export function parseEthiopicNumeralChecked(str: string): {
+  ok: boolean;
+  value: number;
+  invalidSequence?: boolean;
+  overflow?: boolean;
+} {
+  if (!str) {
+    return { ok: false, value: 0, invalidSequence: true };
+  }
+  const INT64_MAX = 9223372036854775807n;
+  let total = 0n;
+  let current = 0n;
+  let seenTen = false;
+  let seenUnit = false;
+  let seenHundred = false;
+
   for (const ch of str) {
-    const cp = ch.codePointAt(0)!;
+    const cp = ch.codePointAt(0);
+    if (cp === undefined || !isEthiopicNumeral(cp)) {
+      return { ok: false, value: 0, invalidSequence: true };
+    }
     if (cp >= 0x1369 && cp <= 0x1371) {
-      current += cp - 0x1369 + 1;
+      if (seenUnit) {
+        return { ok: false, value: 0, invalidSequence: true };
+      }
+      seenUnit = true;
+      current += BigInt(cp - 0x1369 + 1);
     } else if (cp >= 0x1372 && cp <= 0x137a) {
-      current += (cp - 0x1372 + 1) * 10;
+      if (seenTen || seenUnit) {
+        return { ok: false, value: 0, invalidSequence: true };
+      }
+      seenTen = true;
+      current += BigInt((cp - 0x1372 + 1) * 10);
     } else if (cp === 0x137b) {
-      // ፻ (100)
-      current = (current === 0 ? 1 : current) * 100;
+      if (seenHundred) {
+        return { ok: false, value: 0, invalidSequence: true };
+      }
+      seenHundred = true;
+      seenTen = false;
+      seenUnit = false;
+      const mult = current === 0n ? 1n : current;
+      const nextCurrent = mult * 100n;
+      if (nextCurrent > INT64_MAX) {
+        return { ok: false, value: 0, overflow: true };
+      }
+      current = nextCurrent;
     } else if (cp === 0x137c) {
-      // ፼ (10000)
-      total += (current === 0 ? 1 : current) * 10000;
-      current = 0;
+      const base = total === 0n && current === 0n ? 1n : total + current;
+      const nextTotal = base * 10000n;
+      if (nextTotal > INT64_MAX) {
+        return { ok: false, value: 0, overflow: true };
+      }
+      total = nextTotal;
+      current = 0n;
+      seenHundred = false;
+      seenTen = false;
+      seenUnit = false;
     }
   }
-  return total + current;
+
+  const finalVal = total + current;
+  if (finalVal > INT64_MAX) {
+    return { ok: false, value: 0, overflow: true };
+  }
+  return { ok: true, value: Number(finalVal) };
+}
+
+export function parseEthiopicNumeral(str: string): number {
+  const parsed = parseEthiopicNumeralChecked(str);
+  return parsed.ok ? parsed.value : -1;
 }
 
 // Combining marks (Ethiopic U+135D-135F + general Unicode Mark category)
@@ -100,6 +152,7 @@ export function isCombiningMark(cp: number): boolean {
 export function isGeezLetter(cp: number): boolean {
   return (
     (cp >= 0x1200 && cp <= 0x135c) ||
+    (cp >= 0x1380 && cp <= 0x138f) ||
     (cp >= 0x2d80 && cp <= 0x2ddf) ||
     (cp >= 0xab00 && cp <= 0xab2f)
   );
@@ -326,13 +379,25 @@ export function tokenize(rawSource: string): {
         }
       }
       const lexeme = source.slice(startPos, pos);
+      const parsedEth = parseEthiopicNumeralChecked(lexeme);
+      if (!parsedEth.ok) {
+        diagnostics.push({
+          severity: 'error',
+          stage: 'lexer',
+          line: startLine,
+          column: startCol,
+          message: parsedEth.overflow
+            ? 'የግዕዝ ቁጥር ወሰን አልፏል (Ethiopic numeral literal overflow for 64-bit int)'
+            : `የተሳሳተ የግዕዝ ቁጥር ቅደም ተከተል (Invalid Ethiopic numeral sequence '${lexeme}')`,
+        });
+      }
       tokens.push({
         type: TokenType.INTEGER,
         lexeme,
         line: startLine,
         column: startCol,
         position: startPos,
-        intValue: parseEthiopicNumeral(lexeme),
+        intValue: parsedEth.ok ? parsedEth.value : 0,
       });
       continue;
     }

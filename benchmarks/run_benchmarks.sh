@@ -5,16 +5,23 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 AKSUM="${ROOT}/c-compiler/build/aksum"
 STD="${ROOT}/lib/std"
 RUNS="${AKSUM_BENCH_RUNS:-5}"
-TMP="$(mktemp -d /tmp/ak_bench_XXXXXX)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/ak_bench_XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
-measure_cmd_ms() {
-  python3 - "$1" <<'PY'
-import shlex, subprocess, sys, time
-cmd = shlex.split(sys.argv[1])
-t0 = time.perf_counter()
+measure_cmd_med_ms() {
+  local runs="$1"
+  shift
+  python3 - "$runs" "$@" <<'PY'
+import statistics, subprocess, sys, time
+runs = int(sys.argv[1])
+cmd = sys.argv[2:]
 subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-print(f"{(time.perf_counter() - t0) * 1000.0:.2f}")
+times = []
+for _ in range(runs):
+    t0 = time.perf_counter()
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    times.append((time.perf_counter() - t0) * 1000.0)
+print(f"{statistics.median(times):.2f}")
 PY
 }
 
@@ -48,7 +55,7 @@ print(f"{med:.2f}|{p95:.2f}|{rss_kb}|{expected_out}")
 PY
 }
 
-echo "AKSUM 2.1 Benchmark Suite (warmup=1, runs=${RUNS}, arch=$(uname -m))"
+echo "AKSUM 3.0.1 Benchmark Suite (warmup=1, runs=${RUNS}, arch=$(uname -m))"
 echo "| Benchmark | Compile -O2 (ms) | AKSUM -O0 Med (ms) | AKSUM -O2 Med / p95 (ms) | AKSUM -O3 Med (ms) | GCC -O2 Med (ms) | Peak RSS (KB) | AKSUM -O2 Size | GCC -O2 Size | Match |"
 echo "|-----------|------------------|--------------------|--------------------------|--------------------|------------------|---------------|----------------|--------------|-------|"
 
@@ -91,6 +98,51 @@ PY
   echo "| ${name} | ${t_compile} | ${med_ak0} | ${med_ak2} / ${p95_ak2} | ${med_ak3} | ${med_c2} | ${rss_ak2} | ${sz_ak2} B | ${sz_c2} B | ${match} (${o_ak2}) |"
 done
 
+# Compiler pipeline stages on benchmarks/bench_int.ak
+comp_startup_ms=$(measure_cmd_med_ms "$RUNS" "$AKSUM" version)
+comp_check_ms=$(measure_cmd_med_ms "$RUNS" "$AKSUM" check --std-dir "$STD" "${ROOT}/benchmarks/bench_int.ak")
+comp_obj_o2_ms=$(measure_cmd_med_ms "$RUNS" "$AKSUM" build -c -O2 --std-dir "$STD" "${ROOT}/benchmarks/bench_int.ak" -o "${TMP}/bench_int.o")
+comp_link_o2_ms=$(measure_cmd_med_ms "$RUNS" "$AKSUM" build -O2 --std-dir "$STD" "${ROOT}/benchmarks/bench_int.ak" -o "${TMP}/bench_int_link")
+
+# Startup & size check on examples/hello_geez.ak
+"$AKSUM" build -O2 --std-dir "$STD" "${ROOT}/examples/hello_geez.ak" -o "${TMP}/hello_geez" >/dev/null
+IFS='|' read -r hello_med hello_p95 hello_rss _hello_out <<<"$(measure_bin_stats "${TMP}/hello_geez" "$RUNS")"
+hello_sz=$(stat -c%s "${TMP}/hello_geez")
+
+# LSP initialize + hover latency check
+lsp_ms=$(python3 - "$AKSUM" "$STD" "${ROOT}" <<'PY'
+import json, os, subprocess, sys, time
+ak, std, root = sys.argv[1:4]
+env = os.environ.copy()
+env["AKSUM_STD_DIR"] = std
+def frame(obj):
+    b = json.dumps(obj).encode("utf-8")
+    return f"Content-Length: {len(b)}\r\n\r\n".encode("ascii") + b
+
+payload = (
+    frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": f"file://{root}"}})
+    + frame({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+    + frame({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": "file:///bench.ak", "languageId": "aksum", "version": 1, "text": "func add1(x: i64) -> i64 { return x + 1 }\nfunc main() -> i32 { return add1(2) as i32 }\n"}}})
+    + frame({"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": {"textDocument": {"uri": "file:///bench.ak"}, "position": {"line": 1, "character": 29}}})
+    + frame({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}})
+    + frame({"jsonrpc": "2.0", "method": "exit", "params": {}})
+)
+t0 = time.perf_counter()
+subprocess.run([ak, "lsp"], input=payload, capture_output=True, check=True, env=env)
+print(f"{(time.perf_counter() - t0) * 1000.0:.2f}")
+PY
+)
+
+# Studio Vite bundle build latency (written into TMP so dist/AKSUM is untouched)
+studio_ms=$(python3 - "$ROOT" "${TMP}/studio_dist" <<'PY'
+import subprocess, sys, time
+root, outdir = sys.argv[1:3]
+t0 = time.perf_counter()
+subprocess.run(["npx", "vite", "build", "--outDir", outdir], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+print(f"{(time.perf_counter() - t0) * 1000.0:.2f}")
+PY
+)
+
 # Incremental cache hit latency check on apps/01_task_cli copy
 cp -a "${ROOT}/apps/01_task_cli" "${TMP}/inc_proj"
 rm -rf "${TMP}/inc_proj/.aksum/cache" "${TMP}/inc_proj/target"
@@ -110,10 +162,20 @@ subprocess.run([ak, "build"], cwd=wd, check=True, stdout=subprocess.DEVNULL)
 print(f"{(time.perf_counter() - t0) * 1000.0:.2f}")
 PY
 )
+
 echo ""
+echo "Compiler Pipeline (bench_int.ak)     : startup=${comp_startup_ms} ms, check(lex+parse+sema)=${comp_check_ms} ms, obj(-c -O2)=${comp_obj_o2_ms} ms, full_link(-O2)=${comp_link_o2_ms} ms"
+echo "Startup Check (hello_geez -O2)       : med=${hello_med} ms, p95=${hello_p95} ms, rss=${hello_rss} KB, size=${hello_sz} B"
+echo "LSP Session Latency (init+hover+exit): ${lsp_ms} ms"
+echo "Studio Vite Build Latency            : ${studio_ms} ms"
 echo "Incremental Cache Check (01_task_cli): cold=${cold_ms} ms, cached=${cached_ms} ms"
+
 if ! python3 -c "import sys; sys.exit(0 if float('${cached_ms}') <= 500.0 else 1)"; then
   echo "Regression gate failed: cached build ${cached_ms} ms > 500 ms" >&2
+  gate_failures=$((gate_failures + 1))
+fi
+if ! python3 -c "import sys; sys.exit(0 if float('${lsp_ms}') <= 2000.0 else 1)"; then
+  echo "Regression gate failed: LSP roundtrip ${lsp_ms} ms > 2000 ms" >&2
   gate_failures=$((gate_failures + 1))
 fi
 

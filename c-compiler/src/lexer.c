@@ -178,7 +178,23 @@ bool lexer_tokenize(const char *raw_utf8, size_t raw_len, TokenList *out_tokens,
             while (cur.pos < cur.len && utf8_is_ethiopic_numeral(peek_cp(&cur, NULL))) {
                 advance_cp(&cur);
             }
+            size_t num_len = cur.pos - start_pos;
+            TokenNumSuffix sfx = scan_num_suffix(&cur, true, false);
             size_t len = cur.pos - start_pos;
+            int64_t eth_val = 0;
+            bool invalid_seq = false;
+            bool overflow = false;
+            if (!utf8_parse_ethiopic_numeral_checked(cur.src + start_pos, num_len,
+                                                     &eth_val, &invalid_seq, &overflow)) {
+                if (overflow) {
+                    diag_add(diags, DIAG_ERROR, STAGE_LEXER, start_line, start_col,
+                             "የግዕዝ ቁጥር ወሰን አልፏል (Ethiopic numeral literal overflow for 64-bit int)");
+                } else {
+                    diag_add(diags, DIAG_ERROR, STAGE_LEXER, start_line, start_col,
+                             "የተሳሳተ የግዕዝ ቁጥር ቅደም ተከተል (Invalid Ethiopic numeral sequence '%.*s')",
+                             (int)num_len, cur.src + start_pos);
+                }
+            }
             Token t = {0};
             t.type = TOKEN_INTEGER;
             t.lexeme = ak_strndup(cur.src + start_pos, len);
@@ -186,7 +202,8 @@ bool lexer_tokenize(const char *raw_utf8, size_t raw_len, TokenList *out_tokens,
             t.line = start_line;
             t.column = start_col;
             t.position = start_pos;
-            t.int_value = utf8_parse_ethiopic_numeral(cur.src + start_pos, len);
+            t.int_value = eth_val;
+            t.num_suffix = sfx;
             token_list_push(out_tokens, &t);
             continue;
         }

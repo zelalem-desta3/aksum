@@ -1,0 +1,13 @@
+[package]
+name = "demo_e_wasm"
+version = "3.0.1"
+entry = "src/main.ak"
+description = "AKSUM 3.0.1 Dual-Target WebAssembly (wasm32 + wasm32-wasi) & Native Parity Demo"
+license = "MIT"
+
+[build]
+opt_level = 2
+target = "wasm32-wasi"
+
+[test]
+dir = "tests"

@@ -1,6 +1,6 @@
-import express from 'express';
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +12,22 @@ const ROOT_DIR = process.cwd();
 const WORKSPACE_ROOT = path.resolve(ROOT_DIR, '.studio_workspace');
 const AKSUM_BIN = path.resolve(ROOT_DIR, 'c-compiler/build/aksum');
 const STD_DIR = path.resolve(ROOT_DIR, 'lib/std');
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000);
+const STUDIO_TOKEN = (process.env.AKSUM_STUDIO_TOKEN || '').trim();
+const STUDIO_VERSION = '3.0.1';
+const CSRF_SECRET = (process.env.AKSUM_CSRF_SECRET || '').trim() || randomBytes(32).toString('hex');
+let activeCmdCount = 0;
+const MAX_CONCURRENT_CMDS = 6;
+const ALLOWED_TARGETS = new Set([
+  'x86_64-linux-gnu',
+  'x86_64-linux',
+  'aarch64-linux-gnu',
+  'aarch64-linux',
+  'wasm32-wasi',
+  'wasm32',
+]);
+const ALLOWED_BACKENDS = new Set(['native', 'llvm']);
+const ALLOWED_OPT_LEVELS = new Set(['-O0', '-O1', '-O2', '-O3', '-Os', '-Oz']);
 
 interface TreeNode {
   name: string;
@@ -21,23 +36,76 @@ interface TreeNode {
   children?: TreeNode[];
 }
 
+interface WorkspaceTestItem {
+  path: string;
+  name: string;
+  projectDir: string;
+}
+
+interface GitFileEntry {
+  path: string;
+  status: string;
+  staged: boolean;
+}
+
+const VALID_PROJECT_TEMPLATES = new Set(['cli', 'lib', 'net', 'gui', 'sys', 'shared']);
+const WASI_EXEC_SCRIPT = `
+import { WASI } from 'node:wasi';
+import fs from 'node:fs';
+const wasmPath = process.argv[1];
+const bytes = fs.readFileSync(wasmPath);
+const mod = await WebAssembly.compile(bytes);
+const wasi = new WASI({ version: 'preview1', args: [wasmPath], returnOnExit: true });
+const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());
+const rc = wasi.start(inst);
+process.exit(typeof rc === 'number' ? rc : 0);
+`;
+
+function isAksumSourceFile(name: string): boolean {
+  return (
+    name.endsWith('.ኣክ') ||
+    name.endsWith('.ak') ||
+    name.endsWith('.aks') ||
+    name.endsWith('.aksum') ||
+    name.endsWith('.አክ')
+  );
+}
+
+function hasAnyAkFile(dir: string): boolean {
+  if (!fs.existsSync(dir)) return false;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.name === 'target' || ent.name === '.aksum' || ent.name === '.git' || ent.name === 'node_modules') {
+      continue;
+    }
+    const full = path.join(dir, ent.name);
+    if (ent.isFile() && isAksumSourceFile(ent.name)) return true;
+    if (ent.isDirectory() && hasAnyAkFile(full)) return true;
+  }
+  return false;
+}
+
+function writeIfMissing(filePath: string, content: string): void {
+  if (!fs.existsSync(filePath)) {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, content, 'utf8');
+  }
+}
+
 function ensureStarterWorkspace(): void {
   fs.mkdirSync(WORKSPACE_ROOT, { recursive: true });
-  const existing = fs.readdirSync(WORKSPACE_ROOT);
-  if (existing.length > 0) return;
+  if (hasAnyAkFile(WORKSPACE_ROOT)) return;
 
   const starterDir = path.join(WORKSPACE_ROOT, 'geez_project');
   fs.mkdirSync(path.join(starterDir, 'src'), { recursive: true });
   fs.mkdirSync(path.join(starterDir, 'tests'), { recursive: true });
 
-  fs.writeFileSync(
+  writeIfMissing(
     path.join(starterDir, 'aksum.toml'),
-    `[package]\nname = "geez_project"\nversion = "0.1.0"\nentry = "src/main.ak"\n\n[test]\ndir = "tests"\n`,
-    'utf8',
+    `[package]\nname = "geez_project"\nversion = "0.1.0"\nentry = "src/main.ኣክ"\n\n[test]\ndir = "tests"\n`,
   );
 
-  fs.writeFileSync(
-    path.join(starterDir, 'src/math.ak'),
+  writeIfMissing(
+    path.join(starterDir, 'src/math.ኣክ'),
     `// Multi-module AKSUM math library
 ተግባር ድምር_ክልል(ከ: int, መጨረሻ: int): int {
     ለውጥ ድምር = 0
@@ -54,13 +122,22 @@ func factorial(n: int): int {
     return n * factorial(n - 1);
 }
 `,
-    'utf8',
   );
 
-  fs.writeFileSync(
-    path.join(starterDir, 'src/main.ak'),
-    `// AKSUM 2.2 Multi-File Project
-import "./math.ak"
+  writeIfMissing(
+    path.join(starterDir, 'src/greetings.ኣክ'),
+    `// Multi-module AKSUM greetings helper
+ተግባር ሰላምታ_ስጥ(ስም: str): str {
+    ተመለስ "ሰላም " + ስም + "!"
+}
+`,
+  );
+
+  writeIfMissing(
+    path.join(starterDir, 'src/main.ኣክ'),
+    `// AKSUM 3.0 Multi-File Project
+ጨምር "./math.ኣክ"
+ጨምር "./greetings.ኣክ"
 
 struct Summary {
     range_sum: int
@@ -72,16 +149,15 @@ struct Summary {
         range_sum: ድምር_ክልል(1, 10),
         fact5: factorial(5)
     };
-    አትም("Range 1..10 =", s.range_sum, "| 5! =", s.fact5);
+    አትም(ሰላምታ_ስጥ("አክሱም"), "| Range 1..10 =", s.range_sum, "| 5! =", s.fact5);
     ተመለስ 0
 }
 `,
-    'utf8',
   );
 
-  fs.writeFileSync(
-    path.join(starterDir, 'tests/math_test.ak'),
-    `import "../src/math.ak"
+  writeIfMissing(
+    path.join(starterDir, 'tests/math_test.ኣክ'),
+    `import "../src/math.ኣክ"
 import "std/test"
 
 func main(): int {
@@ -91,13 +167,12 @@ func main(): int {
     return 0;
 }
 `,
-    'utf8',
   );
 
   const playgroundDir = path.join(WORKSPACE_ROOT, 'examples');
   fs.mkdirSync(playgroundDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(playgroundDir, 'async_hello.ak'),
+  writeIfMissing(
+    path.join(playgroundDir, 'async_hello.ኣክ'),
     `// Minimal AKSUM standalone program
 func compute(a: int, b: int): int {
     return a * 3 + b;
@@ -109,8 +184,16 @@ func main(): int {
     return 0;
 }
 `,
-    'utf8',
   );
+}
+
+function pathOrLstatExists(p: string): boolean {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function resolveConfinedPath(relPath: string): string {
@@ -128,16 +211,21 @@ function resolveConfinedPath(relPath: string): string {
   const candidate = path.resolve(WORKSPACE_ROOT, ...segments);
   const wsReal = fs.realpathSync(WORKSPACE_ROOT);
 
-  // Verify closest existing ancestor resolves strictly inside WORKSPACE_ROOT
+  // Verify no intermediate/target symlink escapes WORKSPACE_ROOT
   let probe = candidate;
   const tail: string[] = [];
-  while (!fs.existsSync(probe)) {
+  while (!pathOrLstatExists(probe)) {
     const parent = path.dirname(probe);
     if (parent === probe) break;
     tail.unshift(path.basename(probe));
     probe = parent;
   }
-  const realAncestor = fs.realpathSync(probe);
+  let realAncestor: string;
+  try {
+    realAncestor = fs.realpathSync(probe);
+  } catch {
+    throw new Error('Broken or inaccessible workspace path');
+  }
   if (realAncestor !== wsReal && !realAncestor.startsWith(wsReal + path.sep)) {
     throw new Error('Resolved path escapes workspace root');
   }
@@ -198,17 +286,26 @@ async function runAksumCmd(
     return {
       exitCode: 127,
       stdout: '',
-      stderr: `Native AKSUM binary not found at ${AKSUM_BIN}. Build c-compiler first.`,
+      stderr: 'Native AKSUM compiler binary is unavailable. Build c-compiler first.',
       durationMs: 0,
     };
   }
+  if (activeCmdCount >= MAX_CONCURRENT_CMDS) {
+    return {
+      exitCode: 429,
+      stdout: '',
+      stderr: 'Server busy: too many concurrent compiler invocations.',
+      durationMs: 0,
+    };
+  }
+  activeCmdCount++;
   const t0 = Date.now();
   try {
     const { stdout, stderr } = await execFileAsync(AKSUM_BIN, args, {
       cwd,
       timeout: timeoutMs,
       maxBuffer: 512 * 1024,
-      env: { ...process.env, AKSUM_STD_DIR: STD_DIR },
+      env: { ...process.env, AKSUM_STD_DIR: STD_DIR, AKSUM_WORKSPACE_ROOT: WORKSPACE_ROOT },
     });
     return { exitCode: 0, stdout, stderr, durationMs: Date.now() - t0 };
   } catch (err: unknown) {
@@ -219,8 +316,84 @@ async function runAksumCmd(
       stderr: e.stderr || e.message || 'Execution failed',
       durationMs: Date.now() - t0,
     };
+  } finally {
+    activeCmdCount = Math.max(0, activeCmdCount - 1);
   }
 }
+
+function discoverWorkspaceTests(): WorkspaceTestItem[] {
+  const results: WorkspaceTestItem[] = [];
+  const walk = (dir: string, relBase: string) => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (ent.name === 'target' || ent.name === '.aksum' || ent.name === '.git' || ent.name === 'node_modules') {
+        continue;
+      }
+      const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, rel);
+      } else if (ent.isFile() && isAksumSourceFile(ent.name)) {
+        const inTestsDir = /(?:^|\/)tests\//.test(rel);
+        const isNamedTest =
+          ent.name.endsWith('_test.ኣክ') ||
+          ent.name.endsWith('_test.ak') ||
+          ent.name.endsWith('_test.aks') ||
+          ent.name.startsWith('test_');
+        if (inTestsDir || isNamedTest) {
+          const projRoot = findProjectRootForFile(full);
+          const projRel = path.relative(WORKSPACE_ROOT, projRoot) || '.';
+          results.push({
+            path: rel,
+            name: ent.name,
+            projectDir: projRel,
+          });
+        }
+      }
+    }
+  };
+  walk(WORKSPACE_ROOT, '');
+  return results;
+}
+
+async function runWorkspaceGit(args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync('git', args, {
+      cwd: WORKSPACE_ROOT,
+      timeout: 5000,
+      maxBuffer: 512 * 1024,
+    });
+    return { ok: true, stdout, stderr };
+  } catch (err: unknown) {
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    return {
+      ok: false,
+      stdout: e.stdout ?? '',
+      stderr: e.stderr || e.message || 'git command failed',
+    };
+  }
+}
+
+function parseGitStatusPorcelain(raw: string): GitFileEntry[] {
+  const entries: GitFileEntry[] = [];
+  for (const line of raw.split('\n')) {
+    if (line.length < 4) continue;
+    const x = line[0];
+    const y = line[1];
+    let filePath = line.slice(3);
+    const arrow = filePath.indexOf(' -> ');
+    if (arrow !== -1) filePath = filePath.slice(arrow + 4);
+    const status = `${x}${y}`.trim() || 'M';
+    entries.push({
+      path: filePath,
+      status,
+      staged: x !== ' ' && x !== '?',
+    });
+  }
+  return entries;
+}
+
 
 class AksumLspBridge {
   private proc: ChildProcessWithoutNullStreams | null = null;
@@ -238,7 +411,7 @@ class AksumLspBridge {
     const proc = spawn(AKSUM_BIN, ['lsp'], {
       cwd: WORKSPACE_ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, AKSUM_STD_DIR: STD_DIR },
+      env: { ...process.env, AKSUM_STD_DIR: STD_DIR, AKSUM_WORKSPACE_ROOT: WORKSPACE_ROOT },
     });
     this.proc = proc;
     proc.stdout.on('data', (chunk: Buffer) => this.onData(chunk));
@@ -424,7 +597,7 @@ interface DapStackFrame {
   line: number;
   column: number;
   instructionPointerReference?: string;
-  source?: { name?: string; path?: string };
+  source?: { name?: string; path?: string; relPath?: string };
 }
 
 interface DapVariable {
@@ -432,6 +605,13 @@ interface DapVariable {
   value: string;
   type?: string;
   variablesReference: number;
+}
+
+interface DapBreakpointInfo {
+  id: number;
+  verified: boolean;
+  line: number;
+  path?: string;
 }
 
 interface DapSessionState {
@@ -442,7 +622,63 @@ interface DapSessionState {
   locals: DapVariable[];
   registers: DapVariable[];
   output: string;
-  breakpoints: Array<{ id: number; verified: boolean; line: number }>;
+  breakpoints: DapBreakpointInfo[];
+}
+
+function toWorkspaceRelPath(absOrRelPath: string | undefined): string | undefined {
+  if (!absOrRelPath) return undefined;
+  try {
+    const wsReal = fs.realpathSync(WORKSPACE_ROOT);
+    const candidate = path.isAbsolute(absOrRelPath)
+      ? absOrRelPath
+      : path.resolve(WORKSPACE_ROOT, absOrRelPath);
+    const real = fs.existsSync(candidate) ? fs.realpathSync(candidate) : candidate;
+    if (real.startsWith(wsReal + path.sep)) {
+      return path.relative(wsReal, real).replace(/\\/g, '/');
+    }
+  } catch {
+    // Ignore outside paths
+  }
+  return undefined;
+}
+
+function stripAksumExtension(fileName: string): string {
+  for (const ext of ['.ኣክ', '.አክ', '.aksum', '.aks', '.ak']) {
+    if (fileName.endsWith(ext) && fileName.length > ext.length) {
+      return fileName.slice(0, fileName.length - ext.length);
+    }
+  }
+  return fileName;
+}
+
+function sanitizeArtifactStem(absPath: string): string {
+  const base = stripAksumExtension(path.basename(absPath));
+  const clean = base.replace(/[^\w\u1200-\u137F.-]/g, '_');
+  return clean || 'program';
+}
+
+function detectGuiAppFromSource(absEntryPath: string): boolean {
+  try {
+    const src = fs.readFileSync(absEntryPath, 'utf8');
+    if (
+      /import\s+["']std\/gui["']/.test(src) ||
+      /ጨምር\s+["']std\/gui["']/.test(src) ||
+      /\bgui_(?:canvas_new|draw_box|draw_text|draw_progress|present|x11_)\b/.test(src)
+    ) {
+      return true;
+    }
+  } catch {
+    // Ignore read errors
+  }
+  return false;
+}
+
+function detectGuiAppFromOutput(text: string): boolean {
+  if (!text) return false;
+  if (/\x1b\[[0-9;?]*[A-Za-z]/.test(text)) return true;
+  if (/[┌┐└┘╔╗╚╝═║│─█▓░]/.test(text)) return true;
+  if (/^\+[-]{3,}.*\+$/m.test(text) && /^\|.*\|$/m.test(text)) return true;
+  return false;
 }
 
 class AksumDapSession {
@@ -459,7 +695,7 @@ class AksumDapSession {
   private reason = '';
   private exitCode: number | undefined;
   private outputBuf = '';
-  private lastBreakpoints: Array<{ id: number; verified: boolean; line: number }> = [];
+  private breakpointsByFile = new Map<string, DapBreakpointInfo[]>();
   lastActivity = Date.now();
 
   constructor(tmpDir: string, sourcePath: string, exePath: string) {
@@ -468,11 +704,11 @@ class AksumDapSession {
     this.proc = spawn(AKSUM_BIN, ['dap'], {
       cwd: path.dirname(sourcePath),
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, AKSUM_STD_DIR: STD_DIR },
+      env: { ...process.env, AKSUM_STD_DIR: STD_DIR, AKSUM_WORKSPACE_ROOT: WORKSPACE_ROOT },
     });
     this.proc.stdout.on('data', (chunk: Buffer) => this.onStdout(chunk));
     this.proc.stderr.on('data', (chunk: Buffer) => {
-      if (this.outputBuf.length < 32768) {
+      if (this.outputBuf.length < 65536) {
         this.outputBuf += chunk.toString('utf8');
       }
     });
@@ -484,6 +720,14 @@ class AksumDapSession {
       this.pushEvent({ event: 'terminated', body: { exitCode: this.exitCode ?? 0 } });
     });
     void exePath;
+  }
+
+  getAllBreakpoints(): DapBreakpointInfo[] {
+    const all: DapBreakpointInfo[] = [];
+    for (const arr of this.breakpointsByFile.values()) {
+      all.push(...arr);
+    }
+    return all;
   }
 
   private pushEvent(ev: { event: string; body?: Record<string, unknown> }): void {
@@ -528,7 +772,11 @@ class AksumDapSession {
             }
           }
         } else if (msg.type === 'event' && msg.event) {
-          if (msg.event === 'stopped') {
+          if (msg.event === 'output' && typeof msg.body?.output === 'string') {
+            if (this.outputBuf.length < 65536) {
+              this.outputBuf += msg.body.output.slice(0, 65536 - this.outputBuf.length);
+            }
+          } else if (msg.event === 'stopped') {
             this.status = 'stopped';
             this.reason = String(msg.body?.reason ?? 'breakpoint');
           } else if (msg.event === 'exited') {
@@ -611,7 +859,7 @@ class AksumDapSession {
         locals: [],
         registers: [],
         output: this.outputBuf,
-        breakpoints: this.lastBreakpoints,
+        breakpoints: this.getAllBreakpoints(),
       };
     }
     try {
@@ -620,15 +868,25 @@ class AksumDapSession {
         this.sendRequest('variables', { variablesReference: 1000 }),
         this.sendRequest('variables', { variablesReference: 2000 }),
       ]);
+      const rawFrames = Array.isArray(stRes.stackFrames) ? (stRes.stackFrames as DapStackFrame[]) : [];
+      const frames = rawFrames.map((f) => ({
+        ...f,
+        source: f.source
+          ? {
+              ...f.source,
+              relPath: toWorkspaceRelPath(f.source.path) ?? toWorkspaceRelPath(this.sourcePath),
+            }
+          : undefined,
+      }));
       return {
         status: this.status,
         reason: this.reason,
         exitCode: this.exitCode,
-        frames: Array.isArray(stRes.stackFrames) ? (stRes.stackFrames as DapStackFrame[]) : [],
+        frames,
         locals: Array.isArray(locRes.variables) ? (locRes.variables as DapVariable[]) : [],
         registers: Array.isArray(regRes.variables) ? (regRes.variables as DapVariable[]) : [],
         output: this.outputBuf,
-        breakpoints: this.lastBreakpoints,
+        breakpoints: this.getAllBreakpoints(),
       };
     } catch {
       return {
@@ -639,15 +897,23 @@ class AksumDapSession {
         locals: [],
         registers: [],
         output: this.outputBuf,
-        breakpoints: this.lastBreakpoints,
+        breakpoints: this.getAllBreakpoints(),
       };
     }
   }
 
-  async boot(exePath: string, bpLines: number[], stopOnEntry: boolean): Promise<DapSessionState> {
+  async boot(
+    exePath: string,
+    bpByFile: Map<string, number[]>,
+    stopOnEntry: boolean,
+  ): Promise<DapSessionState> {
     await this.sendRequest('initialize', { adapterID: 'aksum' });
     await this.sendRequest('launch', { program: exePath, stopOnEntry });
-    await this.applyBreakpoints(bpLines);
+    for (const [absFile, lines] of bpByFile.entries()) {
+      if (lines.length > 0) {
+        await this.applyBreakpoints(absFile, lines);
+      }
+    }
     this.queuedEvents = this.queuedEvents.filter((e) => e.event !== 'stopped' && e.event !== 'terminated');
     this.status = 'running';
     await this.sendRequest('configurationDone');
@@ -655,24 +921,37 @@ class AksumDapSession {
     return this.collectState();
   }
 
-  async applyBreakpoints(bpLines: number[]): Promise<Array<{ id: number; verified: boolean; line: number }>> {
+  async applyBreakpoints(absFilePath: string, bpLines: number[]): Promise<DapBreakpointInfo[]> {
     const clean = bpLines
       .filter((n) => Number.isInteger(n) && n >= 1 && n <= 100000)
       .slice(0, 64)
       .map((line) => ({ line }));
     const res = await this.sendRequest('setBreakpoints', {
-      source: { path: this.sourcePath },
+      source: { path: absFilePath },
       breakpoints: clean,
     });
-    const list = Array.isArray(res.breakpoints)
-      ? (res.breakpoints as Array<{ id: number; verified: boolean; line: number }>)
+    const rel = toWorkspaceRelPath(absFilePath) ?? path.basename(absFilePath);
+    const list: DapBreakpointInfo[] = Array.isArray(res.breakpoints)
+      ? (res.breakpoints as Array<{ id: number; verified: boolean; line: number }>).map((b) => ({
+          ...b,
+          path: rel,
+        }))
       : [];
-    this.lastBreakpoints = list;
-    return list;
+    if (list.length === 0) {
+      this.breakpointsByFile.delete(rel);
+    } else {
+      this.breakpointsByFile.set(rel, list);
+    }
+    return this.getAllBreakpoints();
   }
 
-  async stepOrContinue(action: 'continue' | 'next' | 'stepIn' | 'stepOut'): Promise<DapSessionState> {
+  async stepOrContinue(
+    action: 'continue' | 'next' | 'stepIn' | 'stepOut' | 'pause',
+  ): Promise<DapSessionState> {
     if (this.status === 'terminated') return this.collectState();
+    if (action === 'pause' && this.status === 'stopped') {
+      return this.collectState();
+    }
     this.queuedEvents = this.queuedEvents.filter((e) => e.event !== 'stopped' && e.event !== 'terminated');
     this.status = 'running';
     await this.sendRequest(action, { threadId: 1 });
@@ -687,11 +966,18 @@ class AksumDapSession {
 
   async terminate(): Promise<void> {
     try {
-      await this.sendRequest('disconnect', {}, 800);
+      await this.sendRequest('terminate', {}, 600);
+    } catch {
+      // Ignore terminate errors if already stopped/terminated
+    }
+    try {
+      await this.sendRequest('disconnect', {}, 600);
     } catch {
       // Ignore shutdown errors
     }
-    if (!this.proc.killed) this.proc.kill('SIGTERM');
+    if (!this.proc.killed && this.proc.exitCode === null) {
+      this.proc.kill('SIGTERM');
+    }
     try {
       fs.rmSync(this.tmpDir, { recursive: true, force: true });
     } catch {
@@ -713,7 +999,7 @@ class AksumDapManager {
     }
   }
 
-  async start(absSourcePath: string, bpLines: number[], stopOnEntry: boolean) {
+  async start(absSourcePath: string, bpByFile: Map<string, number[]>, stopOnEntry: boolean) {
     this.pruneExpired();
     while (this.sessions.size >= 4) {
       const oldest = this.sessions.keys().next().value;
@@ -736,7 +1022,7 @@ class AksumDapManager {
     }
     const session = new AksumDapSession(tmpDir, absSourcePath, exePath);
     this.sessions.set(session.id, session);
-    const state = await session.boot(exePath, bpLines, stopOnEntry);
+    const state = await session.boot(exePath, bpByFile, stopOnEntry);
     return { sessionId: session.id, state };
   }
 
@@ -761,6 +1047,324 @@ class AksumDapManager {
 }
 
 const dapManager = new AksumDapManager();
+
+interface RunSession {
+  id: string;
+  relPath: string;
+  exePath: string;
+  status: 'running' | 'exited' | 'stopped' | 'error';
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  isGui: boolean;
+  stoppedByUser: boolean;
+  startedAt: number;
+  durationMs: number;
+  proc: ChildProcess | null;
+  subscribers: Set<Response>;
+  chunks: Array<{ stream: 'stdout' | 'stderr'; data: string }>;
+  timeoutHandle: NodeJS.Timeout | null;
+}
+
+class AksumRunManager {
+  private sessions = new Map<string, RunSession>();
+
+  private pruneOld(): void {
+    const cutoff = Date.now() - 120 * 1000;
+    for (const [id, sess] of this.sessions.entries()) {
+      if (sess.status !== 'running' && sess.startedAt < cutoff) {
+        this.sessions.delete(id);
+      }
+    }
+    while (this.sessions.size > 20) {
+      const oldest = this.sessions.keys().next().value;
+      if (!oldest) break;
+      const s = this.sessions.get(oldest);
+      if (s && s.status !== 'running') {
+        this.sessions.delete(oldest);
+      } else {
+        break;
+      }
+    }
+  }
+
+  private emitSse(res: Response, event: string, data: unknown): void {
+    try {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    } catch {
+      // Ignore closed stream
+    }
+  }
+
+  private appendOutput(sess: RunSession, stream: 'stdout' | 'stderr', text: string): void {
+    const maxTotal = 512 * 1024;
+    const currentLen = sess.stdout.length + sess.stderr.length;
+    const slice = currentLen < maxTotal ? text.slice(0, maxTotal - currentLen) : '';
+    if (!slice) return;
+    if (stream === 'stdout') {
+      sess.stdout += slice;
+      if (!sess.isGui && detectGuiAppFromOutput(sess.stdout)) {
+        sess.isGui = true;
+      }
+    } else {
+      sess.stderr += slice;
+    }
+    sess.chunks.push({ stream, data: slice });
+    for (const sub of sess.subscribers) {
+      this.emitSse(sub, 'chunk', { stream, data: slice, isGui: sess.isGui });
+    }
+  }
+
+  async start(
+    relPath: string,
+    absSourcePath: string,
+    target: string,
+    backend: string,
+    optLevel: string,
+  ): Promise<
+    | { ok: true; id: string; isGui: boolean; compileMs: number }
+    | { ok: false; phase: 'compile'; exitCode: number; stdout: string; stderr: string; durationMs: number; isGui: boolean }
+  > {
+    this.pruneOld();
+    let activeCount = 0;
+    for (const s of this.sessions.values()) {
+      if (s.status === 'running') activeCount++;
+    }
+    if (activeCount >= 6) {
+      return {
+        ok: false,
+        phase: 'compile',
+        exitCode: 429,
+        stdout: '',
+        stderr: 'Too many active running processes. Stop an existing process first.',
+        durationMs: 0,
+        isGui: false,
+      };
+    }
+
+    const cwd = findProjectRootForFile(absSourcePath);
+    const id = randomUUID();
+    const isGui = detectGuiAppFromSource(absSourcePath);
+    const runDir = path.join(cwd, 'target', 'run');
+    fs.mkdirSync(runDir, { recursive: true });
+    const stem = sanitizeArtifactStem(absSourcePath);
+    const isWasm = target === 'wasm32-wasi';
+    const outPath = path.join(runDir, isWasm ? `${stem}_${id.slice(0, 8)}.wasm` : `${stem}_${id.slice(0, 8)}`);
+
+    const buildArgs = ['build', absSourcePath, '-o', outPath, '--std-dir', STD_DIR, '--target', target];
+    if (!isWasm) buildArgs.push('--backend', backend);
+    buildArgs.push(optLevel);
+
+    const buildOut = await runAksumCmd(buildArgs, cwd, 12000);
+    if (buildOut.exitCode !== 0 || !fs.existsSync(outPath)) {
+      try {
+        fs.rmSync(outPath, { force: true });
+      } catch {
+        // Ignore cleanup failure
+      }
+      return {
+        ok: false,
+        phase: 'compile',
+        exitCode: buildOut.exitCode,
+        stdout: buildOut.stdout,
+        stderr: buildOut.stderr,
+        durationMs: buildOut.durationMs,
+        isGui,
+      };
+    }
+
+    const sess: RunSession = {
+      id,
+      relPath,
+      exePath: outPath,
+      status: 'running',
+      exitCode: null,
+      stdout: '',
+      stderr: '',
+      isGui,
+      stoppedByUser: false,
+      startedAt: Date.now(),
+      durationMs: 0,
+      proc: null,
+      subscribers: new Set<Response>(),
+      chunks: [],
+      timeoutHandle: null,
+    };
+    this.sessions.set(id, sess);
+
+    const spawnBin = isWasm ? process.execPath : outPath;
+    const spawnArgs = isWasm
+      ? ['--no-warnings', '--input-type=module', '-e', WASI_EXEC_SCRIPT, outPath]
+      : [];
+
+    const proc = spawn(spawnBin, spawnArgs, {
+      cwd,
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, AKSUM_STD_DIR: STD_DIR, AKSUM_WORKSPACE_ROOT: WORKSPACE_ROOT },
+    });
+    sess.proc = proc;
+
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      this.appendOutput(sess, 'stdout', chunk.toString('utf8'));
+    });
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      this.appendOutput(sess, 'stderr', chunk.toString('utf8'));
+    });
+
+    sess.timeoutHandle = setTimeout(() => {
+      if (sess.status === 'running') {
+        this.appendOutput(sess, 'stderr', '\n[Process terminated after 60s Studio run limit]\n');
+        void this.stop(id, false);
+      }
+    }, 60000);
+
+    const finalize = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (sess.status !== 'running') return;
+      if (sess.timeoutHandle) {
+        clearTimeout(sess.timeoutHandle);
+        sess.timeoutHandle = null;
+      }
+      sess.durationMs = Date.now() - sess.startedAt;
+      if (sess.stoppedByUser) {
+        sess.status = 'stopped';
+        sess.exitCode = typeof code === 'number' ? code : 143;
+      } else if (signal) {
+        sess.status = 'error';
+        sess.exitCode = 128;
+      } else {
+        sess.status = (code ?? 1) === 0 ? 'exited' : 'error';
+        sess.exitCode = code ?? 1;
+      }
+      sess.proc = null;
+      try {
+        fs.rmSync(sess.exePath, { force: true });
+      } catch {
+        // Ignore cleanup failure
+      }
+      const donePayload = {
+        ok: sess.status === 'exited' && sess.exitCode === 0,
+        exitCode: sess.exitCode,
+        status: sess.status,
+        durationMs: sess.durationMs,
+        isGui: sess.isGui,
+      };
+      for (const sub of sess.subscribers) {
+        this.emitSse(sub, 'done', donePayload);
+        try {
+          sub.end();
+        } catch {
+          // Ignore close failure
+        }
+      }
+      sess.subscribers.clear();
+    };
+
+    proc.on('error', (err) => {
+      this.appendOutput(sess, 'stderr', err.message || 'Failed to spawn process');
+      finalize(1, null);
+    });
+    proc.on('close', (code, signal) => {
+      finalize(code, signal);
+    });
+
+    return { ok: true, id, isGui, compileMs: buildOut.durationMs };
+  }
+
+  get(id: string): RunSession | undefined {
+    return this.sessions.get(id);
+  }
+
+  subscribe(id: string, res: Response): boolean {
+    const sess = this.sessions.get(id);
+    if (!sess) return false;
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    for (const ch of sess.chunks) {
+      this.emitSse(res, 'chunk', { stream: ch.stream, data: ch.data, isGui: sess.isGui });
+    }
+    if (sess.status !== 'running') {
+      this.emitSse(res, 'done', {
+        ok: sess.status === 'exited' && sess.exitCode === 0,
+        exitCode: sess.exitCode ?? 0,
+        status: sess.status,
+        durationMs: sess.durationMs,
+        isGui: sess.isGui,
+      });
+      res.end();
+      return true;
+    }
+
+    sess.subscribers.add(res);
+    res.on('close', () => {
+      sess.subscribers.delete(res);
+    });
+    return true;
+  }
+
+  async stop(id: string, markUserStop = true): Promise<RunSession | undefined> {
+    const sess = this.sessions.get(id);
+    if (!sess) return undefined;
+    if (sess.status !== 'running' || !sess.proc) return sess;
+    if (markUserStop) sess.stoppedByUser = true;
+    const pid = sess.proc.pid;
+    if (pid) {
+      try {
+        process.kill(-pid, 'SIGTERM');
+      } catch {
+        try {
+          sess.proc.kill('SIGTERM');
+        } catch {
+          // Ignore
+        }
+      }
+      await new Promise((r) => setTimeout(r, 250));
+      if (sess.status === 'running') {
+        try {
+          process.kill(-pid, 'SIGKILL');
+        } catch {
+          try {
+            sess.proc?.kill('SIGKILL');
+          } catch {
+            // Ignore
+          }
+        }
+      }
+    }
+    return sess;
+  }
+
+  shutdownAll(): void {
+    for (const [id, sess] of this.sessions.entries()) {
+      if (sess.timeoutHandle) {
+        clearTimeout(sess.timeoutHandle);
+        sess.timeoutHandle = null;
+      }
+      if (sess.status === 'running' && sess.proc?.pid) {
+        try {
+          process.kill(-sess.proc.pid, 'SIGKILL');
+        } catch {
+          try {
+            sess.proc.kill('SIGKILL');
+          } catch {
+            // Ignore
+          }
+        }
+      }
+      try {
+        fs.rmSync(sess.exePath, { force: true });
+      } catch {
+        // Ignore
+      }
+      this.sessions.delete(id);
+    }
+  }
+}
+
+const runManager = new AksumRunManager();
 
 interface SearchMatch {
   path: string;
@@ -833,16 +1437,250 @@ function splitCommandArgs(input: string): string[] {
   return args;
 }
 
+function sanitizeErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : 'Request failed';
+  return raw.split(ROOT_DIR).join('.').slice(0, 400);
+}
+
+function parseConfiguredTrustedOrigins(): { origins: Set<string>; hosts: Set<string> } {
+  const origins = new Set<string>();
+  const hosts = new Set<string>();
+
+  const addOriginCandidate = (raw: string) => {
+    const val = raw.trim();
+    if (!val || val === '*' || val.includes('*')) return;
+    if (/^https?:\/\//i.test(val)) {
+      try {
+        const u = new URL(val);
+        if ((u.protocol === 'http:' || u.protocol === 'https:') && !u.username && !u.password) {
+          origins.add(u.origin.toLowerCase());
+          hosts.add(u.host.toLowerCase());
+          const m = /^https:\/\/ais-(dev|pre)-([a-z0-9.-]+)$/i.exec(u.origin);
+          if (m) {
+            const sibling = `https://ais-${m[1].toLowerCase() === 'dev' ? 'pre' : 'dev'}-${m[2]}`;
+            origins.add(sibling.toLowerCase());
+            hosts.add(`ais-${m[1].toLowerCase() === 'dev' ? 'pre' : 'dev'}-${m[2]}`.toLowerCase());
+          }
+        }
+      } catch {
+        // Ignore malformed URL
+      }
+      return;
+    }
+    if (/^[a-z0-9.-]+(:\d{1,5})?$/i.test(val)) {
+      hosts.add(val.toLowerCase());
+    }
+  };
+
+  for (const envUrl of [process.env.APP_URL || '', process.env.VITE_APP_URL || '']) {
+    if (envUrl.trim()) addOriginCandidate(envUrl);
+  }
+
+  for (const entry of (process.env.NG_ALLOWED_HOSTS || '').split(',')) {
+    addOriginCandidate(entry);
+  }
+
+  for (const entry of (process.env.AKSUM_TRUSTED_ORIGINS || '').split(',')) {
+    addOriginCandidate(entry);
+  }
+
+  return { origins, hosts };
+}
+
+function extractForwardedHosts(req: Request): string[] {
+  const candidates: string[] = [];
+  const xfHost = req.header('x-forwarded-host');
+  if (xfHost) {
+    for (const part of xfHost.split(',')) {
+      const h = part.trim().toLowerCase();
+      if (h && /^[a-z0-9.-]+(:\d{1,5})?$/.test(h)) {
+        candidates.push(h);
+      }
+    }
+  }
+  const forwarded = req.header('forwarded');
+  if (forwarded) {
+    for (const seg of forwarded.split(',')) {
+      const m = /(?:^|;)\s*host="?([^";\s]+)"?/i.exec(seg);
+      if (m && /^[a-z0-9.-]+(:\d{1,5})?$/i.test(m[1])) {
+        candidates.push(m[1].toLowerCase());
+      }
+    }
+  }
+  const directHost = (req.header('host') || '').trim().toLowerCase();
+  if (directHost && /^[a-z0-9.-]+(:\d{1,5})?$/.test(directHost)) {
+    candidates.push(directHost);
+  }
+  return candidates;
+}
+
+function isOriginTrusted(rawOrigin: string, req: Request): { valid: boolean; trusted: boolean; normalizedOrigin: string } {
+  const trimmed = rawOrigin.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null' || trimmed.includes('*')) {
+    return { valid: false, trusted: false, normalizedOrigin: '' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, trusted: false, normalizedOrigin: '' };
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+    return { valid: false, trusted: false, normalizedOrigin: '' };
+  }
+
+  const normalizedOrigin = parsed.origin.toLowerCase();
+  const originHost = parsed.host.toLowerCase();
+  const originHostname = parsed.hostname.toLowerCase();
+  const originProto = parsed.protocol.slice(0, -1).toLowerCase();
+
+  const configured = parseConfiguredTrustedOrigins();
+  if (configured.origins.has(normalizedOrigin) || configured.hosts.has(originHost)) {
+    return { valid: true, trusted: true, normalizedOrigin };
+  }
+
+  const reqHosts = extractForwardedHosts(req);
+  const hostMatched =
+    reqHosts.includes(originHost) ||
+    reqHosts.some((h) => h.split(':')[0] === originHostname && (parsed.port === '' || h === originHost));
+  if (!hostMatched) {
+    return { valid: true, trusted: false, normalizedOrigin };
+  }
+
+  const xfProto = (req.header('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+  if (xfProto === 'https' && originProto === 'http') {
+    return { valid: true, trusted: false, normalizedOrigin };
+  }
+
+  return { valid: true, trusted: true, normalizedOrigin };
+}
+
+function issueCsrfToken(): string {
+  const nonce = randomBytes(16).toString('hex');
+  const sig = createHmac('sha256', CSRF_SECRET).update(nonce).digest('hex');
+  return `${nonce}.${sig}`;
+}
+
+function verifyCsrfToken(token: string): boolean {
+  const parts = token.trim().split('.');
+  if (parts.length !== 2) return false;
+  const [nonce, sig] = parts;
+  if (!/^[a-f0-9]{32}$/.test(nonce) || !/^[a-f0-9]{64}$/.test(sig)) return false;
+  const expected = createHmac('sha256', CSRF_SECRET).update(nonce).digest('hex');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  return sigBuf.length === expBuf.length && timingSafeEqual(sigBuf, expBuf);
+}
+
+function apiSecurityGuard(req: Request, res: Response, next: NextFunction): void {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'same-origin');
+
+  const origin = req.header('origin');
+  const originCheck = origin ? isOriginTrusted(origin, req) : null;
+
+  if (originCheck && originCheck.valid && originCheck.trusted) {
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Origin', originCheck.normalizedOrigin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
+
+  if (req.method === 'OPTIONS') {
+    if (origin && (!originCheck || !originCheck.valid || !originCheck.trusted)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin preflight rejected', code: 'CROSS_ORIGIN_REJECTED' });
+      return;
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-AKSUM-Studio, X-AKSUM-CSRF');
+    res.status(204).end();
+    return;
+  }
+
+  const isMutating = req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE' || req.method === 'PATCH';
+  if (!isMutating) {
+    next();
+    return;
+  }
+
+  const fetchSite = (req.header('sec-fetch-site') || '').trim().toLowerCase();
+  if (fetchSite === 'cross-site') {
+    res.status(403).json({ ok: false, error: 'Cross-site mutation rejected', code: 'CROSS_SITE_REJECTED' });
+    return;
+  }
+
+  const fetchMode = (req.header('sec-fetch-mode') || '').trim().toLowerCase();
+  if (fetchMode === 'no-cors' || fetchMode === 'navigate') {
+    res.status(403).json({ ok: false, error: 'Cross-origin simple mutation rejected', code: 'CSRF_MODE_REJECTED' });
+    return;
+  }
+
+  if (origin) {
+    if (!originCheck || !originCheck.valid) {
+      res.status(403).json({ ok: false, error: 'Invalid Origin header', code: 'INVALID_ORIGIN' });
+      return;
+    }
+    if (!originCheck.trusted) {
+      res.status(403).json({ ok: false, error: 'Cross-origin mutation rejected', code: 'CROSS_ORIGIN_REJECTED' });
+      return;
+    }
+  } else {
+    const referer = req.header('referer');
+    if (referer) {
+      let refOrigin = '';
+      try {
+        refOrigin = new URL(referer).origin;
+      } catch {
+        res.status(403).json({ ok: false, error: 'Invalid Referer header', code: 'INVALID_ORIGIN' });
+        return;
+      }
+      const refCheck = isOriginTrusted(refOrigin, req);
+      if (!refCheck.valid || !refCheck.trusted) {
+        res.status(403).json({ ok: false, error: 'Cross-origin mutation rejected', code: 'CROSS_ORIGIN_REJECTED' });
+        return;
+      }
+    }
+  }
+
+  const csrfHeader = req.header('x-aksum-csrf');
+  const isStudioClient = req.header('x-aksum-studio') === '1';
+  const hasCookie = Boolean(req.header('cookie'));
+  if (csrfHeader !== undefined || isStudioClient || (hasCookie && Boolean(origin))) {
+    if (!csrfHeader || !verifyCsrfToken(csrfHeader)) {
+      res.status(403).json({ ok: false, error: 'Invalid or missing CSRF token', code: 'CSRF_INVALID' });
+      return;
+    }
+  }
+
+  if (STUDIO_TOKEN) {
+    const auth = req.header('authorization') || '';
+    const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    const bBuf = Buffer.from(bearer, 'utf8');
+    const tBuf = Buffer.from(STUDIO_TOKEN, 'utf8');
+    if (!bearer || bBuf.length !== tBuf.length || !timingSafeEqual(bBuf, tBuf)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized Studio API token', code: 'UNAUTHORIZED' });
+      return;
+    }
+  }
+
+  next();
+}
+
 async function startServer() {
   ensureStarterWorkspace();
   const app = express();
+  app.set('trust proxy', true);
   app.use(express.json({ limit: '1mb' }));
+  app.use('/api', apiSecurityGuard);
 
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
+      version: STUDIO_VERSION,
       compilerAvailable: fs.existsSync(AKSUM_BIN),
-      workspaceRoot: WORKSPACE_ROOT,
+      workspaceRoot: '.studio_workspace',
+      authRequired: Boolean(STUDIO_TOKEN),
+      csrfToken: issueCsrfToken(),
     });
   });
 
@@ -852,7 +1690,7 @@ async function startServer() {
       const tree = buildTree(WORKSPACE_ROOT);
       res.json({ ok: true, tree });
     } catch (err: unknown) {
-      res.status(500).json({ ok: false, error: (err as Error).message });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
@@ -867,7 +1705,7 @@ async function startServer() {
       const content = fs.readFileSync(abs, 'utf8');
       res.json({ ok: true, path: rel, content });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
@@ -883,7 +1721,7 @@ async function startServer() {
       fs.writeFileSync(abs, content, 'utf8');
       res.json({ ok: true, path: rel });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
@@ -900,7 +1738,7 @@ async function startServer() {
       }
       res.json({ ok: true });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
@@ -921,7 +1759,7 @@ async function startServer() {
       const out = await runAksumCmd(args, cwd);
       res.json({ ok: out.exitCode === 0, ...out });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
@@ -945,7 +1783,8 @@ async function startServer() {
       };
       const abs = resolveConfinedPath(rel ?? '');
       const cwd = findProjectRootForFile(abs);
-      const outBin = path.join(tmpDir, emitLlvm ? 'out.ll' : 'out_bin');
+      const isWasm = target === 'wasm32-wasi' || target === 'wasm32';
+      const outBin = path.join(tmpDir, emitLlvm ? 'out.ll' : isWasm ? 'out.wasm' : 'out_bin');
       const args = ['build', abs, '-o', outBin, '--std-dir', STD_DIR, '--target', target, '--backend', backend, optLevel];
       if (emitIr) args.push('--emit-ir');
       if (emitLlvm) args.push('--emit-llvm');
@@ -956,23 +1795,40 @@ async function startServer() {
         llvmText = fs.readFileSync(outBin, 'utf8');
       }
       let elfHeader = '';
+      let artifactInfo = '';
       if (!emitLlvm && out.exitCode === 0 && fs.existsSync(outBin)) {
-        try {
-          const re = await execFileAsync('readelf', ['-h', outBin], { timeout: 3000 });
-          elfHeader = re.stdout;
-        } catch {
-          elfHeader = '';
+        if (isWasm) {
+          try {
+            const buf = fs.readFileSync(outBin);
+            const hasMagic =
+              buf.length >= 8 && buf[0] === 0x00 && buf[1] === 0x61 && buf[2] === 0x73 && buf[3] === 0x6d;
+            const wasmVer = buf.length >= 8 ? buf.readUInt32LE(4) : 0;
+            artifactInfo = hasMagic
+              ? `WebAssembly Binary Module (.wasm)\nTarget: ${target}\nSize: ${buf.length} bytes\nMagic: 00 61 73 6d (\\0asm)\nVersion: ${wasmVer}`
+              : `Binary output (${buf.length} bytes)`;
+          } catch {
+            artifactInfo = '';
+          }
+        } else {
+          try {
+            const re = await execFileAsync('readelf', ['-h', outBin], { timeout: 3000 });
+            elfHeader = re.stdout;
+            artifactInfo = re.stdout;
+          } catch {
+            elfHeader = '';
+          }
         }
       }
-      res.json({ ok: out.exitCode === 0, ...out, llvmText, elfHeader });
+      res.json({ ok: out.exitCode === 0, ...out, llvmText, elfHeader, artifactInfo });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
   app.post('/api/run', async (req, res) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aksum_web_run_'));
     try {
       const {
         path: rel,
@@ -986,6 +1842,48 @@ async function startServer() {
         optLevel?: string;
       };
       const abs = resolveConfinedPath(rel ?? '');
+      const cwd = findProjectRootForFile(abs);
+      if (target === 'wasm32-wasi') {
+        const wasmOut = path.join(tmpDir, 'prog.wasm');
+        const buildOut = await runAksumCmd(
+          ['build', abs, '-o', wasmOut, '--std-dir', STD_DIR, '--target', 'wasm32-wasi', optLevel],
+          cwd,
+          10000,
+        );
+        if (buildOut.exitCode !== 0 || !fs.existsSync(wasmOut)) {
+          res.json({ ok: false, ...buildOut });
+          return;
+        }
+        const t0 = Date.now();
+        try {
+          const { stdout, stderr } = await execFileAsync(
+            process.execPath,
+            ['--no-warnings', '--input-type=module', '-e', WASI_EXEC_SCRIPT, wasmOut],
+            { cwd, timeout: 8000, maxBuffer: 512 * 1024 },
+          );
+          res.json({ ok: true, exitCode: 0, stdout, stderr, durationMs: Date.now() - t0 });
+        } catch (err: unknown) {
+          const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+          res.json({
+            ok: false,
+            exitCode: typeof e.code === 'number' ? e.code : 1,
+            stdout: e.stdout ?? '',
+            stderr: e.stderr || e.message || 'WASI execution failed',
+            durationMs: Date.now() - t0,
+          });
+        }
+        return;
+      }
+      if (target === 'wasm32') {
+        res.status(400).json({
+          ok: false,
+          exitCode: 1,
+          stdout: '',
+          stderr:
+            "Standalone 'wasm32' builds zero-import WebAssembly library modules (verify via Build or choose 'wasm32-wasi' to run via Node WASI).",
+        });
+        return;
+      }
       if (target !== 'x86_64-linux-gnu' && target !== 'x86_64-linux') {
         res.status(400).json({
           ok: false,
@@ -995,24 +1893,165 @@ async function startServer() {
         });
         return;
       }
-      const cwd = findProjectRootForFile(abs);
       const args = ['run', abs, '--std-dir', STD_DIR, '--target', target, '--backend', backend, optLevel];
       const out = await runAksumCmd(args, cwd, 8000);
       res.json({ ok: out.exitCode === 0, ...out });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  app.post('/api/project/new', async (req, res) => {
+    try {
+      const { name, template = 'cli' } = req.body as { name?: string; template?: string };
+      if (!name || !/^[a-zA-Z0-9_-]{1,64}$/.test(name)) {
+        res.status(400).json({ ok: false, error: 'Project name must match [a-zA-Z0-9_-]{1,64}' });
+        return;
+      }
+      if (!VALID_PROJECT_TEMPLATES.has(template)) {
+        res.status(400).json({
+          ok: false,
+          error: `Unknown template '${template}' (supported: cli, lib, net, gui, sys, shared)`,
+        });
+        return;
+      }
+      const targetDir = resolveConfinedPath(name);
+      if (fs.existsSync(targetDir)) {
+        res.status(409).json({ ok: false, error: `Project '${name}' already exists in workspace` });
+        return;
+      }
+      const out = await runAksumCmd(['new', name, '--template', template], WORKSPACE_ROOT, 10000);
+      const entryPath = fs.existsSync(path.join(targetDir, 'src/main.ኣክ'))
+        ? `${name}/src/main.ኣክ`
+        : `${name}/src/main.ak`;
+      res.json({
+        ok: out.exitCode === 0,
+        projectDir: name,
+        template,
+        entryPath,
+        ...out,
+      });
+    } catch (err: unknown) {
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  app.get('/api/tests', (_req, res) => {
+    try {
+      ensureStarterWorkspace();
+      const tests = discoverWorkspaceTests();
+      res.json({ ok: true, tests });
+    } catch (err: unknown) {
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
   app.post('/api/test', async (req, res) => {
     try {
-      const { path: rel } = req.body as { path?: string };
-      const abs = resolveConfinedPath(rel ?? '');
+      const { path: rel, testFile } = req.body as { path?: string; testFile?: string };
+      if (testFile) {
+        const absTest = resolveConfinedPath(testFile);
+        if (!fs.existsSync(absTest) || !fs.statSync(absTest).isFile()) {
+          res.status(404).json({ ok: false, error: 'Test file not found' });
+          return;
+        }
+        const cwd = findProjectRootForFile(absTest);
+        const out = await runAksumCmd(['run', absTest, '--std-dir', STD_DIR], cwd, 10000);
+        res.json({ ok: out.exitCode === 0, testFile, ...out });
+        return;
+      }
+      const abs = rel ? resolveConfinedPath(rel) : WORKSPACE_ROOT;
       const cwd = findProjectRootForFile(abs);
       const out = await runAksumCmd(['test', '--std-dir', STD_DIR], cwd, 10000);
       res.json({ ok: out.exitCode === 0, ...out });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  app.get('/api/git/status', async (_req, res) => {
+    try {
+      if (!fs.existsSync(path.join(WORKSPACE_ROOT, '.git'))) {
+        res.json({ ok: true, initialized: false, branch: '', files: [] });
+        return;
+      }
+      const [stRes, brRes] = await Promise.all([
+        runWorkspaceGit(['status', '--porcelain=v1', '-uall']),
+        runWorkspaceGit(['rev-parse', '--abbrev-ref', 'HEAD']),
+      ]);
+      const branch = brRes.ok && brRes.stdout.trim() ? brRes.stdout.trim() : 'main';
+      const files = stRes.ok ? parseGitStatusPorcelain(stRes.stdout) : [];
+      res.json({ ok: true, initialized: true, branch, files });
+    } catch (err: unknown) {
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  app.post('/api/git/init', async (_req, res) => {
+    try {
+      let initOut = { ok: true, stdout: 'Already initialized', stderr: '' };
+      if (!fs.existsSync(path.join(WORKSPACE_ROOT, '.git'))) {
+        initOut = await runWorkspaceGit(['init', '-b', 'main']);
+        if (!initOut.ok) {
+          initOut = await runWorkspaceGit(['init']);
+        }
+      }
+      if (!initOut.ok) {
+        res.status(500).json({ ok: false, error: initOut.stderr || 'Failed to initialize git repository' });
+        return;
+      }
+      const [stRes, brRes] = await Promise.all([
+        runWorkspaceGit(['status', '--porcelain=v1', '-uall']),
+        runWorkspaceGit(['rev-parse', '--abbrev-ref', 'HEAD']),
+      ]);
+      const branch = brRes.ok && brRes.stdout.trim() ? brRes.stdout.trim() : 'main';
+      const files = stRes.ok ? parseGitStatusPorcelain(stRes.stdout) : [];
+      res.json({ ok: true, initialized: true, branch, files, stdout: initOut.stdout });
+    } catch (err: unknown) {
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(err) });
+    }
+  });
+
+  app.get('/api/git/diff', async (req, res) => {
+    try {
+      if (!fs.existsSync(path.join(WORKSPACE_ROOT, '.git'))) {
+        res.status(400).json({ ok: false, error: 'Git repository is not initialized in workspace' });
+        return;
+      }
+      const file = String(req.query.file ?? '');
+      const args = ['diff'];
+      let relWs = '';
+      if (file) {
+        const abs = resolveConfinedPath(file);
+        relWs = path.relative(WORKSPACE_ROOT, abs);
+        args.push('--', relWs);
+      }
+      const diffRes = await runWorkspaceGit(args);
+      let diffText = diffRes.stdout;
+      if (!diffText && relWs) {
+        const cached = await runWorkspaceGit(['diff', '--cached', '--', relWs]);
+        if (cached.stdout) {
+          diffText = cached.stdout;
+        } else {
+          const abs = resolveConfinedPath(file);
+          if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+            const st = await runWorkspaceGit(['status', '--porcelain=v1', '--', relWs]);
+            if (st.stdout.startsWith('??')) {
+              const raw = fs.readFileSync(abs, 'utf8').slice(0, 16384);
+              const plusLines = raw
+                .split('\n')
+                .map((l) => `+${l}`)
+                .join('\n');
+              diffText = `--- /dev/null\n+++ b/${relWs}\n@@ -0,0 +1,${raw.split('\n').length} @@\n${plusLines}`;
+            }
+          }
+        }
+      }
+      res.json({ ok: true, file: relWs || file, diff: diffText || '(No uncommitted changes)' });
+    } catch (err: unknown) {
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
@@ -1024,7 +2063,7 @@ async function startServer() {
       const out = await runAksumCmd(args, path.dirname(abs));
       res.json({ ok: out.exitCode === 0, formatted: out.stdout, ...out });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
@@ -1036,7 +2075,7 @@ async function startServer() {
       const out = await runAksumCmd(['lint', abs], cwd);
       res.json({ ok: out.exitCode === 0, ...out });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
@@ -1060,7 +2099,7 @@ async function startServer() {
         graphText: graphOut.stdout || graphOut.stderr,
       });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
@@ -1079,7 +2118,7 @@ async function startServer() {
         res.status(400).json({ ok: false, error: 'action and text are required' });
         return;
       }
-      const abs = rel ? resolveConfinedPath(rel) : path.join(WORKSPACE_ROOT, 'scratch.ak');
+      const abs = rel ? resolveConfinedPath(rel) : path.join(WORKSPACE_ROOT, 'scratch.ኣክ');
       const result = await lspBridge.syncAndQuery({
         uri: `file://${abs}`,
         text,
@@ -1091,7 +2130,7 @@ async function startServer() {
       });
       res.json({ ok: true, ...result });
     } catch (err: unknown) {
-      res.status(500).json({ ok: false, error: (err as Error).message });
+      res.status(500).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
@@ -1101,7 +2140,7 @@ async function startServer() {
       const results = searchWorkspace(q, 150);
       res.json({ ok: true, results });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
@@ -1156,7 +2195,7 @@ async function startServer() {
       const out = await runAksumCmd(args, cwd, 10000);
       res.json({ ok: out.exitCode === 0, ...out });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
@@ -1174,7 +2213,7 @@ async function startServer() {
       const started = await dapManager.start(abs, cleanBps, Boolean(stopOnEntry));
       res.json({ ok: true, ...started });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
@@ -1224,7 +2263,7 @@ async function startServer() {
       }
       res.status(400).json({ ok: false, error: `Unsupported debug action '${action}'` });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 
@@ -1298,18 +2337,37 @@ async function startServer() {
           return;
         }
         const safeArgs = [sub];
+        const allowedStandaloneFlags = new Set(['-O0', '-O1', '-O2', '-O3', '-Os', '-Oz', '--emit-ir', '--emit-llvm', '--strict', '--json', '-c', '--emit-obj', '--help', '-h']);
+        const allowedTargets = new Set(['x86_64-linux-gnu', 'x86_64-linux', 'aarch64-linux-gnu', 'aarch64-linux', 'wasm32-wasi', 'wasm32']);
+        const allowedBackends = new Set(['native', 'llvm']);
+        const allowedPkgSub = new Set(['list', 'graph', 'install', 'audit', '--help']);
+
         for (let i = 2; i < tokens.length; i++) {
           const arg = tokens[i];
-          if (arg === '--std-dir' || arg === '-o') {
+          if (arg === '--target' || arg === '--backend') {
+            const nextVal = tokens[i + 1];
+            if (!nextVal) throw new Error(`Flag '${arg}' requires a value`);
+            if (arg === '--target' && !allowedTargets.has(nextVal)) {
+              throw new Error(`Unsupported target '${nextVal}'`);
+            }
+            if (arg === '--backend' && !allowedBackends.has(nextVal)) {
+              throw new Error(`Unsupported backend '${nextVal}'`);
+            }
+            safeArgs.push(arg, nextVal);
             i++;
             continue;
           }
           if (arg.startsWith('-')) {
+            if (!allowedStandaloneFlags.has(arg)) {
+              throw new Error(`Flag '${arg}' is not permitted in Studio terminal`);
+            }
             safeArgs.push(arg);
           } else if (sub !== 'pkg') {
             safeArgs.push(confineTerminalPath(arg));
           } else {
-            if (!/^[a-zA-Z0-9._-]+$/.test(arg)) throw new Error(`Invalid package argument '${arg}'`);
+            if (!allowedPkgSub.has(arg)) {
+              throw new Error(`Package subcommand '${arg}' is not permitted in Studio terminal`);
+            }
             safeArgs.push(arg);
           }
         }
@@ -1325,7 +2383,7 @@ async function startServer() {
         error: `Command '${bin}' not permitted. Run 'help' to see supported toolchain commands.`,
       });
     } catch (err: unknown) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
+      res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
     }
   });
 

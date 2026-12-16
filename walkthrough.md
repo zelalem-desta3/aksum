@@ -1,72 +1,101 @@
 # Security Summary
 
-**Reviewed Files**: 12
-**Issues Resolved**: 6
+**Reviewed Files**: 14
+**Issues Resolved**: 8
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
 |---|---|---|---|---|---|---|
-| ELF64 & Archive Bounds | `c-compiler/src/elf_obj.c` | 420 | Section header, string table, symbol table, relocation, and static archive member offsets/counts could wrap 64-bit bounds on crafted inputs. | High | Fixed | Added `elf_mul_ok`/`elf_range_ok`, NUL-termination checks with `memchr`, and strict caps (`AK_MAX_ELF_FILE_SIZE`, `AK_MAX_ELF_SECTIONS`, `AK_MAX_ELF_SYMS`, `AK_MAX_ELF_RELAS`, `AK_MAX_AR_MEMBERS`). |
-| Linker Relocation Bounds | `c-compiler/src/linker.c` | 706 | Relocations could reference an out-of-range symbol index or patch past a section buffer boundary. | High | Fixed | Validated `r->sym_index < o->sym_count` and `r->offset + patch_width <= s->size` before reading symbols or writing patches. |
-| Package Archive Extraction & Symlink Escape | `c-compiler/src/pkg.c` | 346 | Malicious `.akpkg` archives or symlinked destination parents under `.aksum/pkgs/` could extract oversized payloads or write outside the project directory. | High | Fixed | Enforced file count (`4096`), single-file (`64 MiB`), and total extract (`256 MiB`) limits, restricted tar types to regular files/directories, rejected traversal segments, and checked `lstat` on parent paths via `pkg_ensure_safe_dest_path` before removal/extraction. |
-| Package Trust & Signature Verification | `c-compiler/src/pkg.c` | 732 | Archive dependencies needed cryptographic verification against trusted publisher keys and key revocation. | High | Fixed | Enforced signature verification by default (`--allow-unsigned` opt-in required for unsigned archives), verified Ed25519/HMAC-SHA256 signatures in `verify_pkg_archive_sig`, and enforced `trusted.db` revocation checks. |
-| Debug Adapter ELF Parsing | `c-compiler/src/dap.c` | 286 | `dap_load_elf` performed unguarded `shoff + shnum * shentsize` addition, cast raw buffer pointers directly, and read `.shstrtab`/`.strtab` strings without checking NUL termination. | Medium | Fixed | Added 64 MiB file cap, overflow-safe range checks, `shentsize`/`sh_entsize` minimum checks, aligned `memcpy` reads, `.aksum_dbg` record limits, and `memchr` NUL-termination verification. |
-| Runtime & Toolchain Hygiene | `c-compiler/src/lsp.c` | 27 | Fixed document arrays, nested JSON keys, and unescaped strings risked state drops or malformed JSON-RPC replies. | Medium | Fixed | Replaced fixed doc limits with dynamic storage, tracked top-level JSON fields separately from text contents, and escaped all emitted URIs/symbols with `json_escape_str`. |
+| Unbounded File Reads on Directories & Special Files | `c-compiler/runtime/runtime.c` | 506 | `aksum_rt_file_read` used `fseek`/`ftell` without verifying that the descriptor was a regular file or bounding size. | High | Fixed | Replaced with `fstat` checking `S_ISREG(st.st_mode)` and bounding reads to 256 MiB. |
+| Standalone x86-64 File Read Lacked File-Type & Size Guard | `c-compiler/src/rt_x86_64.c` | 2157 | `lbl_file_read` sought directly with `lseek(fd, 0, SEEK_END)` without verifying a regular file or upper bound. | High | Fixed | Added Linux `sys_fstat` check enforcing `S_ISREG` (`0x8000`) and `0 <= st_size <= 64 MiB`. |
+| Compiler Tooling File Loaders Missing `S_ISREG` / Bounds | `c-compiler/src/elf_obj.c`, `linker.c`, `dap.c`, `pkg.c`, `lsp.c` | 631 / 758 / 282 / 197 / 167 | Binary/script readers relied on seek-to-end size without rejecting directories/FIFOs or oversized reads. | Medium | Fixed | Enforced `fstat` regular-file verification and strict upper bounds across object, linker, DAP, package, and LSP loaders. |
+| HTTP Response Header Injection & Unclamped Status | `lib/std/net.ak` | 1162 | `http_response` interpolated `status_text` and `content_type` directly and allowed out-of-range status codes. | High | Fixed | Added `_http_sanitize_header_val` to strip control/CR/LF bytes and clamped status codes to `100..599`. |
+| Malformed HTTP Request Line & Unbounded Socket Recv | `lib/std/net.ak` | 1130 | `http_parse_request` accepted control characters in request lines/targets; `net_recv`/`net_tls_recv` lacked allocation caps. | High | Fixed | Added `_http_has_ctl` rejection for request lines/targets and capped `net_recv`/`net_tls_recv` at 64 MiB. |
+| Cross-Origin Studio Mutations & Missing Optional Auth | `server.ts` | 980 | Studio mutating endpoints lacked origin/fetch-site enforcement, bearer auth option, and full error-path sanitization. | High | Fixed | Added `apiSecurityGuard` (`Sec-Fetch-Site` + `Origin` checks, timing-safe `AKSUM_STUDIO_TOKEN`, security headers) and `sanitizeErrorMessage`. |
+| Broken Symlink Escape & Unthrottled Compiler Spawns | `server.ts` | 160 | `resolveConfinedPath` relied only on `existsSync`, and concurrent compiler endpoints lacked spawn limits. | Medium | Fixed | Switched to `lstatSync`-aware `pathOrLstatExists` symlink walk and enforced `MAX_CONCURRENT_CMDS = 6`. |
+| Prototype-Key & Symlink Checks in Package Registry | `tools/pkg_registry/server.ts` | 93 | Package index and directory lookup did not guard reserved JS property names or symlinked package directories. | Medium | Fixed | Rejected `__proto__`, `constructor`, and `prototype` keys, added `lstatSync` symlink rejection, and tightened base64 payload checks. |
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
 |---|---|---|
-| Package Manifest & Lockfile Integrity | `c-compiler/src/pkg.c` | Verifies SHA-256 digests against `aksum.toml` and `aksum.lock` before extraction (`install_from_source`) and rejects conflicting digests or revoked signer keys. |
-| Language Server Input & Framing | `c-compiler/src/lsp.c` | Bounds `Content-Length` (`<= 16 MiB`), limits workspace scan depth (`<= 5`) and file size (`<= 4 MiB`), and cleans up closed buffers on `textDocument/didClose`. |
-| Debug Adapter Process Control | `c-compiler/src/dap.c` | Caps framed requests (`<= 8 MiB`), escapes JSON output strings with `dap_json_escape`, and terminates child processes on `terminate`/`disconnect`. |
-| Dependency Audit | `bun.lock` | `bun audit` checked 160 JavaScript/TypeScript packages with 0 known vulnerabilities. |
-
-## PoC Verification
-
-### Crafted Oversized Package Archive Bomb & Symlink Parent Escape
-
-#### Summary
-| Field | Value |
-|---|---|
-| Issue Type | Unsafe Archive Extraction & Symlink Path Escape |
-| Impact | High |
-| Affected File | `c-compiler/src/pkg.c:395`, `c-compiler/src/pkg.c:787` |
-| Test Scenario | Installing a ustar `.akpkg` header declaring a 128 MiB payload (`01000000000` octal) or installing into `.aksum/pkgs` replaced by a symlink pointing outside the project |
-
-#### How It Was Fixed
-`extract_ustar_safe` rejects any entry claiming more than `PKG_MAX_SINGLE_FILE_BYTES` (64 MiB) or pushing total uncompressed output past `PKG_MAX_TOTAL_EXTRACT_BYTES` (256 MiB) before allocating or writing, and `install_from_source` calls `pkg_ensure_safe_dest_path(".", dst_dir, false)` prior to `project_rm_rf(dst_dir)`.
-
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | `aksum pkg add bomb.akpkg` enters `cmd_pkg_add` (`c-compiler/src/pkg.c:800`) and invokes `install_from_source` (`c-compiler/src/pkg.c:688`). | Input enters package installer |
-| 2 | Without a valid trusted signature (`allow_unsigned == false`), `verify_pkg_archive_sig` rejects untrusted archives at `c-compiler/src/pkg.c:737`. When extracting, `extract_ustar_safe` checks `fsize > PKG_MAX_SINGLE_FILE_BYTES` at `c-compiler/src/pkg.c:395`. | Blocked before payload extraction |
-| 3 | On symlinked `.aksum/pkgs`, `pkg_ensure_safe_dest_path(".", dst_dir, false)` detects `S_ISLNK` via `lstat` at `c-compiler/src/pkg.c:159` and `c-compiler/src/pkg.c:787` before `project_rm_rf`. | **Handled Safely** |
-
-#### Conclusion
-**Fix Verified** — Oversized archive entries, unsigned untrusted archives, and symlinked destination paths are rejected before touching project files (`test_v21_cache_and_pkg_hardening` and `test_v22_ed25519_pkg_security_and_lockfile`).
+| Studio Terminal Allowlist | `server.ts` | Permits only bounded read/toolchain commands (`help`, `pwd`, `ls`, `cat`, `aksum`), validates `--target`/`--backend`, forbids `-o`/`--std-dir`, and confines file arguments inside `.studio_workspace`. |
+| Package Signature & Hash Trust | `c-compiler/src/pkg.c` | Enforces SHA-256 checksums, Ed25519 signature verification, revoked/trusted key ring checks, and TOFU publisher continuity in `tools/pkg_registry/server.ts`. |
+| WebAssembly Memory & Bounds | `c-compiler/src/codegen_wasm.c` | Emits bounded linear-memory modules (`wasm32` and `wasm32-wasi`) validated by `tests/wasm_e2e.test.mjs` and `WebAssembly.validate`. |
+| Backtrace Frame Bound | `c-compiler/runtime/runtime.c` | Halts stack unwinding if frame pointer deltas exceed `0x1000000u` or drop monotonically, preventing out-of-bounds reads during crash diagnostics. |
 
 ---
 
-### Crafted ELF64 Object with Wrapping Section Table & Out-of-Bounds Relocation
+## PoC Verification
+
+### 1. HTTP CRLF / Control Character Injection & Allocation Bounds (`lib/std/net.ak`)
 
 #### Summary
 | Field | Value |
 |---|---|
-| Issue Type | Integer Wrap & Out-of-Bounds Read/Write in ELF64 Loader/Linker |
+| Issue Type | HTTP Response Header Splitting & Malformed Request Line Acceptance |
 | Impact | High |
-| Affected File | `c-compiler/src/elf_obj.c:427`, `c-compiler/src/linker.c:706`, `c-compiler/src/dap.c:286` |
-| Test Scenario | Malformed `ET_REL` object with wrapping `sh_offset + sh_size` (`UINT64_MAX - 8 + 32`), truncated `.a` archive claiming `99999999` bytes, or relocation referencing out-of-bounds symbol/offset |
+| Affected File | `lib/std/net.ak:1162` |
+| Test Scenario | `http_response(200, "OK\r\nX-Evil: 1", "text/plain\nSet-Cookie: bad", "hello")`, `http_response(9999, ...)`, `http_parse_request("GET /bad\x07path HTTP/1.1\r\n\r\n")`, and `net_recv(-1, 2147483647)` |
 
 #### How It Was Fixed
-Overflow-safe arithmetic (`elf_mul_ok`, `elf_range_ok`) validates header, string table, section, and archive ranges before reading; `aksum_link` validates every relocation's symbol index and byte patch range; and `dap_load_elf` mirrors these overflow and `memchr` NUL-termination checks.
+Added `_http_sanitize_header_val` to strip all bytes `< 32` or `127` from HTTP status text and `Content-Type`, clamped status codes outside `100..599` to `500`, rejected control characters in `http_parse_request`, and capped socket receive buffers at 64 MiB.
 
 #### Step-by-Step Trace
 | Step | What Happens in the Code | Outcome |
 |---|---|---|
-| 1 | Crafted ELF bytes arrive at `elf_obj_read_rel_buf` (`c-compiler/src/elf_obj.c:397`) or `dap_load_elf` (`c-compiler/src/dap.c:265`). | Parser inspects headers |
-| 2 | `elf_range_ok` (`c-compiler/src/elf_obj.c:428`, `c-compiler/src/elf_obj.c:473`) catches `sh_offset > total_len` and `sh_size > total_len - sh_offset` without integer wrap. | Out-of-bounds object rejected |
-| 3 | During linking, `aksum_link` checks `r->sym_index >= o->sym_count` and `r->offset > s->size || patch_width > s->size - r->offset` (`c-compiler/src/linker.c:706`–`720`). | **Handled Safely** |
+| 1 | `test_v301_opt_parity_and_runtime_hardening` compiles and runs `net_sec.ak` linked against `lib/std/net.ak` | Inputs reach `http_response`, `http_parse_request`, and `net_recv` |
+| 2 | `_http_sanitize_header_val` strips `\r` and `\n`; status `9999` clamps to `500`; `_http_has_ctl` returns `true` for `\x07` | Injected header lines are never emitted, `bad_req` returns `0`, and `net_recv(-1, 2147483647)` returns `""` |
+| 3 | Executed in `c-compiler/build/test_compiler` and `c-compiler/build/test_compiler_san` | **Handled Safely (Exit code 0, ASan/UBSan clean)** |
 
 #### Conclusion
-**Fix Verified** — Malformed ELF64 objects, truncated archives, and out-of-bounds relocations return clean diagnostics without out-of-bounds memory access under ASan and UBSan (`test_v21_elf_linker_security_hardening`).
+**Fix Verified** - Neither CRLF header splitting, out-of-range HTTP status codes, control-byte request smuggling, nor unbounded receive allocation can occur.
+
+---
+
+### 2. Directory Read & Non-Regular File Guard (`c-compiler/runtime/runtime.c`, `c-compiler/src/rt_x86_64.c`)
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Unsafe Non-Regular File Size Calculation |
+| Impact | High |
+| Affected File | `c-compiler/runtime/runtime.c:506`, `c-compiler/src/rt_x86_64.c:2157` |
+| Test Scenario | Calling `aksum_rt_file_read(tmp_dir)` and standalone ELF64 `file_read(tmp_dir)` on a directory path |
+
+#### How It Was Fixed
+Both the C runtime library and standalone x86-64 machine-code runtime inspect `fstat` mode bits (`S_ISREG` / `0x8000`) and enforce upper size bounds before allocating and reading.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | `fs_guard.ak` invokes `file_read(tmp_dir)` on a directory and `file_read(f_ok)` on `"safe-io"` | Enters `sys_fstat` guard in `lbl_file_read` (`rt_x86_64.c:2157`) |
+| 2 | `(st_mode & 0xF000) != 0x8000` triggers cleanup and returns `""`; regular file proceeds cleanly | Directory returns empty string without oversized allocation |
+| 3 | Verified across both `test_compiler` (`-O2`) and `test_compiler_san` (ASan/UBSan) | **Handled Safely (Exit code 0)** |
+
+#### Conclusion
+**Fix Verified** - Reading directories or special files cleanly returns an empty string without undefined seeks or large allocations.
+
+---
+
+### 3. Studio API Path Confinement, Cross-Origin Guard & Token Auth (`server.ts`)
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Workspace Symlink Escape, Cross-Site Request Forgery, and Unauthenticated Mutations |
+| Impact | High |
+| Affected File | `server.ts:160`, `server.ts:980` |
+| Test Scenario | `GET /api/file?path=../../etc/passwd`, `GET /api/file?path=escape_link` (symlink to `/etc/passwd`), `POST /api/check` with `Origin: https://evil.example` and `Sec-Fetch-Site: cross-site`, disallowed terminal commands (`bash -c id`, `-o`, `--std-dir`), and mutating `POST /api/fmt` without/with `AKSUM_STUDIO_TOKEN` |
+
+#### How It Was Fixed
+`resolveConfinedPath` resolves existing ancestor links via `lstatSync` + `realpathSync` to reject workspace escapes even through broken symlinks, `apiSecurityGuard` blocks cross-origin/cross-site mutations and enforces timing-safe bearer auth when `AKSUM_STUDIO_TOKEN` is configured, and `/api/terminal` enforces an explicit flag/command allowlist.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Requests arrive in `tests/test_studio_e2e.mjs` against live Studio instances (`PORT=3198`, `PORT=3199`) | Cross-origin (`https://evil.example`), `Sec-Fetch-Site: cross-site`, `../../etc/passwd`, symlink `/etc/passwd`, bad terminal flags, and unauthenticated `POST /api/fmt` tested |
+| 2 | `apiSecurityGuard` returns HTTP `403` (cross-origin/cross-site) and `401` (missing/bad bearer token); `resolveConfinedPath` and terminal allowlist return HTTP `400` | Every unauthorized or escaping request is blocked before touching disk or compiler binaries |
+| 3 | Valid Bearer token (`200`), workspace builds (`x86_64`, `wasm32-wasi`, `aarch64`), LSP, and run checks complete | **Handled Safely (`tests/test_studio_e2e.mjs` 2/2 PASS)** |
+
+#### Conclusion
+**Fix Verified** - Studio API workspace confinement, cross-origin protection, terminal allowlisting, and optional Bearer token authentication are active and verified end-to-end.

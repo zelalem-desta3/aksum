@@ -84,11 +84,18 @@ export function createRegistryApp(dataDir: string, authToken = '') {
   const indexPath = path.join(dataDir, 'index.json');
 
   const loadIndex = (): RegistryIndex => {
-    if (!fs.existsSync(indexPath)) return { packages: {} };
+    const empty: RegistryIndex = { packages: Object.create(null) as Record<string, Record<string, RegistryVersionRecord>> };
+    if (!fs.existsSync(indexPath)) return empty;
     try {
-      return JSON.parse(fs.readFileSync(indexPath, 'utf8')) as RegistryIndex;
+      const parsed = JSON.parse(fs.readFileSync(indexPath, 'utf8')) as Partial<RegistryIndex>;
+      if (!parsed || typeof parsed.packages !== 'object' || parsed.packages === null) return empty;
+      for (const [k, v] of Object.entries(parsed.packages)) {
+        if (!SAFE_NAME_RE.test(k) || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        if (v && typeof v === 'object') empty.packages[k] = v;
+      }
+      return empty;
     } catch {
-      return { packages: {} };
+      return empty;
     }
   };
 
@@ -99,13 +106,20 @@ export function createRegistryApp(dataDir: string, authToken = '') {
   };
 
   const pkgVerDir = (name: string, version: string): string => {
-    if (!SAFE_NAME_RE.test(name) || !SAFE_VER_RE.test(version)) {
+    if (!SAFE_NAME_RE.test(name) || !SAFE_VER_RE.test(version) ||
+        name === '__proto__' || name === 'constructor' || name === 'prototype') {
       throw new Error('Invalid package name or version');
     }
     const base = path.resolve(dataDir, 'packages');
     const resolved = path.resolve(base, name, version);
     if (!resolved.startsWith(base + path.sep)) {
       throw new Error('Resolved path escapes registry storage');
+    }
+    if (fs.existsSync(resolved)) {
+      const st = fs.lstatSync(resolved);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error('Invalid package directory entry');
+      }
     }
     return resolved;
   };
@@ -117,8 +131,10 @@ export function createRegistryApp(dataDir: string, authToken = '') {
     }
     const header = req.header('authorization') || '';
     const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-    if (!token || token.length !== authToken.length ||
-        !crypto.timingSafeEqual(Buffer.from(token), Buffer.from(authToken))) {
+    const tokenBuf = Buffer.from(token, 'utf8');
+    const authBuf = Buffer.from(authToken, 'utf8');
+    if (!token || tokenBuf.length !== authBuf.length ||
+        !crypto.timingSafeEqual(tokenBuf, authBuf)) {
       res.status(401).json({ ok: false, error: 'Unauthorized registry token' });
       return;
     }
@@ -134,7 +150,7 @@ export function createRegistryApp(dataDir: string, authToken = '') {
   app.use(express.json({ limit: '16mb' }));
 
   app.get('/health', (_req, res) => {
-    res.json({ ok: true, service: 'aksum-pkg-registry', version: '2.2.0' });
+    res.json({ ok: true, service: 'aksum-pkg-registry', version: '3.0.1' });
   });
 
   app.get('/api/v1/packages', (req, res) => {
@@ -245,8 +261,11 @@ export function createRegistryApp(dataDir: string, authToken = '') {
           sigText?: string;
           pubText?: string;
         };
-      if (!name || !version || !archiveBase64 || !sigText || !pubText) {
-        res.status(400).json({ ok: false, error: 'Missing required publish fields (name, version, archiveBase64, sigText, pubText)' });
+      if (typeof name !== 'string' || typeof version !== 'string' ||
+          typeof archiveBase64 !== 'string' || typeof sigText !== 'string' || typeof pubText !== 'string' ||
+          !name || !version || !archiveBase64 || !sigText || !pubText ||
+          (sha256 !== undefined && typeof sha256 !== 'string')) {
+        res.status(400).json({ ok: false, error: 'Missing or invalid publish fields (name, version, archiveBase64, sigText, pubText)' });
         return;
       }
       const dir = pkgVerDir(name, version);
@@ -256,7 +275,12 @@ export function createRegistryApp(dataDir: string, authToken = '') {
         return;
       }
 
-      const archiveBytes = Buffer.from(archiveBase64, 'base64');
+      const cleanB64 = archiveBase64.replace(/\s+/g, '');
+      if (cleanB64.length === 0 || cleanB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanB64)) {
+        res.status(400).json({ ok: false, error: 'Malformed base64 archive payload' });
+        return;
+      }
+      const archiveBytes = Buffer.from(cleanB64, 'base64');
       if (archiveBytes.length < 512) {
         res.status(400).json({ ok: false, error: 'Invalid archive payload' });
         return;

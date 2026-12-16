@@ -478,6 +478,17 @@ bool elf64_write_executable(const char *path, const Elf64ImageSpec *spec, DiagLi
         bv_append(&dbg, &fni, 4);
         bv_append(&dbg, &tid, 4);
     }
+    if (spec->dbg_fn_files && spec->dbg_fn_count > 0) {
+        const char fmagic[4] = {'A', 'K', 'F', 'L'};
+        bv_append(&dbg, fmagic, 4);
+        uint32_t fcnt = (uint32_t)spec->dbg_fn_count;
+        bv_append(&dbg, &fcnt, 4);
+        for (size_t i = 0; i < spec->dbg_fn_count; i++) {
+            const char *fp = spec->dbg_fn_files[i] ? spec->dbg_fn_files[i] : "";
+            uint32_t foff = bv_add_str(&strtab, fp);
+            bv_append(&dbg, &foff, 4);
+        }
+    }
 
     ByteVec dbg_str = {0}, dbg_abbrev = {0}, dbg_info = {0}, dbg_line = {0};
     build_dwarf4_sections(spec, &dbg_str, &dbg_abbrev, &dbg_info, &dbg_line);

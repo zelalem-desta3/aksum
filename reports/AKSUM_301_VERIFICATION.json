@@ -1,0 +1,233 @@
+{
+  "version": "3.0.1",
+  "commitIdentifier": null,
+  "generatedAtUtc": "2026-12-15T22:53:19Z",
+  "releaseGate": "PASS",
+  "releaseScope": "Tier-1 targets (x86_64-linux-gnu, wasm32-wasi, wasm32), Package Manager/Registry, LSP/DAP, and AKSUM Studio verified; optional external runtimes absent on host explicitly marked unverified",
+  "environment": {
+    "os": "linux",
+    "arch": "x86_64",
+    "kernel": "4.19.0-gvisor",
+    "gitMetadataPresent": false,
+    "guiDisplayAvailable": false
+  },
+  "toolchainVersions": {
+    "available": [
+      { "tool": "gcc", "version": "gcc (Debian 12.2.0-14+deb12u1) 12.2.0" },
+      { "tool": "ar", "version": "GNU ar (GNU Binutils for Debian) 2.40" },
+      { "tool": "ld", "version": "GNU ld (GNU Binutils for Debian) 2.40" },
+      { "tool": "readelf", "version": "GNU readelf (GNU Binutils for Debian) 2.40" },
+      { "tool": "strip", "version": "GNU strip (GNU Binutils for Debian) 2.40" },
+      { "tool": "node", "version": "v22.24.0" },
+      { "tool": "npm", "version": "10.9.9" },
+      { "tool": "python3", "version": "Python 3.11.2" },
+      { "tool": "openssl", "version": "OpenSSL 3.0.22" },
+      { "tool": "git", "version": "git version 2.34.1" },
+      { "tool": "bun", "version": "1.4.5" }
+    ],
+    "unavailableOnHost": [
+      "clang",
+      "llc",
+      "lli",
+      "llvm-config",
+      "qemu-aarch64",
+      "aarch64-linux-gnu-gcc",
+      "gdb",
+      "wasmtime",
+      "wasmer",
+      "X11/Wayland DISPLAY"
+    ]
+  },
+  "testNames": {
+    "cCompiler": [
+      "test_utf8_and_normalization",
+      "test_lexer_tokens_and_errors",
+      "test_semantic_negative_cases",
+      "test_ir_verifier_and_optimizer",
+      "test_e2e_samples_and_core_features",
+      "test_e2e_floats_strings_geez_and_many_args",
+      "test_e2e_file_io_and_array_push",
+      "test_runtime_safety_traps",
+      "test_fuzz_and_stress_boundaries",
+      "test_runtime_direct_unit",
+      "test_module_imports_and_cycles",
+      "test_optimization_levels",
+      "test_intrinsics_syscall_mem_float_and_threads",
+      "test_sha256_manifest_cache_and_pkg_security",
+      "test_v2_types_casts_tuples_arrays",
+      "test_v2_enums_option_result_and_match",
+      "test_v2_generics_traits_defaults_overloading_const",
+      "test_v2_closures_and_fn_pointers",
+      "test_v2_borrows_and_lifetimes",
+      "test_v2_unsafe_raw_ptrs_and_layouts",
+      "test_v2_moves_and_raii_drop",
+      "test_v2_obj_archive_and_linker",
+      "test_v2_shared_lib_and_c_ffi",
+      "test_v2_freestanding_elf",
+      "test_v2_opt2_regalloc_tco_inline_licm_unroll",
+      "test_v2_async_await_and_stdlib2",
+      "test_v21_ir_verify_negative_and_diff_opt",
+      "test_v21_elf_linker_security_hardening",
+      "test_v21_cache_and_pkg_hardening",
+      "test_v21_debugger_profiler_and_lsp",
+      "test_v22_backend_llvm_and_arm64_enc",
+      "test_v22_dwarf_dap_and_workspace_lsp",
+      "test_v22_ed25519_pkg_security_and_lockfile",
+      "test_v22_ssa_cfg_and_diff_opt",
+      "test_v23_llvm_and_arm64_hardening",
+      "test_v23_templates_target_and_arity_safety",
+      "test_v23_pkg_security_transitive_and_http",
+      "test_v3_memory_safety_ownership_lifetimes_bounds",
+      "test_v3_generics_assoc_try_match_visibility_comptime",
+      "test_v3_wasm_backend",
+      "test_v3_security_cli_and_lsp_hardening",
+      "test_v301_opt_parity_and_runtime_hardening"
+    ],
+    "stdlibAndLanguage": [
+      "tests/conformance_v21.ak",
+      "tests/concurrency_stress.ak",
+      "tests/stdlib_stability.ak",
+      "tests/async_runtime_v23.ak",
+      "tests/net_tls_v22.ak",
+      "tests/ethiopic_typography_v22.ak",
+      "tests/std_tests.ak",
+      "tests/std2_tests.ak",
+      "tools/aksum_selfhost"
+    ],
+    "nodeAndWebSuites": [
+      "tests/lsp_e2e.test.mjs",
+      "tests/wasm_e2e.test.mjs",
+      "tests/test_studio_e2e.mjs",
+      "tests/aksum_compiler.test.ts",
+      "tests/conformance.test.ts",
+      "tests/registry_e2e.test.ts"
+    ],
+    "demos": [
+      "demos/demo_a_cli",
+      "demos/demo_b_http",
+      "demos/demo_c_net",
+      "demos/demo_d_gui",
+      "demos/demo_e_wasm"
+    ]
+  },
+  "testResults": {
+    "cCompilerO2": { "status": "PASS", "passed": 42, "total": 42 },
+    "selfHostBootstrapFixpoint": { "status": "PASS", "stage2EqualsStage3": true },
+    "stdlibAndConformance": { "status": "PASS", "stdlibModuleCount": 24, "passed": 9, "total": 9 },
+    "showcaseApps": { "status": "PASS", "passed": 12, "total": 12 },
+    "releaseDemos": { "status": "PASS", "passed": 5, "total": 5 },
+    "lspE2E": { "status": "PASS", "passed": 2, "total": 2 },
+    "toolingV2": { "status": "PASS", "passed": 12, "total": 12 },
+    "wasmE2E": { "status": "PASS", "passed": 9, "total": 9 },
+    "studioApiE2E": { "status": "PASS", "passed": 2, "total": 2, "liveHealthPort3000": true },
+    "typeScriptLint": { "status": "PASS" },
+    "webAndRegistryTests": { "status": "PASS", "webTests": 11, "registryE2E": 1 }
+  },
+  "sanitizerResults": {
+    "compilerFlags": "-fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror",
+    "status": "PASS",
+    "passed": 42,
+    "total": 42,
+    "leaksDetected": 0,
+    "ubDetected": 0
+  },
+  "securityFindings": [
+    {
+      "id": "SEC-01",
+      "area": "Runtime File Reads",
+      "source": "c-compiler/runtime/runtime.c:506, c-compiler/src/rt_x86_64.c:2157",
+      "status": "FIXED_AND_VERIFIED",
+      "summary": "Enforced fstat S_ISREG and upper byte limits (256 MiB runtime.c, 64 MiB standalone x86-64) so directory/special file reads safely return empty strings."
+    },
+    {
+      "id": "SEC-02",
+      "area": "Compiler & Tooling Binary Readers",
+      "source": "c-compiler/src/{elf_obj.c,linker.c,dap.c,pkg.c,lsp.c}",
+      "status": "FIXED_AND_VERIFIED",
+      "summary": "Added fstat S_ISREG checks and explicit size bounds across ELF, linker script, DAP, package, and LSP file readers."
+    },
+    {
+      "id": "SEC-03",
+      "area": "Backtrace Unwinding & Temp Dir",
+      "source": "c-compiler/runtime/runtime.c, c-compiler/src/toolchain.c",
+      "status": "FIXED_AND_VERIFIED",
+      "summary": "Bounded frame pointer delta walks (>0x1000000u halt) and honored TMPDIR in toolchain_make_temp_dir."
+    },
+    {
+      "id": "SEC-04",
+      "area": "HTTP CRLF Injection & Socket Recv Bounds",
+      "source": "lib/std/net.ak:1130,1162",
+      "status": "FIXED_AND_VERIFIED",
+      "summary": "Sanitized CR/LF/CTL bytes in http_response headers, clamped status 100..599, rejected CTL chars in http_parse_request, and capped net_recv/net_tls_recv at 64 MiB."
+    },
+    {
+      "id": "SEC-05",
+      "area": "Studio CSRF, Token Auth, Symlink Escape & Terminal Allowlist",
+      "source": "server.ts:160,980,1622",
+      "status": "FIXED_AND_VERIFIED",
+      "summary": "Enforced Origin/Sec-Fetch-Site mutation guards, optional timing-safe AKSUM_STUDIO_TOKEN Bearer auth, lstatSync symlink confinement, MAX_CONCURRENT_CMDS=6, sanitized error messages, and terminal flag allowlisting."
+    },
+    {
+      "id": "SEC-06",
+      "area": "Package Registry Prototype & Symlink Safety",
+      "source": "tools/pkg_registry/server.ts:93,110",
+      "status": "FIXED_AND_VERIFIED",
+      "summary": "Rejected __proto__/constructor/prototype keys, symlinked package dirs, and malformed base64 archives."
+    }
+  ],
+  "supportedTargets": [
+    { "triple": "x86_64-linux-gnu", "tier": "tier-1-verified", "executionVerified": true },
+    { "triple": "wasm32-wasi", "tier": "tier-1-verified", "executionVerified": true },
+    { "triple": "wasm32", "tier": "tier-1-module-verified", "executionVerified": true },
+    { "triple": "aarch64-linux-gnu", "tier": "cross-emit-only", "executionVerified": false },
+    { "triple": "llvm-ir-backend", "tier": "ir-emit-only", "executionVerified": false }
+  ],
+  "unverifiedIntegrations": [
+    { "area": "AArch64 runtime execution", "reason": "qemu-aarch64 / ARM64 hardware unavailable; ELF64 ET_EXEC/ET_REL codegen and relocations verified via readelf" },
+    { "area": "LLVM native compilation/execution", "reason": "clang / llc / lli / llvm-config unavailable; LLVM IR (.ll) text emission verified" },
+    { "area": "Standalone Wasmtime/Wasmer runners", "reason": "wasmtime / wasmer unavailable; verified via Node.js v22.24.0 WASI preview1 and WebAssembly.validate" },
+    { "area": "GDB external DWARF stepping", "reason": "gdb unavailable; verified via built-in aksum debug ptrace/DAP test suite" },
+    { "area": "Live X11 window creation", "reason": "No $DISPLAY / Wayland compositor on headless host; canvas rendering and display probing verified" }
+  ],
+  "generatedArtifactPaths": [
+    "c-compiler/build/aksum",
+    "c-compiler/build/libaksum_rt.a",
+    "dist/aksum-3.0.1-linux-x86_64.tar.gz",
+    "dist/aksum-3.0.1-linux-x86_64.tar.gz.sha256",
+    "dist/AKSUM/MANIFEST.json",
+    "dist/AKSUM/BUILD_METADATA.json",
+    "dist/AKSUM/SUPPORTED_TARGETS.json",
+    "dist/AKSUM/SBOM.spdx.json",
+    "dist/AKSUM/SHA256SUMS",
+    "dist/index.html",
+    "reports/AKSUM_301_BASELINE_AUDIT.md",
+    "reports/AKSUM_301_VERIFICATION.json",
+    "reports/AKSUM_301_RELEASE_REPORT.md"
+  ],
+  "reproducibility": {
+    "status": "PASS",
+    "aksumBinarySha256": "2fcc6d7d5fa0605f5a0d20cabac3ef88cb95dc679e579e17b334b272ef556a2f",
+    "runtimeArchiveSha256": "470562a6f58df7e592926d2920d21f64176b3f849a90dd2287a682ecc02fcc5a",
+    "distTarballSha256": "c4a27b6a756ef9a67d7d5c47dcbca2aa0a13e0e74722fb6724b1173119a8419d",
+    "sha256ManifestEntries": 127,
+    "offlineEnvICleanPrefixInstallUninstall": "PASS"
+  },
+  "benchmarks": {
+    "runs": 5,
+    "compilerPipelineBenchInt": {
+      "startupMs": 1.50,
+      "frontendCheckMs": 8.49,
+      "objectEmitO2Ms": 8.42,
+      "fullLinkO2Ms": 9.24
+    },
+    "bench_int": { "compileMs": 9.75, "aksumO2MedMs": 39.68, "aksumO2P95Ms": 40.03, "gccO2MedMs": 18.42, "rssKb": 16032, "sizeBytes": 43272, "output": "1021145600" },
+    "bench_float": { "compileMs": 8.61, "aksumO2MedMs": 101.42, "aksumO2P95Ms": 249.66, "gccO2MedMs": 9.31, "rssKb": 16644, "sizeBytes": 43384, "output": "10187641078" },
+    "bench_vec": { "compileMs": 13.02, "aksumO2MedMs": 10.33, "aksumO2P95Ms": 12.69, "gccO2MedMs": 3.57, "rssKb": 16756, "sizeBytes": 64672, "output": "6517134368" },
+    "bench_io": { "compileMs": 17.85, "aksumO2MedMs": 6.92, "aksumO2P95Ms": 7.57, "gccO2MedMs": 2.18, "rssKb": 17240, "sizeBytes": 81088, "output": "144000" },
+    "helloGeezStartup": { "medMs": 0.81, "p95Ms": 1.23, "rssKb": 17248, "sizeBytes": 43288 },
+    "lspRoundtripMs": 7.53,
+    "studioViteBuildMs": 4017.64,
+    "incrementalCacheColdMs": 43.98,
+    "incrementalCacheHitMs": 5.26
+  }
+}

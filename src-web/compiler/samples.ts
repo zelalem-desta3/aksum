@@ -9,8 +9,8 @@ export interface SampleProgram {
 export const SAMPLE_PROGRAMS: SampleProgram[] = [
   {
     id: 'geez',
-    filename: 'geez.አክ',
-    title: "Ge'ez Entry (geez.አክ)",
+    filename: 'geez.ኣክ',
+    title: "Ge'ez Entry (geez.ኣክ)",
     subtitle: "Original repository Ge'ez script minimal program",
     code: `ተግባር ዋና(): ኢ32 {
     ተመለስ 0
@@ -18,7 +18,7 @@ export const SAMPLE_PROGRAMS: SampleProgram[] = [
   },
   {
     id: 'geez-calc',
-    filename: 'ሂሳብ.አክ',
+    filename: 'ሂሳብ.ኣክ',
     title: "Ge'ez Arithmetic & Print",
     subtitle: "Variables, loops, and Ge'ez output with አትም / ለውጥ / እስከ",
     code: `// የአክሱም ቋንቋ ምሳሌ (AKSUM Ge'ez Example)
@@ -37,8 +37,8 @@ export const SAMPLE_PROGRAMS: SampleProgram[] = [
   },
   {
     id: 'geez-structs-arrays',
-    filename: 'መዋቅር.አክ',
-    title: "Structs, Arrays & Defer (መዋቅር.አክ)",
+    filename: 'መዋቅር.ኣክ',
+    title: "Structs, Arrays & Defer (መዋቅር.ኣክ)",
     subtitle: 'Demonstrates መዋቅር, ድርድር, ለ..ውስጥ range, ወደ/switch, and አስተናግድ/defer',
     code: `መዋቅር ነጥብ {
     x: ኢ32,
@@ -68,8 +68,8 @@ export const SAMPLE_PROGRAMS: SampleProgram[] = [
   },
   {
     id: 'hello',
-    filename: 'hello.አክ',
-    title: 'Hello World (hello.አክ)',
+    filename: 'hello.ኣክ',
+    title: 'Hello World (hello.ኣክ)',
     subtitle: 'Original repository Hello World example',
     code: `func main() {
     print("Hello World!")
@@ -78,8 +78,8 @@ export const SAMPLE_PROGRAMS: SampleProgram[] = [
   },
   {
     id: 'test',
-    filename: 'test.አክ',
-    title: 'Arithmetic Test (test.አክ)',
+    filename: 'test.ኣክ',
+    title: 'Arithmetic Test (test.ኣክ)',
     subtitle: 'Original repository subtraction codegen test (returns 125)',
     code: `func main(): int {
     return 150 - 25;
@@ -87,8 +87,8 @@ export const SAMPLE_PROGRAMS: SampleProgram[] = [
   },
   {
     id: 'simple',
-    filename: 'simple.አክ',
-    title: 'Simple Return (simple.አክ)',
+    filename: 'simple.ኣክ',
+    title: 'Simple Return (simple.ኣክ)',
     subtitle: 'Original repository return 42 test',
     code: `func main(): int {
     return 42;
@@ -96,8 +96,8 @@ export const SAMPLE_PROGRAMS: SampleProgram[] = [
   },
   {
     id: 'program',
-    filename: 'program.አክ',
-    title: 'Program 100 (program.አክ)',
+    filename: 'program.ኣክ',
+    title: 'Program 100 (program.ኣክ)',
     subtitle: 'Original repository return 100 test',
     code: `func main(): int {
     return 100;
@@ -105,8 +105,8 @@ export const SAMPLE_PROGRAMS: SampleProgram[] = [
   },
   {
     id: 'fibonacci',
-    filename: 'ፊቦናቺ.አክ',
-    title: 'Recursive Function (ፊቦናቺ.አክ)',
+    filename: 'ፊቦናቺ.ኣክ',
+    title: 'Recursive Function (ፊቦናቺ.ኣክ)',
     subtitle: "Mixed Ge'ez & recursion with ተግባር / ከሆነ / ሌላ",
     code: `ተግባር ፊቦ(n: ኢ32): ኢ32 {
     ከሆነ n <= 1 {

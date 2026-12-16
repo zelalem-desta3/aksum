@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define AK_ALLOC_MAGIC 0x414B5355u
 #define AK_FREED_MAGIC 0x44454144u
@@ -41,7 +42,7 @@ static void aksum_rt_print_backtrace(void) {
         void *ret_addr = frame[1];
         if (!ret_addr) break;
         fprintf(stderr, "  bt #%d: %p\n", depth, ret_addr);
-        if (next_rbp <= rbp) break;
+        if (next_rbp <= rbp || ((uintptr_t)next_rbp - (uintptr_t)rbp) > 0x1000000u) break;
         rbp = next_rbp;
     }
 }
@@ -475,6 +476,10 @@ const char *aksum_rt_read_line(void) {
     int ch;
     while ((ch = fgetc(stdin)) != EOF && ch != '\n') {
         if (len + 2 >= cap) {
+            if (cap > SIZE_MAX / 2) {
+                free(tmp);
+                return aksum_alloc(1);
+            }
             cap *= 2;
             char *next = (char *)realloc(tmp, cap);
             if (!next) {
@@ -497,18 +502,15 @@ const char *aksum_rt_file_read(const char *path) {
     if (!path) return (const char *)aksum_alloc(1);
     FILE *f = fopen(path, "rb");
     if (!f) return (const char *)aksum_alloc(1);
-    if (fseek(f, 0, SEEK_END) != 0) {
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > (256ULL * 1024ULL * 1024ULL)) {
         fclose(f);
         return (const char *)aksum_alloc(1);
     }
-    long sz = ftell(f);
-    if (sz < 0) {
-        fclose(f);
-        return (const char *)aksum_alloc(1);
-    }
-    rewind(f);
-    char *out = (char *)aksum_alloc((size_t)sz + 1);
-    size_t rd = fread(out, 1, (size_t)sz, f);
+    size_t sz = (size_t)st.st_size;
+    char *out = (char *)aksum_alloc(sz + 1);
+    size_t rd = sz > 0 ? fread(out, 1, sz, f) : 0;
     out[rd] = '\0';
     fclose(f);
     return out;

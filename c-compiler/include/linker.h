@@ -37,6 +37,7 @@ typedef struct {
     const Elf64DbgVar *dbg_vars;
     size_t dbg_var_count;
     const char *const *dbg_fn_names;
+    const char *const *dbg_fn_files;
     size_t dbg_fn_count;
     const char *dbg_source_file;
 } LinkConfig;

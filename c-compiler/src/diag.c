@@ -24,11 +24,13 @@ void diag_list_init(DiagList *list) {
     list->capacity = 0;
     list->error_count = 0;
     list->warning_count = 0;
+    list->default_file = NULL;
 }
 
 void diag_list_free(DiagList *list) {
     if (!list) return;
     for (size_t i = 0; i < list->count; i++) {
+        free(list->items[i].file);
         free(list->items[i].message);
     }
     free(list->items);
@@ -37,6 +39,7 @@ void diag_list_free(DiagList *list) {
     list->capacity = 0;
     list->error_count = 0;
     list->warning_count = 0;
+    list->default_file = NULL;
 }
 
 void diag_add(DiagList *list, DiagSeverity severity, DiagStage stage,
@@ -68,6 +71,7 @@ void diag_add(DiagList *list, DiagSeverity severity, DiagStage stage,
     d->stage = stage;
     d->line = line;
     d->column = column;
+    d->file = (list->default_file && list->default_file[0]) ? ak_strdup(list->default_file) : NULL;
     d->message = msg;
 
     if (severity == DIAG_ERROR) list->error_count++;
@@ -76,9 +80,10 @@ void diag_add(DiagList *list, DiagSeverity severity, DiagStage stage,
 
 void diag_print_all(const DiagList *list, const char *filename) {
     if (!list) return;
-    const char *file = filename ? filename : "<input>";
+    const char *fallback = filename ? filename : "<input>";
     for (size_t i = 0; i < list->count; i++) {
         const Diagnostic *d = &list->items[i];
+        const char *file = (d->file && d->file[0]) ? d->file : fallback;
         fprintf(stderr, "%s:%zu:%zu: %s [%s]: %s\n",
                 file, d->line, d->column,
                 d->severity == DIAG_ERROR ? "error" : "warning",

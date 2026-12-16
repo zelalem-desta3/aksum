@@ -162,6 +162,7 @@ typedef struct {
     char *name;
     char *asm_name;
     char *export_name;
+    char *source_file;
     IRType return_type;
     int param_count;
     char **param_names;

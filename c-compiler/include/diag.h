@@ -25,6 +25,7 @@ typedef struct {
     DiagStage stage;
     size_t line;
     size_t column;
+    char *file;
     char *message;
 } Diagnostic;
 
@@ -34,6 +35,7 @@ typedef struct {
     size_t capacity;
     size_t error_count;
     size_t warning_count;
+    const char *default_file;
 } DiagList;
 
 void diag_list_init(DiagList *list);

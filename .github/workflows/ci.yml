@@ -1,0 +1,44 @@
+name: AKSUM 3.0.1 CI
+
+on:
+  push:
+    branches: [main, 'aksum-*']
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-x86_64-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install host toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils python3 openssl
+
+      - name: Install Studio dependencies
+        run: npm ci
+
+      - name: Run full AKSUM 3.0.1 verification gate
+        run: bash scripts/ci_verify.sh
+
+      - name: Upload verification bundle metadata
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aksum-3.0.1-ci-metadata
+          path: |
+            dist/AKSUM/MANIFEST.json
+            dist/AKSUM/BUILD_METADATA.json
+            dist/AKSUM/SUPPORTED_TARGETS.json
+            dist/AKSUM/SBOM.spdx.json
+            dist/AKSUM/SHA256SUMS
+          if-no-files-found: ignore

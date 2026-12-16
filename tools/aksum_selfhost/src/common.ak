@@ -8,7 +8,7 @@ import "std/fs";
 import "std/collections";
 
 func sh_version(): str {
-    return "2.1.0";
+    return "3.0.1";
 }
 
 /// Global error counter box

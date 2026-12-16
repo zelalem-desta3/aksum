@@ -27,7 +27,9 @@ bool utf8_is_ident_continue(uint32_t cp);
 bool utf8_is_digit(uint32_t cp);
 bool utf8_is_hex_digit(uint32_t cp);
 
-/* Parses an Ethiopic numeral sequence (U+1369..U+137C) into an int64 value. */
+/* Parses an Ethiopic numeral sequence (U+1369..U+137C) into an int64 value (returns -1 on error). */
 int64_t utf8_parse_ethiopic_numeral(const char *bytes, size_t len);
+bool utf8_parse_ethiopic_numeral_checked(const char *bytes, size_t len, int64_t *out_val,
+                                         bool *out_invalid_seq, bool *out_overflow);
 
 #endif

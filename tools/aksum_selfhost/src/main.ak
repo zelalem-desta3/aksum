@@ -59,9 +59,9 @@ func sh_compile(in_path: str, out_path: str, inc_dirs: int, std_dir: str, check_
 func sh_usage(): void {
     io_println("AKSUM Self-Hosting Native Compiler " + sh_version() + " (x86_64-linux ELF64)");
     io_println("Usage:");
-    io_println("  aksum_selfhost build <file.ak> [-o <out>] [--std-dir <dir>] [-I <dir>]");
-    io_println("  aksum_selfhost check <file.ak> [--std-dir <dir>] [-I <dir>]");
-    io_println("  aksum_selfhost run <file.ak> [--std-dir <dir>] [-I <dir>] [-- args...]");
+    io_println("  aksum_selfhost build <file.ኣክ> [-o <out>] [--std-dir <dir>] [-I <dir>]");
+    io_println("  aksum_selfhost check <file.ኣክ> [--std-dir <dir>] [-I <dir>]");
+    io_println("  aksum_selfhost run <file.ኣክ> [--std-dir <dir>] [-I <dir>] [-- args...]");
     io_println("  aksum_selfhost version");
 }
 

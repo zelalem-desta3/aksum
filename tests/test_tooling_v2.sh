@@ -195,4 +195,86 @@ echo "[PASS] tools/aksum_selfhost Stage 2 compiler driver"
 test -f "$TMP/libx/target/libx-1.4.2.akpkg"
 echo "[PASS] aksum target, aksum lint --strict, top-level aksum package"
 
+# 8. aksum new --help, templates (net|lib|sys), aksum package --help/audit/remove, LSP cancelRequest & UTF-16
+"$AKSUM" new --help | grep -q -- "--template"
+"$AKSUM" package --help | grep -q "audit"
+"$AKSUM" pkg --help | grep -q "audit"
+
+for tmpl in net lib sys; do
+    pdir="$TMP/proj_${tmpl}"
+    "$AKSUM" new "$pdir" --template "$tmpl" >/dev/null
+    test -f "$pdir/aksum.toml"
+    test -f "$pdir/src/main.ኣክ"
+    (cd "$pdir" && "$AKSUM" build --std-dir "$STD_DIR" >/dev/null && "$AKSUM" test --std-dir "$STD_DIR" >/dev/null)
+done
+echo "[PASS] aksum new --help & project templates (net, lib, sys -> src/main.ኣክ)"
+
+(cd "$ROOT/examples/geez_native" && "$AKSUM" build --std-dir "$STD_DIR" >/dev/null && "$AKSUM" run --std-dir "$STD_DIR" | grep -q "Range 1..10 = 55" && "$AKSUM" test --std-dir "$STD_DIR" >/dev/null)
+echo "[PASS] multi-file .ኣክ project (main.ኣክ -> math.ኣክ + greetings.ኣክ)"
+
+(cd "$TMP/consumer" && "$AKSUM" package audit >/dev/null && "$AKSUM" package remove libx >/dev/null)
+! grep -q '^libx ' "$TMP/consumer/aksum.toml"
+echo "[PASS] top-level aksum package audit & remove"
+
+python3 - "$AKSUM" << 'PYEOF'
+import json, subprocess, sys
+
+aksum = sys.argv[1]
+proc = subprocess.Popen([aksum, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+def send(msg):
+    body = json.dumps(msg, ensure_ascii=False).encode("utf-8")
+    frame = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+    proc.stdin.write(frame)
+    proc.stdin.flush()
+
+def recv():
+    hdrs = {}
+    while True:
+        line = proc.stdout.readline().decode("ascii")
+        if not line or line in ("\r\n", "\n"):
+            break
+        k, v = line.split(":", 1)
+        hdrs[k.strip().lower()] = v.strip()
+    clen = int(hdrs["content-length"])
+    return json.loads(proc.stdout.read(clen).decode("utf-8"))
+
+send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+r1 = recv()
+assert r1["result"]["serverInfo"]["version"] == "3.0.1", r1
+
+# Surrogate-pair emoji (🔥 U+1F525 = 2 UTF-16 code units) + Ge'ez identifier on native .ኣክ document
+src = 'func ሰላም(x: i64): i64 { return x + 1; }\nfunc main(): i64 { var s = "🔥"; return ሰላም(41); }\n'
+send({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": "file:///u16.ኣክ", "text": src}}})
+_diag = recv()
+
+# Request ID 99 cancelled before execution
+send({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": 99}})
+send({"jsonrpc": "2.0", "id": 99, "method": "textDocument/hover", "params": {"textDocument": {"uri": "file:///u16.ኣክ"}, "position": {"line": 1, "character": 38}}})
+rcancel = recv()
+assert rcancel["error"]["code"] == -32800, rcancel
+
+# Line 1 UTF-16 index for `ሰላም`: "func main(): i64 { var s = \"🔥\"; return " is 39 UTF-16 units -> char 39..41
+line1 = src.split("\n")[1]
+prefix_u16 = len(line1.split("return ")[0] + "return ") // 1
+ch = len(("func main(): i64 { var s = \"🔥\"; return ").encode("utf-16-le")) // 2
+
+send({"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": {"textDocument": {"uri": "file:///u16.ኣክ"}, "position": {"line": 1, "character": ch}}})
+rhov = recv()
+assert "ሰላም" in rhov["result"]["contents"]["value"], rhov
+
+send({"jsonrpc": "2.0", "id": 3, "method": "textDocument/rename", "params": {"textDocument": {"uri": "file:///u16.ኣክ"}, "position": {"line": 1, "character": ch}, "newName": "ሰላም2"}})
+rren = recv()
+edits = rren["result"]["changes"]["file:///u16.ኣክ"]
+assert len(edits) == 2 and any(ed["range"]["start"]["character"] == ch for ed in edits), edits
+
+send({"jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": {}})
+_r4 = recv()
+send({"jsonrpc": "2.0", "method": "exit", "params": {}})
+proc.wait(timeout=5)
+assert proc.returncode == 0
+PYEOF
+echo "[PASS] aksum lsp $/cancelRequest (-32800), version 3.0.1, and UTF-16 surrogate pairs"
+
 echo "All Step 7 tooling checks passed!"
+

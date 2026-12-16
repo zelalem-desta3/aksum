@@ -1,8 +1,8 @@
 {
   "name": "aksum-vscode",
   "displayName": "AKSUM Language Support",
-  "description": "Official LSP language intelligence, TextMate syntax highlighting, and native DAP debugging for AKSUM 2.2",
-  "version": "2.2.0",
+  "description": "Official LSP language intelligence, TextMate syntax highlighting, and native DAP debugging for AKSUM 3.0.1",
+  "version": "3.0.1",
   "publisher": "aksum-lang",
   "engines": {
     "vscode": "^1.85.0"
@@ -23,7 +23,7 @@
       {
         "id": "aksum",
         "aliases": ["AKSUM", "aksum"],
-        "extensions": [".ak", ".aksum", ".አክ"],
+        "extensions": [".ኣክ", ".ak", ".aks", ".aksum", ".አክ"],
         "configuration": "./language-configuration.json"
       }
     ],
@@ -116,7 +116,7 @@
         },
         "aksum.target": {
           "type": "string",
-          "enum": ["x86_64-linux-gnu", "aarch64-linux-gnu"],
+          "enum": ["x86_64-linux-gnu", "aarch64-linux-gnu", "wasm32-wasi", "wasm32"],
           "default": "x86_64-linux-gnu",
           "description": "Target triple for native compilation"
         },

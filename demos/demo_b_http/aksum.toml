@@ -1,0 +1,13 @@
+[package]
+name = "demo_b_http"
+version = "3.0.1"
+entry = "src/main.ak"
+description = "AKSUM 3.0.1 Hardened HTTP/1.1 & JSON Router Service"
+license = "MIT"
+
+[build]
+opt_level = 2
+target = "x86_64-linux"
+
+[test]
+dir = "tests"

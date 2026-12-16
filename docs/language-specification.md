@@ -1,7 +1,7 @@
 # AKSUM Language Specification (2.0 Standard — Native & Web)
 
-**Version:** 2.0.0 (Backwards-compatible with 1.0 `.ak` / `.አክ`)  
-**File Extensions:** `.ak`, `.አክ`  
+**Version:** 3.0.2 (Native `.ኣክ` standard; backwards-compatible with `.ak`, `.aks`, `.aksum`, `.አክ` aliases)  
+**File Extensions:** `.ኣክ` (primary native extension), `.ak`, `.aks`, `.aksum`, `.አክ` (optional compatibility aliases)  
 **Character Encoding:** UTF-8 (NFC-normalized prior to lexing)
 
 ## 1. Lexical Structure

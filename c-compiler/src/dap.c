@@ -3,6 +3,7 @@
 #include "mem.h"
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -11,6 +12,8 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/ptrace.h>
+#include <sys/select.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/user.h>
 #include <sys/wait.h>
@@ -65,6 +68,8 @@ typedef struct {
     size_t line_count;
     DapVarRec *vars;
     size_t var_count;
+    char **func_files;
+    size_t func_file_count;
     uint64_t entry_vaddr;
 } DapDbgInfo;
 
@@ -75,6 +80,7 @@ typedef struct {
     long orig_word;
     bool enabled;
     bool is_func_bp;
+    char file[512];
     char condition[256];
 } DapBp;
 
@@ -133,17 +139,19 @@ static void dap_send_response(const char *req_seq, const char *command, bool suc
 }
 
 static void dap_send_event(const char *event_name, const char *body_json) {
-    char buf[4096];
+    size_t blen = body_json ? strlen(body_json) : 0;
+    char *buf = (char *)ak_malloc(blen + 256);
     char *eev = dap_json_escape(event_name);
     if (body_json) {
-        snprintf(buf, sizeof(buf), "{\"seq\":%d,\"type\":\"event\",\"event\":\"%s\",\"body\":%s}",
+        snprintf(buf, blen + 256, "{\"seq\":%d,\"type\":\"event\",\"event\":\"%s\",\"body\":%s}",
                  g_dap_seq++, eev, body_json);
     } else {
-        snprintf(buf, sizeof(buf), "{\"seq\":%d,\"type\":\"event\",\"event\":\"%s\"}",
+        snprintf(buf, blen + 256, "{\"seq\":%d,\"type\":\"event\",\"event\":\"%s\"}",
                  g_dap_seq++, eev);
     }
     free(eev);
     dap_send_raw(buf);
+    free(buf);
 }
 
 static const char *dap_skip_ws(const char *p) {
@@ -270,6 +278,8 @@ static void dap_dbg_free(DapDbgInfo *d) {
     free(d->lines);
     for (size_t i = 0; i < d->var_count; i++) free(d->vars[i].name);
     free(d->vars);
+    for (size_t i = 0; i < d->func_file_count; i++) free(d->func_files[i]);
+    free(d->func_files);
     memset(d, 0, sizeof(*d));
 }
 
@@ -277,12 +287,15 @@ static bool dap_load_elf(const char *exe_path, DapDbgInfo *out) {
     memset(out, 0, sizeof(*out));
     FILE *f = fopen(exe_path, "rb");
     if (!f) return false;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
-    long fsz = ftell(f);
-    if (fsz < 64 || fsz > (64L * 1024L * 1024L)) { fclose(f); return false; }
-    rewind(f);
-    uint8_t *buf = (uint8_t *)ak_malloc((size_t)fsz);
-    if (fread(buf, 1, (size_t)fsz, f) != (size_t)fsz) { fclose(f); free(buf); return false; }
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 64 || st.st_size > (64LL * 1024LL * 1024LL)) {
+        fclose(f);
+        return false;
+    }
+    size_t fsz = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)ak_malloc(fsz);
+    if (fread(buf, 1, fsz, f) != fsz) { fclose(f); free(buf); return false; }
     fclose(f);
     if (memcmp(buf, "\x7F""ELF", 4) != 0 || buf[4] != 2) { free(buf); return false; }
 
@@ -379,12 +392,68 @@ static bool dap_load_elf(const char *exe_path, DapDbgInfo *out) {
                                       ? (strtab + noff) : "?";
                     out->vars[i].name = ak_strdup(vnm);
                 }
+                if (need + 8ULL <= sh_dbg->sh_size && memcmp(p + need, "AKFL", 4) == 0) {
+                    uint32_t fcnt = 0;
+                    memcpy(&fcnt, p + need + 4, 4);
+                    if (fcnt <= 131072u && need + 8ULL + (uint64_t)fcnt * 4ULL <= sh_dbg->sh_size) {
+                        out->func_files = fcnt > 0 ? (char **)ak_calloc(fcnt, sizeof(char *)) : NULL;
+                        out->func_file_count = fcnt;
+                        const uint8_t *fp = p + need + 8;
+                        for (uint32_t i = 0; i < fcnt; i++) {
+                            uint32_t soff = 0;
+                            memcpy(&soff, fp + i * 4, 4);
+                            const char *fnm = (soff < strtab_sz &&
+                                               memchr(strtab + soff, '\0', strtab_sz - soff) != NULL)
+                                              ? (strtab + soff) : "";
+                            out->func_files[i] = ak_strdup(fnm);
+                        }
+                    }
+                }
             }
         }
     }
     free(shdrs);
     free(buf);
     return true;
+}
+
+static const char *dap_src_for_line(const DapDbgInfo *d, const DapLineRec *lr, const char *fallback) {
+    if (lr && d && d->func_files && lr->fn_index < d->func_file_count &&
+        d->func_files[lr->fn_index] && d->func_files[lr->fn_index][0]) {
+        return d->func_files[lr->fn_index];
+    }
+    if (d && d->func_file_count > 0 && d->func_files && d->func_files[0] && d->func_files[0][0]) {
+        return d->func_files[0];
+    }
+    return (fallback && fallback[0]) ? fallback : NULL;
+}
+
+static bool dap_path_matches(const char *req_path, const char *fn_file) {
+    if (!req_path || !req_path[0]) return true;
+    if (!fn_file || !fn_file[0]) return true;
+    if (strcmp(req_path, fn_file) == 0) return true;
+    char *rp1 = realpath(req_path, NULL);
+    char *rp2 = realpath(fn_file, NULL);
+    if (rp1 && rp2) {
+        bool eq = (strcmp(rp1, rp2) == 0);
+        free(rp1);
+        free(rp2);
+        return eq;
+    }
+    const char *a = rp1 ? rp1 : req_path;
+    const char *b = rp2 ? rp2 : fn_file;
+    size_t la = strlen(a), lb = strlen(b);
+    bool match = false;
+    if (la > lb && a[la - lb - 1] == '/' && strcmp(a + (la - lb), b) == 0) match = true;
+    else if (lb > la && b[lb - la - 1] == '/' && strcmp(b + (lb - la), a) == 0) match = true;
+    else if (!strchr(req_path, '/') || !strchr(fn_file, '/')) {
+        const char *ba = strrchr(a, '/'); ba = ba ? ba + 1 : a;
+        const char *bb = strrchr(b, '/'); bb = bb ? bb + 1 : b;
+        match = (strcmp(ba, bb) == 0);
+    }
+    free(rp1);
+    free(rp2);
+    return match;
 }
 
 static const DapLineRec *dap_find_line(const DapDbgInfo *d, uint64_t addr) {
@@ -406,6 +475,32 @@ static const char *dap_find_func(const DapDbgInfo *d, uint64_t addr) {
         if (addr >= lo && addr < hi && lo >= best_lo) {
             best_lo = lo;
             best = d->funcs[i].name;
+        }
+    }
+    return best;
+}
+
+static uint64_t dap_find_entry_line_addr(const DapDbgInfo *d) {
+    if (!d || d->line_count == 0) return 0;
+    const char *targets[2] = {"aksum_entry", "main"};
+    for (int t = 0; t < 2; t++) {
+        for (size_t f = 0; f < d->func_count; f++) {
+            if (!d->funcs[f].name || strcmp(d->funcs[f].name, targets[t]) != 0) continue;
+            uint64_t lo = d->funcs[f].vaddr;
+            uint64_t hi = d->funcs[f].size > 0 ? lo + d->funcs[f].size : lo + 65536ULL;
+            uint64_t best = 0;
+            for (size_t k = 0; k < d->line_count; k++) {
+                if (d->lines[k].line > 0 && d->lines[k].vaddr >= lo && d->lines[k].vaddr < hi) {
+                    if (best == 0 || d->lines[k].vaddr < best) best = d->lines[k].vaddr;
+                }
+            }
+            if (best != 0) return best;
+        }
+    }
+    uint64_t best = 0;
+    for (size_t k = 0; k < d->line_count; k++) {
+        if (d->lines[k].line > 0 && (best == 0 || d->lines[k].vaddr < best)) {
+            best = d->lines[k].vaddr;
         }
     }
     return best;
@@ -637,16 +732,378 @@ static void dap_step_past_bp(pid_t pid, DapBp *bp, int *out_st) {
     if (out_st) *out_st = st;
 }
 
-static void dap_continue_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, size_t bp_cnt,
-                               bool *alive, bool step_one, bool break_on_exc) {
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+    bool eof;
+} DapInBuf;
+
+static void dap_drain_output(int out_fd) {
+    if (out_fd < 0) return;
+    char tmp[2048];
+    for (;;) {
+        ssize_t n = read(out_fd, tmp, sizeof(tmp) - 1);
+        if (n > 0) {
+            tmp[n] = '\0';
+            char *esc = dap_json_escape(tmp);
+            size_t need = strlen(esc) + 64;
+            char *ev = (char *)ak_malloc(need);
+            snprintf(ev, need, "{\"category\":\"stdout\",\"output\":\"%s\"}", esc);
+            dap_send_event("output", ev);
+            free(ev);
+            free(esc);
+        } else {
+            break;
+        }
+    }
+}
+
+static char *dap_try_pop_frame(DapInBuf *in) {
+    if (!in || in->len == 0) return NULL;
+    char *sep = NULL;
+    size_t sep_len = 0;
+    for (size_t i = 0; i + 1 < in->len; i++) {
+        if (in->buf[i] == '\r' && i + 3 < in->len &&
+            in->buf[i + 1] == '\n' && in->buf[i + 2] == '\r' && in->buf[i + 3] == '\n') {
+            sep = in->buf + i;
+            sep_len = 4;
+            break;
+        }
+        if (in->buf[i] == '\n' && in->buf[i + 1] == '\n') {
+            sep = in->buf + i;
+            sep_len = 2;
+            break;
+        }
+    }
+    if (!sep) return NULL;
+    size_t hdr_len = (size_t)(sep - in->buf);
+    long clen = -1;
+    const char *p = in->buf;
+    while (p < sep) {
+        if (strncasecmp(p, "Content-Length:", 15) == 0) {
+            clen = atol(p + 15);
+            break;
+        }
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(sep - p));
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (clen <= 0 || clen > (8L * 1024L * 1024L)) {
+        size_t drop = hdr_len + sep_len;
+        memmove(in->buf, in->buf + drop, in->len - drop);
+        in->len -= drop;
+        return NULL;
+    }
+    size_t total = hdr_len + sep_len + (size_t)clen;
+    if (in->len < total) return NULL;
+    char *body = (char *)ak_malloc((size_t)clen + 1);
+    memcpy(body, in->buf + hdr_len + sep_len, (size_t)clen);
+    body[clen] = '\0';
+    if (in->len > total) {
+        memmove(in->buf, in->buf + total, in->len - total);
+    }
+    in->len -= total;
+    return body;
+}
+
+static bool dap_peek_frame_cmd(const DapInBuf *in, char *cmd_out, size_t cmd_cap) {
+    if (!in || in->len == 0 || !cmd_out || cmd_cap == 0) return false;
+    const char *sep = NULL;
+    size_t sep_len = 0;
+    for (size_t i = 0; i + 1 < in->len; i++) {
+        if (in->buf[i] == '\r' && i + 3 < in->len &&
+            in->buf[i + 1] == '\n' && in->buf[i + 2] == '\r' && in->buf[i + 3] == '\n') {
+            sep = in->buf + i;
+            sep_len = 4;
+            break;
+        }
+        if (in->buf[i] == '\n' && in->buf[i + 1] == '\n') {
+            sep = in->buf + i;
+            sep_len = 2;
+            break;
+        }
+    }
+    if (!sep) return false;
+    size_t hdr_len = (size_t)(sep - in->buf);
+    long clen = -1;
+    const char *p = in->buf;
+    while (p < sep) {
+        if (strncasecmp(p, "Content-Length:", 15) == 0) {
+            clen = atol(p + 15);
+            break;
+        }
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(sep - p));
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (clen <= 0 || clen > (8L * 1024L * 1024L)) return false;
+    size_t total = hdr_len + sep_len + (size_t)clen;
+    if (in->len < total) return false;
+    char *tmp = (char *)ak_malloc((size_t)clen + 1);
+    memcpy(tmp, in->buf + hdr_len + sep_len, (size_t)clen);
+    tmp[clen] = '\0';
+    cmd_out[0] = '\0';
+    dap_get_field(tmp, "command", cmd_out, cmd_cap, false);
+    free(tmp);
+    return cmd_out[0] != '\0';
+}
+
+static char *dap_read_frame(DapInBuf *in, int out_fd) {
+    for (;;) {
+        dap_drain_output(out_fd);
+        char *frame = dap_try_pop_frame(in);
+        if (frame) return frame;
+        if (in->eof) return NULL;
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(STDIN_FILENO, &rfds);
+        int maxfd = STDIN_FILENO;
+        if (out_fd >= 0) {
+            FD_SET(out_fd, &rfds);
+            if (out_fd > maxfd) maxfd = out_fd;
+        }
+        struct timeval tv = {0, 50000};
+        int rc = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+        if (rc < 0 && errno == EINTR) continue;
+        if (out_fd >= 0 && rc > 0 && FD_ISSET(out_fd, &rfds)) {
+            dap_drain_output(out_fd);
+        }
+        if (rc > 0 && FD_ISSET(STDIN_FILENO, &rfds)) {
+            if (in->len + 4096 + 1 > in->cap) {
+                in->cap = in->cap == 0 ? 16384 : in->cap * 2;
+                in->buf = (char *)ak_realloc(in->buf, in->cap);
+            }
+            ssize_t nr = read(STDIN_FILENO, in->buf + in->len, in->cap - in->len - 1);
+            if (nr > 0) {
+                in->len += (size_t)nr;
+                in->buf[in->len] = '\0';
+            } else if (nr == 0) {
+                in->eof = true;
+                return NULL;
+            }
+        }
+    }
+}
+
+static void dap_poll_stdin_nonblock(DapInBuf *in, int out_fd) {
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    int maxfd = -1;
+    if (!in->eof) {
+        FD_SET(STDIN_FILENO, &rfds);
+        if (STDIN_FILENO > maxfd) maxfd = STDIN_FILENO;
+    }
+    if (out_fd >= 0) {
+        FD_SET(out_fd, &rfds);
+        if (out_fd > maxfd) maxfd = out_fd;
+    }
+    struct timeval tv = {0, 2000}; /* 2ms tick */
+    int rc = select(maxfd >= 0 ? (maxfd + 1) : 0, maxfd >= 0 ? &rfds : NULL, NULL, NULL, &tv);
+    if (out_fd >= 0) dap_drain_output(out_fd);
+    if (!in->eof && rc > 0 && FD_ISSET(STDIN_FILENO, &rfds)) {
+        if (in->len + 4096 + 1 > in->cap) {
+            in->cap = in->cap == 0 ? 16384 : in->cap * 2;
+            in->buf = (char *)ak_realloc(in->buf, in->cap);
+        }
+        ssize_t nr = read(STDIN_FILENO, in->buf + in->len, in->cap - in->len - 1);
+        if (nr > 0) {
+            in->len += (size_t)nr;
+            in->buf[in->len] = '\0';
+        } else if (nr == 0) {
+            in->eof = true;
+        }
+    }
+}
+
+static size_t dap_clear_bp_kind_for_file(pid_t pid, bool alive, DapBp *bps, size_t bp_cnt,
+                                         bool is_func, const char *file_filter) {
+    size_t keep = 0;
+    for (size_t i = 0; i < bp_cnt; i++) {
+        bool drop = false;
+        if (bps[i].is_func_bp == is_func) {
+            if (!file_filter || !file_filter[0] || !bps[i].file[0] ||
+                dap_path_matches(file_filter, bps[i].file)) {
+                drop = true;
+            }
+        }
+        if (drop) {
+            if (alive) dap_disable_bp(pid, &bps[i]);
+        } else {
+            if (keep != i) bps[keep] = bps[i];
+            keep++;
+        }
+    }
+    return keep;
+}
+
+static void dap_handle_set_breakpoints(const char *seq_buf, const char *cmd, const char *body,
+                                       pid_t pid, bool alive, const DapDbgInfo *dbg,
+                                       DapBp *bps, size_t *bp_cnt) {
+    char src_path[512] = "";
+    const char *src_obj = NULL;
+    if (dap_find_key_ptr(body, "source", &src_obj, true) && *src_obj == '{') {
+        dap_get_field(src_obj, "path", src_path, sizeof(src_path), false);
+    }
+    *bp_cnt = dap_clear_bp_kind_for_file(pid, alive, bps, *bp_cnt, false, src_path);
+
+    const char *arr = NULL;
+    char resp[16384];
+    size_t pos = (size_t)snprintf(resp, sizeof(resp), "{\"breakpoints\":[");
+    bool first = true;
+    if (dap_find_key_ptr(body, "breakpoints", &arr, true) && *arr == '[') {
+        const char *p = dap_skip_ws(arr + 1);
+        while (*p && *p != ']' && *bp_cnt < 128) {
+            if (*p == '{') {
+                char lbuf[32] = "0", cond[256] = "";
+                dap_get_field(p, "line", lbuf, sizeof(lbuf), false);
+                dap_get_field(p, "condition", cond, sizeof(cond), false);
+                uint32_t req_line = (uint32_t)strtoul(lbuf, NULL, 10);
+                uint64_t addr = 0;
+                uint32_t actual_line = req_line;
+                for (size_t k = 0; k < dbg->line_count; k++) {
+                    if (src_path[0]) {
+                        const char *lfile = dap_src_for_line(dbg, &dbg->lines[k], NULL);
+                        if (!dap_path_matches(src_path, lfile)) continue;
+                    }
+                    if (dbg->lines[k].line >= req_line &&
+                        (addr == 0 || dbg->lines[k].line < actual_line ||
+                         (dbg->lines[k].line == actual_line && dbg->lines[k].vaddr < addr))) {
+                        addr = dbg->lines[k].vaddr;
+                        actual_line = dbg->lines[k].line;
+                    }
+                }
+                bool verified = false;
+                int assigned_id = g_next_bp_id++;
+                if (addr != 0 && alive) {
+                    bps[*bp_cnt].id = assigned_id;
+                    bps[*bp_cnt].addr = addr;
+                    bps[*bp_cnt].line = actual_line;
+                    bps[*bp_cnt].enabled = false;
+                    bps[*bp_cnt].is_func_bp = false;
+                    snprintf(bps[*bp_cnt].file, sizeof(bps[*bp_cnt].file), "%s", src_path);
+                    snprintf(bps[*bp_cnt].condition, sizeof(bps[*bp_cnt].condition), "%s", cond);
+                    dap_enable_bp(pid, &bps[*bp_cnt]);
+                    verified = bps[*bp_cnt].enabled;
+                    (*bp_cnt)++;
+                }
+                pos += (size_t)snprintf(resp + pos, sizeof(resp) - pos,
+                    "%s{\"id\":%d,\"verified\":%s,\"line\":%u}",
+                    first ? "" : ",", assigned_id, verified ? "true" : "false", actual_line);
+                first = false;
+            }
+            p = dap_skip_val(p);
+            p = dap_skip_ws(p);
+            if (*p == ',') p = dap_skip_ws(p + 1);
+        }
+    }
+    snprintf(resp + pos, sizeof(resp) - pos, "]}");
+    dap_send_response(seq_buf, cmd, true, resp, NULL);
+}
+
+static bool dap_wait_running_child(pid_t pid, bool attached, int out_fd, DapInBuf *in,
+                                   const DapDbgInfo *dbg, DapBp *bps, size_t *bp_cnt,
+                                   bool *alive, bool *running, int *out_st) {
+    for (;;) {
+        int st = 0;
+        pid_t wr = waitpid(pid, &st, WNOHANG);
+        if (wr > 0) {
+            dap_drain_output(out_fd);
+            *out_st = st;
+            return true;
+        }
+        if (wr < 0) {
+            dap_drain_output(out_fd);
+            *out_st = 0;
+            return false;
+        }
+
+        dap_poll_stdin_nonblock(in, out_fd);
+        for (;;) {
+            char peek_cmd[128] = "";
+            if (!dap_peek_frame_cmd(in, peek_cmd, sizeof(peek_cmd))) break;
+            if (strcmp(peek_cmd, "pause") != 0 &&
+                strcmp(peek_cmd, "terminate") != 0 &&
+                strcmp(peek_cmd, "setBreakpoints") != 0 &&
+                strcmp(peek_cmd, "threads") != 0) {
+                /* Leave sequential post-stop commands queued until target stops */
+                break;
+            }
+            char *cmd_body = dap_try_pop_frame(in);
+            if (!cmd_body) break;
+            char seq_buf[64] = "0", cmd[128] = "";
+            dap_get_field(cmd_body, "seq", seq_buf, sizeof(seq_buf), false);
+            dap_get_field(cmd_body, "command", cmd, sizeof(cmd), false);
+            if (strcmp(cmd, "pause") == 0) {
+                kill(pid, SIGSTOP);
+                int pst = 0;
+                waitpid(pid, &pst, 0);
+                dap_drain_output(out_fd);
+                dap_send_response(seq_buf, cmd, true, NULL, NULL);
+                if (WIFEXITED(pst) || WIFSIGNALED(pst)) {
+                    int code = WIFEXITED(pst) ? WEXITSTATUS(pst) : 128;
+                    char eb[128];
+                    snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", code);
+                    dap_send_event("exited", eb);
+                    dap_send_event("terminated", NULL);
+                    *alive = false;
+                } else {
+                    dap_send_event("stopped", "{\"reason\":\"pause\",\"threadId\":1,\"allThreadsStopped\":true}");
+                }
+                free(cmd_body);
+                return false;
+            } else if (strcmp(cmd, "terminate") == 0) {
+                kill(pid, SIGSTOP);
+                int pst = 0;
+                waitpid(pid, &pst, 0);
+                for (size_t i = 0; i < *bp_cnt; i++) dap_disable_bp(pid, &bps[i]);
+                if (attached) {
+                    ptrace(PTRACE_DETACH, pid, NULL, NULL);
+                } else {
+                    ptrace(PTRACE_KILL, pid, NULL, NULL);
+                    waitpid(pid, &pst, 0);
+                }
+                dap_drain_output(out_fd);
+                *alive = false;
+                dap_send_response(seq_buf, cmd, true, NULL, NULL);
+                dap_send_event("terminated", NULL);
+                (void)running;
+                free(cmd_body);
+                return false;
+            } else if (strcmp(cmd, "setBreakpoints") == 0) {
+                kill(pid, SIGSTOP);
+                int pst = 0;
+                waitpid(pid, &pst, 0);
+                if (!WIFEXITED(pst) && !WIFSIGNALED(pst)) {
+                    dap_handle_set_breakpoints(seq_buf, cmd, cmd_body, pid, true, dbg, bps, bp_cnt);
+                    ptrace(PTRACE_CONT, pid, NULL, NULL);
+                } else {
+                    dap_send_response(seq_buf, cmd, false, NULL, "Target exited");
+                    *out_st = pst;
+                    free(cmd_body);
+                    return true;
+                }
+            } else if (strcmp(cmd, "threads") == 0) {
+                dap_send_response(seq_buf, cmd, true, "{\"threads\":[{\"id\":1,\"name\":\"main\"}]}", NULL);
+            }
+            free(cmd_body);
+        }
+    }
+}
+
+static void dap_continue_child(pid_t pid, bool attached, int out_fd, DapInBuf *in,
+                               const DapDbgInfo *dbg, DapBp *bps, size_t *bp_cnt,
+                               bool *alive, bool *running, bool step_one, bool break_on_exc) {
     if (!*alive) return;
     for (;;) {
         struct user_regs_struct regs;
         if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0) {
-            for (size_t i = 0; i < bp_cnt; i++) {
+            for (size_t i = 0; i < *bp_cnt; i++) {
                 if (bps[i].enabled && bps[i].addr == regs.rip) {
                     int st = 0;
                     dap_step_past_bp(pid, &bps[i], &st);
+                    dap_drain_output(out_fd);
                     if (WIFEXITED(st)) {
                         char eb[128];
                         snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", WEXITSTATUS(st));
@@ -671,14 +1128,31 @@ static void dap_continue_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, siz
         }
         ptrace(step_one ? PTRACE_SINGLESTEP : PTRACE_CONT, pid, NULL, NULL);
         int st = 0;
-        if (waitpid(pid, &st, 0) < 0 || WIFEXITED(st)) {
-            int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-            char eb[128];
-            snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", code);
-            dap_send_event("exited", eb);
-            dap_send_event("terminated", NULL);
-            *alive = false;
-            return;
+        if (step_one) {
+            if (waitpid(pid, &st, 0) < 0 || WIFEXITED(st)) {
+                dap_drain_output(out_fd);
+                int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                char eb[128];
+                snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", code);
+                dap_send_event("exited", eb);
+                dap_send_event("terminated", NULL);
+                *alive = false;
+                return;
+            }
+            dap_drain_output(out_fd);
+        } else {
+            if (!dap_wait_running_child(pid, attached, out_fd, in, dbg, bps, bp_cnt, alive, running, &st)) {
+                return;
+            }
+            if (WIFEXITED(st)) {
+                int code = WEXITSTATUS(st);
+                char eb[128];
+                snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", code);
+                dap_send_event("exited", eb);
+                dap_send_event("terminated", NULL);
+                *alive = false;
+                return;
+            }
         }
         if (WIFSIGNALED(st)) {
             dap_send_event("exited", "{\"exitCode\":128}");
@@ -691,7 +1165,7 @@ static void dap_continue_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, siz
             if (sig == SIGTRAP && ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0) {
                 uint64_t hit = step_one ? regs.rip : (regs.rip - 1);
                 DapBp *hit_bp = NULL;
-                for (size_t i = 0; i < bp_cnt; i++) {
+                for (size_t i = 0; i < *bp_cnt; i++) {
                     if (bps[i].enabled && bps[i].addr == hit) {
                         hit_bp = &bps[i];
                         break;
@@ -704,7 +1178,6 @@ static void dap_continue_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, siz
                     }
                     if (!step_one && hit_bp->condition[0] &&
                         !dap_eval_condition(pid, dbg, &regs, hit_bp->condition)) {
-                        /* Condition false: silently continue past this breakpoint */
                         continue;
                     }
                     char sb[256];
@@ -728,8 +1201,9 @@ static void dap_continue_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, siz
     }
 }
 
-static void dap_step_out_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, size_t bp_cnt,
-                               bool *alive, bool break_on_exc) {
+static void dap_step_out_child(pid_t pid, bool attached, int out_fd, DapInBuf *in,
+                               const DapDbgInfo *dbg, DapBp *bps, size_t *bp_cnt,
+                               bool *alive, bool *running, bool break_on_exc) {
     if (!*alive) return;
     struct user_regs_struct regs;
     if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0 && regs.rbp >= 0x1000ULL) {
@@ -737,11 +1211,11 @@ static void dap_step_out_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, siz
         long ret_ip = ptrace(PTRACE_PEEKDATA, pid, (void *)(uintptr_t)(regs.rbp + 8), NULL);
         if (errno == 0 && (uint64_t)ret_ip >= 0x400000ULL) {
             uint64_t ret_addr = (uint64_t)ret_ip;
-            /* Step off any breakpoint currently under RIP */
-            for (size_t i = 0; i < bp_cnt; i++) {
+            for (size_t i = 0; i < *bp_cnt; i++) {
                 if (bps[i].enabled && bps[i].addr == regs.rip) {
                     int st = 0;
                     dap_step_past_bp(pid, &bps[i], &st);
+                    dap_drain_output(out_fd);
                     if (WIFEXITED(st)) {
                         char eb[128];
                         snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", WEXITSTATUS(st));
@@ -762,7 +1236,7 @@ static void dap_step_out_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, siz
 
             for (int iter = 0; iter < 1024; iter++) {
                 bool existing = false;
-                for (size_t i = 0; i < bp_cnt; i++) {
+                for (size_t i = 0; i < *bp_cnt; i++) {
                     if (bps[i].enabled && bps[i].addr == ret_addr) { existing = true; break; }
                 }
                 DapBp temp_bp = {0};
@@ -772,8 +1246,13 @@ static void dap_step_out_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, siz
                 }
                 ptrace(PTRACE_CONT, pid, NULL, NULL);
                 int st = 0;
-                if (waitpid(pid, &st, 0) < 0 || WIFEXITED(st)) {
-                    int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                bool ok_wait = dap_wait_running_child(pid, attached, out_fd, in, dbg, bps, bp_cnt, alive, running, &st);
+                if (!ok_wait) {
+                    if (temp_bp.enabled && *alive) dap_disable_bp(pid, &temp_bp);
+                    return;
+                }
+                if (WIFEXITED(st)) {
+                    int code = WEXITSTATUS(st);
                     char eb[128];
                     snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", code);
                     dap_send_event("exited", eb);
@@ -799,7 +1278,7 @@ static void dap_step_out_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, siz
                             return;
                         }
                         DapBp *hit_bp = NULL;
-                        for (size_t i = 0; i < bp_cnt; i++) {
+                        for (size_t i = 0; i < *bp_cnt; i++) {
                             if (bps[i].enabled && bps[i].addr == hit) {
                                 hit_bp = &bps[i];
                                 break;
@@ -812,6 +1291,7 @@ static void dap_step_out_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, siz
                                 !dap_eval_condition(pid, dbg, &regs, hit_bp->condition)) {
                                 int pst = 0;
                                 dap_step_past_bp(pid, hit_bp, &pst);
+                                dap_drain_output(out_fd);
                                 if (WIFEXITED(pst)) {
                                     char eb[128];
                                     snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", WEXITSTATUS(pst));
@@ -848,10 +1328,10 @@ static void dap_step_out_child(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, siz
             return;
         }
     }
-    dap_continue_child(pid, dbg, bps, bp_cnt, alive, true, break_on_exc);
+    dap_continue_child(pid, attached, out_fd, in, dbg, bps, bp_cnt, alive, running, true, break_on_exc);
 }
 
-static void dap_step_line(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, size_t bp_cnt,
+static void dap_step_line(pid_t pid, int out_fd, const DapDbgInfo *dbg, DapBp *bps, size_t bp_cnt,
                           bool *alive, bool step_over, bool break_on_exc) {
     if (!*alive) return;
     struct user_regs_struct start_regs;
@@ -863,7 +1343,6 @@ static void dap_step_line(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, size_t b
         struct user_regs_struct regs;
         if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) != 0) break;
 
-        /* Step off active BP at current RIP if present */
         bool stepped = false;
         int st = 0;
         for (size_t i = 0; i < bp_cnt; i++) {
@@ -877,6 +1356,7 @@ static void dap_step_line(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, size_t b
             ptrace(PTRACE_SINGLESTEP, pid, NULL, NULL);
             if (waitpid(pid, &st, 0) < 0) break;
         }
+        dap_drain_output(out_fd);
         if (WIFEXITED(st)) {
             char eb[128];
             snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", WEXITSTATUS(st));
@@ -901,7 +1381,6 @@ static void dap_step_line(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, size_t b
         }
         if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) != 0) break;
 
-        /* Check if landed on user breakpoint */
         for (size_t i = 0; i < bp_cnt; i++) {
             if (bps[i].enabled && bps[i].addr == regs.rip) {
                 if (!bps[i].condition[0] || dap_eval_condition(pid, dbg, &regs, bps[i].condition)) {
@@ -915,7 +1394,6 @@ static void dap_step_line(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, size_t b
             }
         }
 
-        /* If step_over stepped into a deeper call frame, return cleanly to caller via temp BP */
         if (step_over && start_lr && regs.rbp < start_rbp && regs.rbp >= 0x1000ULL) {
             errno = 0;
             long ret_ip = ptrace(PTRACE_PEEKDATA, pid, (void *)(uintptr_t)(regs.rbp + 8), NULL);
@@ -934,6 +1412,7 @@ static void dap_step_line(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, size_t b
                     ptrace(PTRACE_CONT, pid, NULL, NULL);
                     int cst = 0;
                     if (waitpid(pid, &cst, 0) < 0 || WIFEXITED(cst)) {
+                        dap_drain_output(out_fd);
                         int code = WIFEXITED(cst) ? WEXITSTATUS(cst) : -1;
                         char eb[128];
                         snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", code);
@@ -942,6 +1421,7 @@ static void dap_step_line(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, size_t b
                         *alive = false;
                         return;
                     }
+                    dap_drain_output(out_fd);
                     if (tmp.enabled) dap_disable_bp(pid, &tmp);
                     if (WIFSIGNALED(cst)) {
                         dap_send_event("exited", "{\"exitCode\":128}");
@@ -972,6 +1452,7 @@ static void dap_step_line(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, size_t b
                                     !dap_eval_condition(pid, dbg, &regs, hit_bp->condition)) {
                                     int pst = 0;
                                     dap_step_past_bp(pid, hit_bp, &pst);
+                                    dap_drain_output(out_fd);
                                     if (WIFEXITED(pst)) {
                                         char eb[128];
                                         snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", WEXITSTATUS(pst));
@@ -1020,17 +1501,68 @@ static void dap_step_line(pid_t pid, const DapDbgInfo *dbg, DapBp *bps, size_t b
     dap_send_event("stopped", "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
 }
 
-static size_t dap_clear_bp_kind(pid_t pid, bool alive, DapBp *bps, size_t bp_cnt, bool is_func) {
-    size_t keep = 0;
+static void dap_advance_to_entry_line(pid_t pid, int out_fd, const DapDbgInfo *dbg,
+                                      DapBp *bps, size_t bp_cnt, bool *alive) {
+    if (!*alive || pid <= 0) return;
+    uint64_t target = dap_find_entry_line_addr(dbg);
+    if (target == 0) {
+        dap_send_event("stopped", "{\"reason\":\"entry\",\"threadId\":1,\"allThreadsStopped\":true}");
+        return;
+    }
+    struct user_regs_struct regs;
+    if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0 && regs.rip == target) {
+        dap_send_event("stopped", "{\"reason\":\"entry\",\"threadId\":1,\"allThreadsStopped\":true}");
+        return;
+    }
+    bool has_bp = false;
     for (size_t i = 0; i < bp_cnt; i++) {
-        if (bps[i].is_func_bp == is_func) {
-            if (alive) dap_disable_bp(pid, &bps[i]);
-        } else {
-            if (keep != i) bps[keep] = bps[i];
-            keep++;
+        if (bps[i].enabled && bps[i].addr == target) { has_bp = true; break; }
+    }
+    DapBp tmp = {0};
+    if (!has_bp) {
+        tmp.addr = target;
+        dap_enable_bp(pid, &tmp);
+    }
+    for (int iter = 0; iter < 64; iter++) {
+        ptrace(PTRACE_CONT, pid, NULL, NULL);
+        int st = 0;
+        if (waitpid(pid, &st, 0) < 0 || WIFEXITED(st)) {
+            dap_drain_output(out_fd);
+            if (tmp.enabled) dap_disable_bp(pid, &tmp);
+            int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+            char eb[128];
+            snprintf(eb, sizeof(eb), "{\"exitCode\":%d}", code);
+            dap_send_event("exited", eb);
+            dap_send_event("terminated", NULL);
+            *alive = false;
+            return;
+        }
+        dap_drain_output(out_fd);
+        if (WIFSIGNALED(st)) {
+            if (tmp.enabled) dap_disable_bp(pid, &tmp);
+            dap_send_event("exited", "{\"exitCode\":128}");
+            dap_send_event("terminated", NULL);
+            *alive = false;
+            return;
+        }
+        if (WIFSTOPPED(st)) {
+            int sig = WSTOPSIG(st);
+            if (sig == SIGTRAP && ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0) {
+                uint64_t hit = regs.rip - 1;
+                if (tmp.enabled) dap_disable_bp(pid, &tmp);
+                regs.rip = hit;
+                ptrace(PTRACE_SETREGS, pid, NULL, &regs);
+                dap_send_event("stopped", "{\"reason\":\"entry\",\"threadId\":1,\"allThreadsStopped\":true}");
+                return;
+            }
+            if (sig == SIGSTOP || sig == SIGCHLD || sig == SIGCONT) continue;
+            if (tmp.enabled) dap_disable_bp(pid, &tmp);
+            dap_send_event("stopped", "{\"reason\":\"entry\",\"threadId\":1,\"allThreadsStopped\":true}");
+            return;
         }
     }
-    return keep;
+    if (tmp.enabled) dap_disable_bp(pid, &tmp);
+    dap_send_event("stopped", "{\"reason\":\"entry\",\"threadId\":1,\"allThreadsStopped\":true}");
 }
 
 int dap_cmd(int argc, char **argv) {
@@ -1043,31 +1575,18 @@ int dap_cmd(int argc, char **argv) {
     size_t bp_cnt = 0;
     memset(bps, 0, sizeof(bps));
     pid_t pid = -1;
+    int child_out_fd = -1;
     bool alive = false;
     bool attached = false;
     bool stop_on_entry = false;
     bool break_on_exc = true;
     char program_path[1024] = "";
+    DapInBuf inbuf = {0};
 
     bool running = true;
     while (running) {
-        char line[1024];
-        long clen = -1;
-        while (fgets(line, sizeof(line), stdin)) {
-            if (strcmp(line, "\r\n") == 0 || strcmp(line, "\n") == 0) break;
-            if (strncasecmp(line, "Content-Length:", 15) == 0) clen = atol(line + 15);
-        }
-        if (clen <= 0 || clen > (8L * 1024L * 1024L)) break;
-
-        char *body = (char *)ak_malloc((size_t)clen + 1);
-        size_t got = 0;
-        while (got < (size_t)clen) {
-            size_t n = fread(body + got, 1, (size_t)clen - got, stdin);
-            if (n == 0) break;
-            got += n;
-        }
-        if (got != (size_t)clen) { free(body); break; }
-        body[got] = '\0';
+        char *body = dap_read_frame(&inbuf, child_out_fd);
+        if (!body) break;
 
         char seq_buf[64] = "0", cmd[128] = "";
         dap_get_field(body, "seq", seq_buf, sizeof(seq_buf), false);
@@ -1091,6 +1610,7 @@ int dap_cmd(int argc, char **argv) {
             stop_on_entry = (strcmp(soe, "true") == 0);
             snprintf(program_path, sizeof(program_path), "%s", prog);
 
+            if (child_out_fd >= 0) { close(child_out_fd); child_out_fd = -1; }
             dap_dbg_free(&dbg);
             if (!prog[0] || !dap_load_elf(prog, &dbg)) {
                 dap_send_response(seq_buf, cmd, false, NULL, "Failed to load ELF64 executable");
@@ -1112,20 +1632,37 @@ int dap_cmd(int argc, char **argv) {
                         if (*ap == ',') ap = dap_skip_ws(ap + 1);
                     }
                 }
+                int pipefd[2] = {-1, -1};
+                bool has_pipe = (pipe(pipefd) == 0);
                 pid = fork();
                 if (pid == 0) {
-                    dup2(STDERR_FILENO, STDOUT_FILENO);
+                    if (has_pipe) {
+                        close(pipefd[0]);
+                        dup2(pipefd[1], STDOUT_FILENO);
+                        dup2(pipefd[1], STDERR_FILENO);
+                        close(pipefd[1]);
+                    } else {
+                        dup2(STDERR_FILENO, STDOUT_FILENO);
+                    }
                     if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0) _exit(127);
                     execv(prog, launch_args);
                     _exit(127);
                 }
+                if (has_pipe) {
+                    close(pipefd[1]);
+                    int flags = fcntl(pipefd[0], F_GETFL, 0);
+                    if (flags >= 0) fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+                    child_out_fd = pipefd[0];
+                }
                 for (size_t ai = 1; ai < largc; ai++) free(launch_args[ai]);
                 int st = 0;
                 if (pid > 0 && waitpid(pid, &st, 0) >= 0 && WIFSTOPPED(st)) {
+                    ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_EXITKILL);
                     alive = true;
                     attached = false;
                     dap_send_response(seq_buf, cmd, true, NULL, NULL);
                 } else {
+                    if (child_out_fd >= 0) { close(child_out_fd); child_out_fd = -1; }
                     dap_send_response(seq_buf, cmd, false, NULL, "Failed to trace child process");
                 }
             }
@@ -1163,56 +1700,9 @@ int dap_cmd(int argc, char **argv) {
                 dap_send_event("stopped", "{\"reason\":\"attach\",\"threadId\":1,\"allThreadsStopped\":true}");
             }
         } else if (strcmp(cmd, "setBreakpoints") == 0) {
-            bp_cnt = dap_clear_bp_kind(pid, alive, bps, bp_cnt, false);
-            const char *arr = NULL;
-            char resp[16384];
-            size_t pos = (size_t)snprintf(resp, sizeof(resp), "{\"breakpoints\":[");
-            bool first = true;
-            if (dap_find_key_ptr(body, "breakpoints", &arr, true) && *arr == '[') {
-                const char *p = dap_skip_ws(arr + 1);
-                while (*p && *p != ']' && bp_cnt < 128) {
-                    if (*p == '{') {
-                        char lbuf[32] = "0", cond[256] = "";
-                        dap_get_field(p, "line", lbuf, sizeof(lbuf), false);
-                        dap_get_field(p, "condition", cond, sizeof(cond), false);
-                        uint32_t req_line = (uint32_t)strtoul(lbuf, NULL, 10);
-                        uint64_t addr = 0;
-                        uint32_t actual_line = req_line;
-                        for (size_t k = 0; k < dbg.line_count; k++) {
-                            if (dbg.lines[k].line >= req_line &&
-                                (addr == 0 || dbg.lines[k].line < actual_line ||
-                                 (dbg.lines[k].line == actual_line && dbg.lines[k].vaddr < addr))) {
-                                addr = dbg.lines[k].vaddr;
-                                actual_line = dbg.lines[k].line;
-                            }
-                        }
-                        bool verified = false;
-                        int assigned_id = g_next_bp_id++;
-                        if (addr != 0 && alive) {
-                            bps[bp_cnt].id = assigned_id;
-                            bps[bp_cnt].addr = addr;
-                            bps[bp_cnt].line = actual_line;
-                            bps[bp_cnt].enabled = false;
-                            bps[bp_cnt].is_func_bp = false;
-                            snprintf(bps[bp_cnt].condition, sizeof(bps[bp_cnt].condition), "%s", cond);
-                            dap_enable_bp(pid, &bps[bp_cnt]);
-                            verified = bps[bp_cnt].enabled;
-                            bp_cnt++;
-                        }
-                        pos += (size_t)snprintf(resp + pos, sizeof(resp) - pos,
-                            "%s{\"id\":%d,\"verified\":%s,\"line\":%u}",
-                            first ? "" : ",", assigned_id, verified ? "true" : "false", actual_line);
-                        first = false;
-                    }
-                    p = dap_skip_val(p);
-                    p = dap_skip_ws(p);
-                    if (*p == ',') p = dap_skip_ws(p + 1);
-                }
-            }
-            snprintf(resp + pos, sizeof(resp) - pos, "]}");
-            dap_send_response(seq_buf, cmd, true, resp, NULL);
+            dap_handle_set_breakpoints(seq_buf, cmd, body, pid, alive, &dbg, bps, &bp_cnt);
         } else if (strcmp(cmd, "setFunctionBreakpoints") == 0) {
-            bp_cnt = dap_clear_bp_kind(pid, alive, bps, bp_cnt, true);
+            bp_cnt = dap_clear_bp_kind_for_file(pid, alive, bps, bp_cnt, true, NULL);
             const char *arr = NULL;
             char resp[16384];
             size_t pos = (size_t)snprintf(resp, sizeof(resp), "{\"breakpoints\":[");
@@ -1256,6 +1746,7 @@ int dap_cmd(int argc, char **argv) {
                             bps[bp_cnt].line = actual_line;
                             bps[bp_cnt].enabled = false;
                             bps[bp_cnt].is_func_bp = true;
+                            bps[bp_cnt].file[0] = '\0';
                             snprintf(bps[bp_cnt].condition, sizeof(bps[bp_cnt].condition), "%s", cond);
                             dap_enable_bp(pid, &bps[bp_cnt]);
                             verified = bps[bp_cnt].enabled;
@@ -1299,9 +1790,10 @@ int dap_cmd(int argc, char **argv) {
             dap_send_response(seq_buf, cmd, true, NULL, NULL);
             if (alive) {
                 if (stop_on_entry) {
-                    dap_send_event("stopped", "{\"reason\":\"entry\",\"threadId\":1,\"allThreadsStopped\":true}");
+                    dap_advance_to_entry_line(pid, child_out_fd, &dbg, bps, bp_cnt, &alive);
                 } else {
-                    dap_continue_child(pid, &dbg, bps, bp_cnt, &alive, false, break_on_exc);
+                    dap_continue_child(pid, attached, child_out_fd, &inbuf, &dbg, bps, &bp_cnt,
+                                       &alive, &running, false, break_on_exc);
                 }
             }
         } else if (strcmp(cmd, "threads") == 0) {
@@ -1314,17 +1806,25 @@ int dap_cmd(int argc, char **argv) {
                 struct user_regs_struct regs;
                 if (ptrace(PTRACE_GETREGS, pid, NULL, &regs) == 0) {
                     uint64_t ip = regs.rip, bp = regs.rbp;
-                    char *epath = dap_json_escape(program_path);
-                    for (int fr = 0; fr < 32 && ip != 0 && pos + 512 < sizeof(resp); fr++) {
-                        const char *fn = dap_find_func(&dbg, ip);
-                        const DapLineRec *lr = dap_find_line(&dbg, ip);
+                    for (int fr = 0; fr < 32 && ip != 0 && pos + 768 < sizeof(resp); fr++) {
+                        uint64_t lookup_ip = (fr > 0 && ip > 0) ? (ip - 1) : ip;
+                        const char *fn = dap_find_func(&dbg, lookup_ip);
+                        const DapLineRec *lr = dap_find_line(&dbg, lookup_ip);
+                        const char *src_full = dap_src_for_line(&dbg, lr, program_path);
+                        if (!src_full || !src_full[0]) src_full = "<unknown>";
+                        const char *slash = strrchr(src_full, '/');
+                        const char *src_base = slash ? slash + 1 : src_full;
+                        char *esrc_full = dap_json_escape(src_full);
+                        char *esrc_base = dap_json_escape(src_base);
                         char *efn = dap_json_escape(fn);
                         pos += (size_t)snprintf(resp + pos, sizeof(resp) - pos,
                             "%s{\"id\":%d,\"name\":\"%s\",\"line\":%u,\"column\":%u,"
                             "\"instructionPointerReference\":\"0x%llx\",\"source\":{\"name\":\"%s\",\"path\":\"%s\"}}",
                             fr > 0 ? "," : "", fr, efn, lr ? lr->line : 0u, lr ? lr->col : 0u,
-                            (unsigned long long)ip, epath, epath);
+                            (unsigned long long)ip, esrc_base, esrc_full);
                         free(efn);
+                        free(esrc_base);
+                        free(esrc_full);
                         total++;
                         if (bp == 0 || bp < 0x1000) break;
                         errno = 0;
@@ -1335,7 +1835,6 @@ int dap_cmd(int argc, char **argv) {
                         ip = (uint64_t)ret_ip;
                         bp = (uint64_t)next_bp;
                     }
-                    free(epath);
                 }
             }
             snprintf(resp + pos, sizeof(resp) - pos, "],\"totalFrames\":%d}", total);
@@ -1440,18 +1939,21 @@ int dap_cmd(int argc, char **argv) {
             }
         } else if (strcmp(cmd, "continue") == 0) {
             dap_send_response(seq_buf, cmd, true, "{\"allThreadsContinued\":true}", NULL);
-            dap_continue_child(pid, &dbg, bps, bp_cnt, &alive, false, break_on_exc);
+            dap_continue_child(pid, attached, child_out_fd, &inbuf, &dbg, bps, &bp_cnt,
+                               &alive, &running, false, break_on_exc);
         } else if (strcmp(cmd, "next") == 0) {
             dap_send_response(seq_buf, cmd, true, NULL, NULL);
-            dap_step_line(pid, &dbg, bps, bp_cnt, &alive, true, break_on_exc);
+            dap_step_line(pid, child_out_fd, &dbg, bps, bp_cnt, &alive, true, break_on_exc);
         } else if (strcmp(cmd, "stepIn") == 0) {
             dap_send_response(seq_buf, cmd, true, NULL, NULL);
-            dap_step_line(pid, &dbg, bps, bp_cnt, &alive, false, break_on_exc);
+            dap_step_line(pid, child_out_fd, &dbg, bps, bp_cnt, &alive, false, break_on_exc);
         } else if (strcmp(cmd, "stepOut") == 0) {
             dap_send_response(seq_buf, cmd, true, NULL, NULL);
-            dap_step_out_child(pid, &dbg, bps, bp_cnt, &alive, break_on_exc);
+            dap_step_out_child(pid, attached, child_out_fd, &inbuf, &dbg, bps, &bp_cnt,
+                               &alive, &running, break_on_exc);
         } else if (strcmp(cmd, "pause") == 0) {
             if (alive && pid > 0) kill(pid, SIGSTOP);
+            dap_drain_output(child_out_fd);
             dap_send_response(seq_buf, cmd, true, NULL, NULL);
             if (alive) dap_send_event("stopped", "{\"reason\":\"pause\",\"threadId\":1,\"allThreadsStopped\":true}");
         } else if (strcmp(cmd, "terminate") == 0 || strcmp(cmd, "disconnect") == 0) {
@@ -1464,6 +1966,7 @@ int dap_cmd(int argc, char **argv) {
                     int st = 0;
                     waitpid(pid, &st, 0);
                 }
+                dap_drain_output(child_out_fd);
                 alive = false;
             }
             dap_send_response(seq_buf, cmd, true, NULL, NULL);
@@ -1484,6 +1987,8 @@ int dap_cmd(int argc, char **argv) {
             waitpid(pid, &st, 0);
         }
     }
+    if (child_out_fd >= 0) close(child_out_fd);
+    free(inbuf.buf);
     dap_dbg_free(&dbg);
     return 0;
 }

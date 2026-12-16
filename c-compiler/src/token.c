@@ -20,6 +20,7 @@ static const KeywordEntry KEYWORD_TABLE[] = {
     {"return", TOKEN_KW_RETURN, false},
     {"struct", TOKEN_KW_STRUCT, false},
     {"var", TOKEN_KW_VAR, false},
+    {"let", TOKEN_KW_VAR, false},
     {"const", TOKEN_KW_CONST, false},
     {"type", TOKEN_KW_TYPE, false},
     {"enum", TOKEN_KW_ENUM, false},

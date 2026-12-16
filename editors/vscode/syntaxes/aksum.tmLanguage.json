@@ -76,15 +76,15 @@
       "patterns": [
         {
           "name": "keyword.control.aksum",
-          "match": "\\b(if|else|while|for|in|break|continue|return|match|async|await|as|where)\\b|(ከሆነ|ካልሆነ|በሆነ|ለ|ውስጥ|አቁም|ቀጥል|ተመለስ|ጠብቅ)"
+          "match": "\\b(if|else|while|for|in|break|continue|return|switch|case|default|match|defer|async|await|as|where)\\b|(ከሆነ|ሌላ|ካልሆነ|በሆነ|እስከ|ለ|ውስጥ|ሰብስብ|አቁም|ቀጥል|ተመለስ|ወደ|ጉዳይ|ነባሪ|አስተናግድ|ጠብቅ)"
         },
         {
           "name": "keyword.declaration.aksum",
-          "match": "\\b(func|var|const|struct|enum|trait|impl|import|module|extern|unsafe|self|pub)\\b|(ተግባር|ለውጥ|ቋሚ|መዋቅር|ውጭ|ያልተጠበቀ|ክፍል)"
+          "match": "\\b(func|fn|var|let|const|struct|enum|union|type|trait|impl|import|module|extern|unsafe|self|pub)\\b|(ተግባር|ለውጥ|ቋሚ|መዋቅር|መረጃ|ጥምረት|አይነት|ጨምር|ውጭ|ያልተጠበቀ|ክፍል)"
         },
         {
           "name": "constant.language.boolean.aksum",
-          "match": "\\b(true|false|null)\\b|(እውነት|ውሸት|ባዶ)"
+          "match": "\\b(true|false|null)\\b|(እውነት|ሐሰት|ውሸት|ባዶ)"
         }
       ]
     },
@@ -92,7 +92,7 @@
       "patterns": [
         {
           "name": "storage.type.primitive.aksum",
-          "match": "\\b(void|int|i8|i16|i32|i64|u8|u16|u32|u64|float|f32|f64|bool|str|string|char|Future|Option|Result|Ptr|Slice)\\b|(ተስፋ)"
+          "match": "\\b(void|int|i8|i16|i32|i64|u8|u16|u32|u64|float|f32|f64|bool|str|string|char|Future|Option|Result|Ptr|Slice)\\b|(ተስፋ|ኢ32|ኢ64|ቃል|እውነታ)"
         }
       ]
     },
@@ -100,7 +100,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.aksum",
-          "match": "\\b(println|print|len|push|pop|syscall)\\b|(አትም)"
+          "match": "\\b(main|println|print|len|push|pop|syscall)\\b|(ዋና|አትም)"
         }
       ]
     },
@@ -108,7 +108,7 @@
       "patterns": [
         {
           "name": "entity.name.function.aksum",
-          "match": "([A-Za-z_\\u1200-\\u135F][A-Za-z0-9_\\u1200-\\u135F]*)(?=\\s*\\()"
+          "match": "([A-Za-z_\\u1200-\\u135C\\u1380-\\u138F][A-Za-z0-9_\\u1200-\\u135C\\u1380-\\u138F]*)(?=\\s*\\()"
         }
       ]
     },

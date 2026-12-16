@@ -370,11 +370,6 @@ static int find_fn_idx(const IRModule *mod, const char *asm_name) {
     return -1;
 }
 
-static uint32_t find_fn_label(const IRModule *mod, const uint32_t *fn_labels, const char *asm_name) {
-    int f = find_fn_idx(mod, asm_name);
-    return f >= 0 ? fn_labels[f] : UINT32_MAX;
-}
-
 static const IRExternFn *find_extern_fn(const IRModule *mod, const char *name) {
     if (!mod || !name) return NULL;
     for (size_t i = 0; i < mod->extern_fn_count; i++) {
@@ -2287,6 +2282,13 @@ static bool codegen_build_direct_static_exe(const IRModule *mod, const char *exe
         dbg_lines[i].fn_index = raw_lines[i].fn_idx;
     }
 
+    const char **fn_files = mod->function_count > 0
+                                ? (const char **)ak_malloc(mod->function_count * sizeof(const char *))
+                                : NULL;
+    for (size_t f = 0; f < mod->function_count; f++) {
+        fn_files[f] = mod->functions[f].source_file ? mod->functions[f].source_file : mod->source_file;
+    }
+
     Elf64ImageSpec spec = {0};
     spec.text = code.code;
     spec.text_size = code.len;
@@ -2303,9 +2305,12 @@ static bool codegen_build_direct_static_exe(const IRModule *mod, const char *exe
     spec.dbg_line_count = raw_line_count;
     spec.dbg_vars = dbg_vars;
     spec.dbg_var_count = dbg_var_count;
+    spec.dbg_fn_files = fn_files;
+    spec.dbg_fn_count = mod->function_count;
     spec.source_file = mod->source_file;
 
     ok = elf64_write_executable(exe_path, &spec, diags);
+    free(fn_files);
     free(dbg_lines);
     free(syms);
 
@@ -2463,8 +2468,12 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
     const char **fn_names = mod->function_count > 0
                                 ? (const char **)ak_malloc(mod->function_count * sizeof(const char *))
                                 : NULL;
+    const char **fn_files = mod->function_count > 0
+                                ? (const char **)ak_malloc(mod->function_count * sizeof(const char *))
+                                : NULL;
     for (size_t f = 0; f < mod->function_count; f++) {
         fn_names[f] = mod->functions[f].asm_name;
+        fn_files[f] = mod->functions[f].source_file ? mod->functions[f].source_file : mod->source_file;
     }
 
     const char *entry_sym = (opts->entry_symbol && opts->entry_symbol[0]) ? opts->entry_symbol : NULL;
@@ -2499,10 +2508,12 @@ bool codegen_elf64_build_with_opts(const IRModule *mod, const char *out_path,
     lcfg.dbg_vars = dbg_vars;
     lcfg.dbg_var_count = dbg_var_count;
     lcfg.dbg_fn_names = fn_names;
+    lcfg.dbg_fn_files = fn_files;
     lcfg.dbg_fn_count = mod->function_count;
     lcfg.dbg_source_file = mod->source_file;
 
     bool ok = aksum_link(&lcfg, diags);
+    free(fn_files);
     free(fn_names);
     free(rel_lines);
     free(raw_lines);

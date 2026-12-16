@@ -221,6 +221,36 @@ static void fmt_node(StrBuf *sb, const ASTNode *n, int ind) {
             fmt_node(sb, n->as.while_stmt.body, ind);
             sb_appendf(sb, "\n");
             break;
+        case AST_FOR:
+            sb_indent(sb, ind);
+            sb_appendf(sb, "ለ ");
+            if (n->as.for_stmt.init) {
+                fmt_expr(sb, n->as.for_stmt.init);
+            }
+            sb_appendf(sb, "; ");
+            if (n->as.for_stmt.condition) {
+                fmt_expr(sb, n->as.for_stmt.condition);
+            }
+            sb_appendf(sb, "; ");
+            if (n->as.for_stmt.update) {
+                fmt_expr(sb, n->as.for_stmt.update);
+            }
+            sb_appendf(sb, " ");
+            fmt_node(sb, n->as.for_stmt.body, ind);
+            sb_appendf(sb, "\n");
+            break;
+        case AST_FOR_IN:
+            sb_indent(sb, ind);
+            sb_appendf(sb, "ለ %s ውስጥ ", n->as.for_in.variable ? n->as.for_in.variable : "_");
+            fmt_expr(sb, n->as.for_in.iterable);
+            if (n->as.for_in.range_end) {
+                sb_appendf(sb, "%s", n->as.for_in.inclusive ? "..=" : "..");
+                fmt_expr(sb, n->as.for_in.range_end);
+            }
+            sb_appendf(sb, " ");
+            fmt_node(sb, n->as.for_in.body, ind);
+            sb_appendf(sb, "\n");
+            break;
         case AST_BREAK:
             sb_indent(sb, ind);
             sb_appendf(sb, "ሰብስብ\n");

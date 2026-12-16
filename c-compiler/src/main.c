@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 #include "ast.h"
 #include "backend.h"
 #include "codegen_elf64.h"
@@ -24,7 +24,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define AKSUM_VERSION_STR "aksum 3.0.0 (AKSUM 3.0 C11 standalone compiler, targets x86_64-linux / aarch64-linux / wasm32-wasi / wasm32)"
+#define AKSUM_VERSION_STR "aksum 3.0.1 (AKSUM 3.0.1 C11 standalone compiler, targets x86_64-linux / aarch64-linux / wasm32-wasi / wasm32)"
 
 static void print_usage(void) {
     printf("AKSUM Ge'ez Native Compiler & Development Environment\n");
@@ -32,20 +32,20 @@ static void print_usage(void) {
     printf("  aksum new <name> [--template T]  Create a new AKSUM project (cli|lib|net|gui|sys|shared)\n");
     printf("  aksum init                       Initialize aksum.toml in current directory\n");
     printf("  aksum build [files...] [options] Compile file(s), .o/.a/.so, or aksum.toml project\n");
-    printf("  aksum run [file.ak] [-- args]    Build and execute file or project\n");
+    printf("  aksum run [file.ኣክ] [-- args]   Build and execute file or project\n");
     printf("  aksum link <objs...> -o <out>    Independent native ELF64/archive linker\n");
     printf("  aksum ar <out.a> <objs...>       Create static archive (.a)\n");
     printf("  aksum test [path] [options]      Discover and run AKSUM tests\n");
     printf("  aksum clean                      Remove target/ and build caches\n");
-    printf("  aksum check <file.ak>            Typecheck and verify without emitting\n");
+    printf("  aksum check <file.ኣክ>           Typecheck and verify without emitting\n");
     printf("  aksum lint [path] [--strict]     Lint diagnostics & formatting checks\n");
-    printf("  aksum fmt <file.ak> [-w]         Format AKSUM source code\n");
+    printf("  aksum fmt <file.ኣክ> [-w]        Format AKSUM source code\n");
     printf("  aksum target <list|show|info> [triple] Inspect supported native & LLVM targets\n");
     printf("  aksum pkg <subcmd> ...           Package manager (.akpkg); aliases: install, update, package, publish, add, remove\n");
     printf("  aksum doc [path] [-o dir]        Generate Markdown + HTML API docs\n");
     printf("  aksum debug <exe> [-- args]      Interactive ptrace native debugger\n");
     printf("  aksum dap                        Start Debug Adapter Protocol (DAP) server\n");
-    printf("  aksum prof <exe|file.ak>         Statistical PC + rusage native profiler\n");
+    printf("  aksum prof <exe|file.ኣክ>        Statistical PC + rusage native profiler\n");
     printf("  aksum lsp                        Start JSON-RPC 2.0 Language Server\n");
     printf("  aksum doctor                     Verify standalone toolchain health\n");
     printf("  aksum version                    Show compiler version\n");
@@ -86,15 +86,26 @@ static bool has_ext(const char *s, const char *ext) {
 }
 
 static bool is_ak_source(const char *path) {
-    return has_ext(path, ".ak") || has_ext(path, ".aksum") || has_ext(path, ".አክ");
+    return has_ext(path, ".ኣክ") || has_ext(path, ".ak") || has_ext(path, ".aks") || has_ext(path, ".aksum") || has_ext(path, ".አክ");
+}
+
+static const char *resolve_manifest_entry_or_default(const AksumManifest *m) {
+    if (m && m->entry && m->entry[0]) return m->entry;
+    if (file_exists_here("src/main.ኣክ")) return "src/main.ኣክ";
+    if (file_exists_here("src/main.ak")) return "src/main.ak";
+    return "src/main.ኣክ";
 }
 
 static void default_output_name(const char *input_path, const char *suffix, char *out_buf, size_t out_sz) {
     const char *slash = strrchr(input_path, '/');
     const char *base = slash ? slash + 1 : input_path;
     size_t len = strlen(base);
-    if (len > 3 && strcmp(base + len - 3, ".ak") == 0) {
+    if (len > 7 && strcmp(base + len - 7, ".ኣክ") == 0) {
+        len -= 7;
+    } else if (len > 3 && strcmp(base + len - 3, ".ak") == 0) {
         len -= 3;
+    } else if (len > 4 && strcmp(base + len - 4, ".aks") == 0) {
+        len -= 4;
     } else if (len > 6 && strcmp(base + len - 6, ".aksum") == 0) {
         len -= 6;
     } else if (len > 7 && strcmp(base + len - 7, ".አክ") == 0) {
@@ -224,8 +235,25 @@ static bool compile_frontend_to_ir(const char *input_path,
         infer_project_root(input_path, inferred_root, sizeof(inferred_root));
     }
 
+    char entry_dir[4096] = "";
+    if (input_path && input_path[0]) {
+        char *rp = realpath(input_path, NULL);
+        const char *src_p = rp ? rp : input_path;
+        snprintf(entry_dir, sizeof(entry_dir), "%s", src_p);
+        char *sl = strrchr(entry_dir, '/');
+        if (sl) {
+            if (sl == entry_dir) entry_dir[1] = '\0';
+            else *sl = '\0';
+        } else {
+            snprintf(entry_dir, sizeof(entry_dir), ".");
+        }
+        free(rp);
+    }
+
     ModuleSearchConfig mcfg = {0};
     mcfg.project_root = inferred_root;
+    mcfg.entry_dir = entry_dir[0] ? entry_dir : NULL;
+    mcfg.workspace_root = getenv("AKSUM_WORKSPACE_ROOT");
     if (flags) {
         mcfg.std_dir = flags->std_dir;
         mcfg.extra_dirs = flags->extra_dirs;
@@ -375,7 +403,7 @@ static int cmd_fmt(const char *input_path, bool write_in_place) {
     return 0;
 }
 
-static void lint_one_file(const char *path, bool strict, int *files_checked, int *warn_cnt, int *err_cnt) {
+static void lint_one_file(const char *path, const char *std_dir, bool strict, int *files_checked, int *warn_cnt, int *err_cnt) {
     (*files_checked)++;
     DiagList diags;
     diag_list_init(&diags);
@@ -405,10 +433,16 @@ static void lint_one_file(const char *path, bool strict, int *files_checked, int
             formatted_differs = true;
         }
         free(formatted);
+    }
+    ast_free(program);
+    token_list_free(&tokens);
+    free(norm_buf);
+    source_free(&src);
 
-        SemanticContext sctx = {0};
-        semantic_analyze(program, &sctx, &diags);
-        semantic_context_free(&sctx);
+    if (!diag_has_errors(&diags)) {
+        CompileFlags lflags = {0};
+        lflags.std_dir = std_dir;
+        compile_frontend_to_ir(path, NULL, &lflags, &diags, NULL);
     }
     for (size_t i = 0; i < diags.count; i++) {
         if (diags.items[i].severity == DIAG_ERROR) (*err_cnt)++;
@@ -422,18 +456,14 @@ static void lint_one_file(const char *path, bool strict, int *files_checked, int
         if (strict) (*err_cnt)++;
     }
 
-    ast_free(program);
-    token_list_free(&tokens);
-    free(norm_buf);
-    source_free(&src);
     diag_list_free(&diags);
 }
 
-static void lint_walk_path(const char *path, bool strict, int *files_checked, int *warn_cnt, int *err_cnt, int depth) {
+static void lint_walk_path(const char *path, const char *std_dir, bool strict, int *files_checked, int *warn_cnt, int *err_cnt, int depth) {
     struct stat st;
     if (!path || stat(path, &st) != 0 || depth > 8) return;
     if (S_ISREG(st.st_mode)) {
-        if (is_ak_source(path)) lint_one_file(path, strict, files_checked, warn_cnt, err_cnt);
+        if (is_ak_source(path)) lint_one_file(path, std_dir, strict, files_checked, warn_cnt, err_cnt);
         return;
     }
     if (!S_ISDIR(st.st_mode)) return;
@@ -447,19 +477,22 @@ static void lint_walk_path(const char *path, bool strict, int *files_checked, in
             strcmp(ent->d_name, "dist") == 0 || strcmp(ent->d_name, ".aksum") == 0) continue;
         char full[4096];
         snprintf(full, sizeof(full), "%s/%s", path, ent->d_name);
-        lint_walk_path(full, strict, files_checked, warn_cnt, err_cnt, depth + 1);
+        lint_walk_path(full, std_dir, strict, files_checked, warn_cnt, err_cnt, depth + 1);
     }
     closedir(dp);
 }
 
 static int cmd_lint(int argc, char **argv) {
     bool strict = false;
+    const char *std_dir = NULL;
     const char *paths[32];
     size_t path_cnt = 0;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--strict") == 0) strict = true;
+        else if (strcmp(argv[i], "--std-dir") == 0 && i + 1 < argc) std_dir = argv[++i];
+        else if (strncmp(argv[i], "--std-dir=", 10) == 0) std_dir = argv[i] + 10;
         else if (argv[i][0] == '-') {
-            fprintf(stderr, "Usage: aksum lint [path...] [--strict]\n");
+            fprintf(stderr, "Usage: aksum lint [path...] [--strict] [--std-dir <dir>]\n");
             return 1;
         } else if (path_cnt < 32) {
             paths[path_cnt++] = argv[i];
@@ -467,11 +500,11 @@ static int cmd_lint(int argc, char **argv) {
     }
     int checked = 0, warnings = 0, errors = 0;
     if (path_cnt == 0) {
-        if (file_exists_here("src")) lint_walk_path("src", strict, &checked, &warnings, &errors, 0);
-        else lint_walk_path(".", strict, &checked, &warnings, &errors, 0);
+        if (file_exists_here("src")) lint_walk_path("src", std_dir, strict, &checked, &warnings, &errors, 0);
+        else lint_walk_path(".", std_dir, strict, &checked, &warnings, &errors, 0);
     } else {
         for (size_t i = 0; i < path_cnt; i++) {
-            lint_walk_path(paths[i], strict, &checked, &warnings, &errors, 0);
+            lint_walk_path(paths[i], std_dir, strict, &checked, &warnings, &errors, 0);
         }
     }
     printf("aksum lint: checked %d file(s), %d warning(s), %d error(s)\n", checked, warnings, errors);
@@ -738,7 +771,7 @@ static int cmd_project_build_or_run(const char *output_path,
         flags->freestanding = true;
     }
 
-    const char *entry = (m.entry && m.entry[0]) ? m.entry : "src/main.ak";
+    const char *entry = resolve_manifest_entry_or_default(&m);
     const char *profile = (flags->opt_level == 0) ? "debug" : "release";
     char exe_path[4096];
     if (output_path && output_path[0]) {
@@ -1173,7 +1206,10 @@ int main(int argc, char **argv) {
         const char *proj_name = NULL;
         const char *tmpl = "cli";
         for (int i = 2; i < argc; i++) {
-            if ((strcmp(argv[i], "--template") == 0 || strcmp(argv[i], "-t") == 0) && i + 1 < argc) {
+            if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+                printf("Usage: aksum new <project_name> [--template <cli|lib|net|gui|sys|shared>]\n");
+                return 0;
+            } else if ((strcmp(argv[i], "--template") == 0 || strcmp(argv[i], "-t") == 0) && i + 1 < argc) {
                 tmpl = argv[++i];
             } else if (strncmp(argv[i], "--template=", 11) == 0) {
                 tmpl = argv[i] + 11;
@@ -1213,14 +1249,42 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "pkg") == 0) {
         return pkg_cmd_dispatch(argc, argv);
     }
-    if (strcmp(cmd, "install") == 0 || strcmp(cmd, "update") == 0 ||
-        strcmp(cmd, "publish") == 0 || strcmp(cmd, "package") == 0 ||
-        strcmp(cmd, "add") == 0 || strcmp(cmd, "remove") == 0) {
-        const char *mapped = (strcmp(cmd, "package") == 0) ? "build" : cmd;
+    if (strcmp(cmd, "package") == 0) {
+        if (argc >= 3) {
+            const char *sub = argv[2];
+            if (strcmp(sub, "init") == 0 || strcmp(sub, "build") == 0 || strcmp(sub, "pack") == 0 ||
+                strcmp(sub, "publish") == 0 || strcmp(sub, "search") == 0 || strcmp(sub, "keygen") == 0 ||
+                strcmp(sub, "sign") == 0 || strcmp(sub, "verify") == 0 || strcmp(sub, "trust") == 0 ||
+                strcmp(sub, "revoke") == 0 || strcmp(sub, "audit") == 0 || strcmp(sub, "graph") == 0 ||
+                strcmp(sub, "add") == 0 || strcmp(sub, "remove") == 0 || strcmp(sub, "install") == 0 ||
+                strcmp(sub, "update") == 0 || strcmp(sub, "list") == 0 || strcmp(sub, "info") == 0 ||
+                strcmp(sub, "--help") == 0 || strcmp(sub, "-h") == 0 || strcmp(sub, "help") == 0) {
+                char **pargv = (char **)ak_malloc((size_t)(argc + 1) * sizeof(char *));
+                pargv[0] = argv[0];
+                pargv[1] = "pkg";
+                for (int i = 2; i < argc; i++) pargv[i] = argv[i];
+                pargv[argc] = NULL;
+                int rc = pkg_cmd_dispatch(argc, pargv);
+                free(pargv);
+                return rc;
+            }
+        }
         char **pargv = (char **)ak_malloc((size_t)(argc + 2) * sizeof(char *));
         pargv[0] = argv[0];
         pargv[1] = "pkg";
-        pargv[2] = (char *)mapped;
+        pargv[2] = "build";
+        for (int i = 2; i < argc; i++) pargv[i + 1] = argv[i];
+        pargv[argc + 1] = NULL;
+        int rc = pkg_cmd_dispatch(argc + 1, pargv);
+        free(pargv);
+        return rc;
+    }
+    if (strcmp(cmd, "install") == 0 || strcmp(cmd, "update") == 0 ||
+        strcmp(cmd, "publish") == 0 || strcmp(cmd, "add") == 0 || strcmp(cmd, "remove") == 0) {
+        char **pargv = (char **)ak_malloc((size_t)(argc + 2) * sizeof(char *));
+        pargv[0] = argv[0];
+        pargv[1] = "pkg";
+        pargv[2] = (char *)cmd;
         for (int i = 2; i < argc; i++) pargv[i + 1] = argv[i];
         pargv[argc + 1] = NULL;
         int rc = pkg_cmd_dispatch(argc + 1, pargv);
@@ -1355,7 +1419,7 @@ int main(int argc, char **argv) {
                             if (chdir(m.workspace_members[wi]) == 0) {
                                 AksumManifest wm;
                                 if (manifest_load("aksum.toml", &wm, NULL)) {
-                                    if (cmd_check(wm.entry ? wm.entry : "src/main.ak", &flags) != 0) overall = 1;
+                                    if (cmd_check(resolve_manifest_entry_or_default(&wm), &flags) != 0) overall = 1;
                                     manifest_free(&wm);
                                 }
                                 if (chdir(orig_cwd) != 0) { overall = 1; break; }
@@ -1367,13 +1431,13 @@ int main(int argc, char **argv) {
                     manifest_free(&m);
                     return overall;
                 }
-                int rc = cmd_check(m.entry ? m.entry : "src/main.ak", &flags);
+                int rc = cmd_check(resolve_manifest_entry_or_default(&m), &flags);
                 manifest_free(&m);
                 return rc;
             }
         }
         if (!file) {
-            fprintf(stderr, "Usage: aksum check <file.ak>\n");
+            fprintf(stderr, "Usage: aksum check <file.ኣክ>\n");
             return 1;
         }
         return cmd_check(file, &flags);
@@ -1381,7 +1445,7 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "fmt") == 0) {
         if (argc < 3) {
-            fprintf(stderr, "Usage: aksum fmt <file.ak> [-w]\n");
+            fprintf(stderr, "Usage: aksum fmt <file.ኣክ> [-w]\n");
             return 1;
         }
         const char *file = NULL;
@@ -1391,7 +1455,7 @@ int main(int argc, char **argv) {
             else if (!file) file = argv[i];
         }
         if (!file) {
-            fprintf(stderr, "Usage: aksum fmt <file.ak> [-w]\n");
+            fprintf(stderr, "Usage: aksum fmt <file.ኣክ> [-w]\n");
             return 1;
         }
         return cmd_fmt(file, write_in_place);
@@ -1442,7 +1506,7 @@ int main(int argc, char **argv) {
             if (file_exists_here("aksum.toml")) {
                 return cmd_project_build_or_run(output_path, &flags, is_run, prog_argc, prog_argv);
             }
-            fprintf(stderr, "Usage: aksum %s [file.ak] (or run inside a directory with aksum.toml)\n", cmd);
+            fprintf(stderr, "Usage: aksum %s [file.ኣክ] (or run inside a directory with aksum.toml)\n", cmd);
             return 1;
         }
 

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static bool elf_range_ok(uint64_t off, uint64_t sz, size_t total_len) {
     return off <= (uint64_t)total_len && sz <= (uint64_t)total_len - off;
@@ -69,9 +70,20 @@ typedef struct {
 
 static void ob_append(ObjBuf *b, const void *data, size_t n) {
     if (n == 0) return;
-    if (b->len + n > b->cap) {
-        size_t nc = b->cap == 0 ? 512 : b->cap * 2;
-        while (nc < b->len + n) nc *= 2;
+    if (n > SIZE_MAX - b->len) {
+        fprintf(stderr, "aksum elf_obj error: buffer size overflow\n");
+        exit(1);
+    }
+    size_t need = b->len + n;
+    if (need > b->cap) {
+        size_t nc = b->cap == 0 ? 512 : b->cap;
+        while (nc < need) {
+            if (nc > SIZE_MAX / 2) {
+                nc = need;
+                break;
+            }
+            nc *= 2;
+        }
         b->buf = (uint8_t *)ak_realloc(b->buf, nc);
         b->cap = nc;
     }
@@ -470,10 +482,11 @@ bool elf_obj_read_rel_buf(const uint8_t *buf, size_t len, const char *origin,
             continue;
         }
         if (sh->sh_size > AK_MAX_ELF_FILE_SIZE ||
+            sh->sh_addralign > 0x100000ULL ||
             (sh->sh_type != AK_SHT_NOBITS && sh->sh_size > 0 &&
              !elf_range_ok(sh->sh_offset, sh->sh_size, len))) {
             diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
-                     "Object '%s' section '%s' out of bounds", out->origin, sname);
+                     "Object '%s' section '%s' out of bounds or invalid alignment", out->origin, sname);
             free(sec_map);
             free(shdrs);
             elf_obj_free(out);
@@ -614,24 +627,24 @@ bool elf_obj_read_rel_file(const char *path, ElfObj *out, DiagList *diags) {
                  "Cannot open object file '%s': %s", path, strerror(errno));
         return false;
     }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    if (sz <= 0 || (uint64_t)sz > AK_MAX_ELF_FILE_SIZE) {
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > AK_MAX_ELF_FILE_SIZE) {
         fclose(f);
         diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
-                 "Empty or oversized object '%s'", path);
+                 "Empty, non-regular, or oversized object '%s'", path);
         return false;
     }
-    rewind(f);
-    uint8_t *buf = (uint8_t *)ak_malloc((size_t)sz);
-    size_t got = fread(buf, 1, (size_t)sz, f);
+    size_t sz = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)ak_malloc(sz);
+    size_t got = fread(buf, 1, sz, f);
     fclose(f);
-    if (got != (size_t)sz) {
+    if (got != sz) {
         free(buf);
         diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0, "Failed to read object '%s'", path);
         return false;
     }
-    bool ok = elf_obj_read_rel_buf(buf, (size_t)sz, path, out, diags);
+    bool ok = elf_obj_read_rel_buf(buf, sz, path, out, diags);
     free(buf);
     return ok;
 }
@@ -641,16 +654,19 @@ bool elf_obj_read_rel_file(const char *path, ElfObj *out, DiagList *diags) {
 static bool read_file_bytes(const char *path, uint8_t **out_buf, size_t *out_sz) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    if (sz < 0 || (uint64_t)sz > AK_MAX_ELF_FILE_SIZE) { fclose(f); return false; }
-    rewind(f);
-    uint8_t *buf = sz > 0 ? (uint8_t *)ak_malloc((size_t)sz) : NULL;
-    size_t got = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > AK_MAX_ELF_FILE_SIZE) {
+        fclose(f);
+        return false;
+    }
+    size_t sz = (size_t)st.st_size;
+    uint8_t *buf = sz > 0 ? (uint8_t *)ak_malloc(sz) : NULL;
+    size_t got = sz > 0 ? fread(buf, 1, sz, f) : 0;
     fclose(f);
-    if (got != (size_t)sz) { free(buf); return false; }
+    if (got != sz) { free(buf); return false; }
     *out_buf = buf;
-    *out_sz = (size_t)sz;
+    *out_sz = sz;
     return true;
 }
 
@@ -820,8 +836,10 @@ bool elf_ar_read_members(const char *ar_path, ElfObj **out_objs, size_t *out_cou
         memcpy(size_str, hdr + 48, 10);
         size_str[10] = '\0';
         char *endp = NULL;
+        errno = 0;
         unsigned long long parsed_sz = strtoull(size_str, &endp, 10);
-        if (endp == size_str || (*endp != '\0' && *endp != ' ')) {
+        if (errno == ERANGE || strchr(size_str, '-') != NULL ||
+            endp == size_str || (*endp != '\0' && *endp != ' ')) {
             for (size_t j = 0; j < cnt; j++) elf_obj_free(&list[j]);
             free(list); free(buf);
             diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,

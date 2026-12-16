@@ -2138,7 +2138,7 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
     {
         x64_bind_label(b, rt->lbl_file_read);
         x64_push(b, X64_RBP); x64_mov_rr(b, X64_RBP, X64_RSP);
-        x64_sub_ri32(b, X64_RSP, 48);
+        x64_sub_ri32(b, X64_RSP, 192);
         uint32_t l_fail = x64_new_label(b);
         x64_cmp_ri32(b, X64_RDI, 0);
         x64_jcc_lbl(b, X64_CC_E, l_fail);
@@ -2154,23 +2154,28 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_jcc_lbl(b, X64_CC_L, l_fail);
         x64_mov_rbp_store(b, -8, X64_RAX); /* fd */
 
-        /* sys_lseek(fd, 0, SEEK_END=2) -> size */
+        /* sys_fstat(fd, statbuf=[rbp-192]) -> verify S_ISREG and 0 <= st_size <= 64MiB */
         x64_mov_rr(b, X64_RDI, X64_RAX);
-        x64_xor_rr32(b, X64_RSI, X64_RSI);
-        x64_mov_imm32(b, X64_RDX, 2);
-        x64_mov_imm32(b, X64_RAX, 8);
+        x64_lea_rbp(b, X64_RSI, -192);
+        x64_mov_imm32(b, X64_RAX, 5);
         x64_syscall(b);
         uint32_t l_close_fail = x64_new_label(b);
         x64_cmp_ri32(b, X64_RAX, 0);
-        x64_jcc_lbl(b, X64_CC_L, l_close_fail);
-        x64_mov_rbp_store(b, -16, X64_RAX); /* sz */
+        x64_jcc_lbl(b, X64_CC_NE, l_close_fail);
 
-        /* sys_lseek(fd, 0, SEEK_SET=0) */
-        x64_mov_rbp_load(b, X64_RDI, -8);
-        x64_xor_rr32(b, X64_RSI, X64_RSI);
-        x64_xor_rr32(b, X64_RDX, X64_RDX);
-        x64_mov_imm32(b, X64_RAX, 8);
-        x64_syscall(b);
+        /* Linux x86-64 struct stat: st_mode @ +24 (uint32), st_size @ +48 (int64) */
+        x64_lea_rbp(b, X64_RSI, -192);
+        x64_mov_mem32_load_z(b, X64_RAX, X64_RSI, 24);
+        x64_and_ri32(b, X64_RAX, 0xF000);
+        x64_cmp_ri32(b, X64_RAX, 0x8000); /* S_IFREG */
+        x64_jcc_lbl(b, X64_CC_NE, l_close_fail);
+
+        x64_mov_mem_load(b, X64_RAX, X64_RSI, 48);
+        x64_cmp_ri32(b, X64_RAX, 0);
+        x64_jcc_lbl(b, X64_CC_L, l_close_fail);
+        x64_cmp_ri32(b, X64_RAX, 64 * 1024 * 1024);
+        x64_jcc_lbl(b, X64_CC_G, l_close_fail);
+        x64_mov_rbp_store(b, -16, X64_RAX); /* sz */
 
         x64_mov_rbp_load(b, X64_RDI, -16);
         x64_add_ri32(b, X64_RDI, 1);

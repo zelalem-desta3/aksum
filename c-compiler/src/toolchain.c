@@ -137,11 +137,23 @@ static bool run_exec_wait(const char *exe_path, char *const argv[], int *out_exi
 }
 
 bool toolchain_make_temp_dir(char *out_buf, size_t out_sz, DiagList *diags) {
-    char tmpl[] = "/tmp/aksum_XXXXXX";
+    const char *base = getenv("TMPDIR");
+    if (!base || !base[0]) base = "/tmp";
+    char clean_base[512];
+    snprintf(clean_base, sizeof(clean_base), "%s", base);
+    size_t blen = strlen(clean_base);
+    while (blen > 1 && clean_base[blen - 1] == '/') {
+        clean_base[--blen] = '\0';
+    }
+    char tmpl[576];
+    int n = snprintf(tmpl, sizeof(tmpl), "%s/aksum_XXXXXX", clean_base);
+    if (n < 0 || (size_t)n >= sizeof(tmpl)) {
+        snprintf(tmpl, sizeof(tmpl), "/tmp/aksum_XXXXXX");
+    }
     char *dir = mkdtemp(tmpl);
     if (!dir) {
         diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
-                 "Failed to create temporary directory in /tmp: %s", strerror(errno));
+                 "Failed to create temporary directory in '%s': %s", clean_base, strerror(errno));
         return false;
     }
     snprintf(out_buf, out_sz, "%s", dir);

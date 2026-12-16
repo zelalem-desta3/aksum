@@ -119,8 +119,10 @@ func net_send(fd: int, data: str): int {
 
 func net_recv(fd: int, max_bytes: int): str {
     if (max_bytes <= 0) { return ""; }
-    var buf = __ak_alloc(max_bytes + 1);
-    var r = __ak_syscall6(45, fd, buf, max_bytes, 0, 0, 0);
+    var cap = max_bytes;
+    if (cap > 67108864) { cap = 67108864; }
+    var buf = __ak_alloc(cap + 1);
+    var r = __ak_syscall6(45, fd, buf, cap, 0, 0, 0);
     if (r <= 0) {
         __ak_free(buf);
         return "";
@@ -1038,12 +1040,14 @@ func net_tls_send(tls: int, data: str): int {
 
 func net_tls_recv(tls: int, max_bytes: int): str {
     if (tls == 0 || max_bytes <= 0) { return ""; }
+    var cap = max_bytes;
+    if (cap > 67108864) { cap = 67108864; }
     var ssl = __ak_mem_read64(tls, 0);
     var h_ssl = __ak_mem_read64(tls, 32);
     var fn_read = _net_dlsym(h_ssl, "SSL_read");
     if (fn_read == 0) { return ""; }
-    var buf = __ak_alloc(max_bytes + 1);
-    var r = _net_sext32(__ak_ccall(fn_read, ssl, buf, max_bytes, 0, 0, 0));
+    var buf = __ak_alloc(cap + 1);
+    var r = _net_sext32(__ak_ccall(fn_read, ssl, buf, cap, 0, 0, 0));
     if (r <= 0) {
         __ak_free(buf);
         return "";
@@ -1078,6 +1082,34 @@ func net_tls_close(tls: int): void {
     __ak_free(tls);
 }
 
+func _http_sanitize_header_val(s: str): str {
+    var n = __ak_str_byte_len(s);
+    if (n <= 0) { return ""; }
+    var sb = sb_new();
+    var p = __ak_str_ptr(s);
+    var i = 0;
+    while (i < n) {
+        var b = __ak_mem_read8(p, i);
+        if (b >= 32 && b != 127) {
+            sb_append_byte(sb, b);
+        }
+        i += 1;
+    }
+    return sb_finish(sb);
+}
+
+func _http_has_ctl(s: str): bool {
+    var n = __ak_str_byte_len(s);
+    var p = __ak_str_ptr(s);
+    var i = 0;
+    while (i < n) {
+        var b = __ak_mem_read8(p, i);
+        if (b < 32 || b == 127) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
 /// Parses an HTTP/1.1 request into an smap with keys: "method", "target", "path", "query", "body"
 func http_parse_request(raw: str): int {
     var m = smap_new();
@@ -1095,10 +1127,19 @@ func http_parse_request(raw: str): int {
         return 0;
     }
     var req_line = str_split_get(lines, 0);
+    if (_http_has_ctl(req_line)) {
+        smap_free(m);
+        return 0;
+    }
     var parts = str_split(req_line, " ");
     if (len(parts) >= 2) {
-        smap_set_str(m, "method", str_split_get(parts, 0));
+        var method = str_split_get(parts, 0);
         var target = str_split_get(parts, 1);
+        if (__ak_str_byte_len(method) == 0 || __ak_str_byte_len(target) == 0 || _http_has_ctl(target)) {
+            smap_free(m);
+            return 0;
+        }
+        smap_set_str(m, "method", method);
         smap_set_str(m, "target", target);
         var qidx = str_find(target, "?");
         if (qidx >= 0) {
@@ -1119,13 +1160,19 @@ func http_parse_request(raw: str): int {
 }
 
 func http_response(status: int, status_text: str, content_type: str, body: str): str {
+    var code = status;
+    if (code < 100 || code > 599) { code = 500; }
+    var safe_text = _http_sanitize_header_val(status_text);
+    if (__ak_str_byte_len(safe_text) == 0) { safe_text = "OK"; }
+    var safe_ctype = _http_sanitize_header_val(content_type);
+    if (__ak_str_byte_len(safe_ctype) == 0) { safe_ctype = "application/octet-stream"; }
     var sb = sb_new();
     sb_append(sb, "HTTP/1.1 ");
-    sb_append(sb, __ak_i_to_str(status));
+    sb_append(sb, __ak_i_to_str(code));
     sb_append(sb, " ");
-    sb_append(sb, status_text);
+    sb_append(sb, safe_text);
     sb_append(sb, "\r\nContent-Type: ");
-    sb_append(sb, content_type);
+    sb_append(sb, safe_ctype);
     sb_append(sb, "\r\nContent-Length: ");
     sb_append(sb, __ak_i_to_str(__ak_str_byte_len(body)));
     sb_append(sb, "\r\nConnection: close\r\n\r\n");

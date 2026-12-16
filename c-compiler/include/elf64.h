@@ -52,6 +52,8 @@ typedef struct {
     size_t dbg_line_count;
     const Elf64DbgVar *dbg_vars;
     size_t dbg_var_count;
+    const char *const *dbg_fn_files;
+    size_t dbg_fn_count;
     const char *source_file;
 } Elf64ImageSpec;
 

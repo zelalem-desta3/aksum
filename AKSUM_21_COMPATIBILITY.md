@@ -6,7 +6,7 @@
 |---------|---------------|--------------------|
 | Dual Syntax (Ge'ez & English keywords) | **Preserved** | `ተግባር`/`func`, `ለውጥ`/`var`, `ቋሚ`/`const`, `ተመለስ`/`return`, `ከሆነ`/`if`, `ሌላ`/`else`, `በተጨማሪ`/`while`, `ለ`/`for`, `መዋቅር`/`struct`, `ዝርዝር`/`enum`, `ወደ`/`switch`, `ግጥም`/`match`, `አስመጣ`/`import`. |
 | Ethiopic Numerals & UTF-8 Identifiers | **Preserved** | Verified in `test_utf8_and_normalization`, `tests/conformance_v21.ak`, and `tests/aksum_compiler.test.ts`. |
-| Source Extensions | **Preserved** | `.ak`, `.aksum`, `.አክ`. |
+| Source Extensions | **Preserved** | `.ኣክ` (primary native), `.ak`, `.aks`, `.aksum`, `.አክ` (legacy aliases). |
 | AKSUM 1.0 Legacy Constructs | **Preserved** | `func main(): int` colon return syntax coexists with `func main() -> int`; `int`/`str`/`float` alias `i64`/`string`/`f64`. |
 | Web Workbench Parity | **Preserved** | All workbench samples & shared conformance programs produce identical output on `src-web/` and native compiler (`npm test`: 11/11). |
 | `aksum.toml` Manifest | **Preserved** | `2.1` adds `[build] freestanding = true` and `[build] target` validation while preserving 1.0/2.0 manifests. |

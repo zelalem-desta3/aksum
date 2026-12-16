@@ -4,7 +4,7 @@ AKSUM packages use a self-contained POSIX `ustar` archive format (`.akpkg`) impl
 
 ## Commands
 
-- `aksum pkg init`: Scaffold a library package (`aksum.toml` + `src/lib.ak`).
+- `aksum pkg init`: Scaffold a library package (`aksum.toml` + `src/lib.ኣክ`).
 - `aksum pkg build [-o <file.akpkg>]`: Package source files (excluding `target/`, `.aksum/`, `.git/`) deterministically into `target/<name>-<version>.akpkg` and print its SHA-256 digest.
 - `aksum pkg add <name_or_path> [--path <dir_or_akpkg>] [--repo <dir>]`: Verify and extract/copy the dependency into `.aksum/pkgs/<name>/`, update `aksum.toml`, and regenerate `aksum.lock`.
 - `aksum pkg install [--offline] [--repo <dir>]`: Re-verify SHA-256 digests and populate `.aksum/pkgs/` from local archives, directories, or cached `.aksum/pkgs/`.

@@ -1,0 +1,13 @@
+[package]
+name = "demo_c_net"
+version = "3.0.1"
+entry = "src/main.ak"
+description = "AKSUM 3.0.1 Linux epoll + TCP Loopback Framing Utility"
+license = "MIT"
+
+[build]
+opt_level = 2
+target = "x86_64-linux"
+
+[test]
+dir = "tests"

@@ -77,9 +77,20 @@ typedef struct {
 
 static void lv_append(LVec *v, const void *data, size_t n) {
     if (n == 0) return;
-    if (v->len + n > v->cap) {
-        size_t nc = v->cap == 0 ? 512 : v->cap * 2;
-        while (nc < v->len + n) nc *= 2;
+    if (n > SIZE_MAX - v->len) {
+        fprintf(stderr, "aksum linker error: vector size overflow\n");
+        exit(1);
+    }
+    size_t need = v->len + n;
+    if (need > v->cap) {
+        size_t nc = v->cap == 0 ? 512 : v->cap;
+        while (nc < need) {
+            if (nc > SIZE_MAX / 2) {
+                nc = need;
+                break;
+            }
+            nc *= 2;
+        }
         v->buf = (uint8_t *)ak_realloc(v->buf, nc);
         v->cap = nc;
     }
@@ -743,17 +754,16 @@ static bool link_with_script(const LinkConfig *cfg,
                  "Cannot open linker script '%s': %s", cfg->linker_script, strerror(errno));
         return false;
     }
-    if (fseek(sf, 0, SEEK_END) != 0) { fclose(sf); return false; }
-    long ssz = ftell(sf);
-    if (ssz < 0 || ssz > 4 * 1024 * 1024) {
+    struct stat st;
+    if (fstat(fileno(sf), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > (4L * 1024L * 1024L)) {
         fclose(sf);
         diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
-                 "Linker script '%s' is too large or unreadable", cfg->linker_script);
+                 "Linker script '%s' is non-regular, too large, or unreadable", cfg->linker_script);
         return false;
     }
-    rewind(sf);
-    char *script_src = (char *)ak_malloc((size_t)ssz + 1);
-    size_t got = ssz > 0 ? fread(script_src, 1, (size_t)ssz, sf) : 0;
+    size_t ssz = (size_t)st.st_size;
+    char *script_src = (char *)ak_malloc(ssz + 1);
+    size_t got = ssz > 0 ? fread(script_src, 1, ssz, sf) : 0;
     script_src[got] = '\0';
     fclose(sf);
 
@@ -785,7 +795,7 @@ static bool link_with_script(const LinkConfig *cfg,
     /* Pass over top-level script directives */
     while (ok && ld_peek(&ts, 0)->kind != LD_TOK_EOF) {
         const LdTok *tk = ld_peek(&ts, 0);
-        if (tk->kind == LD_TOK_SEMI) { ts->pos++; continue; }
+        if (tk->kind == LD_TOK_SEMI) { ts.pos++; continue; }
         if (tk->kind == LD_TOK_IDENT && tk->text && strcmp(tk->text, "ENTRY") == 0) {
             ts.pos++;
             if (ld_peek(&ts, 0)->kind == LD_TOK_LPAREN) {
@@ -2501,6 +2511,17 @@ bool aksum_link(const LinkConfig *cfg, DiagList *diags) {
             lv_append(&auto_dbg, &rbp_off, 4);
             lv_append(&auto_dbg, &fni, 4);
             lv_append(&auto_dbg, &tid, 4);
+        }
+        if (cfg->dbg_fn_files && cfg->dbg_fn_count > 0) {
+            const char fmagic[4] = {'A', 'K', 'F', 'L'};
+            lv_append(&auto_dbg, fmagic, 4);
+            uint32_t fcnt = (uint32_t)cfg->dbg_fn_count;
+            lv_append(&auto_dbg, &fcnt, 4);
+            for (size_t i = 0; i < cfg->dbg_fn_count; i++) {
+                const char *fp = cfg->dbg_fn_files[i] ? cfg->dbg_fn_files[i] : "";
+                uint32_t foff = lv_add_str(&strtab, fp);
+                lv_append(&auto_dbg, &foff, 4);
+            }
         }
         final_dbg_buf = auto_dbg.buf;
         final_dbg_size = auto_dbg.len;

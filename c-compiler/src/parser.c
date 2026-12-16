@@ -231,22 +231,6 @@ static TypeDesc *parse_type_desc(Parser *p) {
         }
         return fn;
     }
-    if (is_tok_ident(peek(p), "asm", NULL) && peek_n(p, 1)->type == TOKEN_LPAREN) {
-        const Token *at = advance_tok(p);
-        advance_tok(p); /* ( */
-        ASTNode *n = ast_new(AST_ASM, at->line, at->column);
-        if (match_tok(p, TOKEN_STRING)) {
-            const Token *s = previous(p);
-            n->as.inline_asm.code = ak_strdup(s->string_value ? s->string_value : "");
-        } else {
-            const Token *bad = peek(p);
-            diag_add(p->diags, DIAG_ERROR, STAGE_PARSER, bad->line, bad->column,
-                     "Expected string literal inside asm(\"...\")");
-            n->as.inline_asm.code = ak_strdup("");
-        }
-        consume(p, TOKEN_RPAREN, "')' ተጠበቀ (Expected ')')");
-        return n;
-    }
     if (match_tok(p, TOKEN_IDENTIFIER)) {
         const Token *id = previous(p);
         TypeDesc *td = map_builtin_type_desc(p, id->lexeme);
@@ -386,6 +370,7 @@ static bool try_parse_generic_type_args(Parser *p, TypeDesc ***out_args, size_t 
         } else if (p->diags->items[p->diags->count].severity == DIAG_WARNING && p->diags->warning_count > 0) {
             p->diags->warning_count--;
         }
+        free(p->diags->items[p->diags->count].file);
         free(p->diags->items[p->diags->count].message);
     }
     return false;
@@ -544,6 +529,23 @@ static ASTNode *parse_primary(Parser *p) {
         consume(p, TOKEN_LBRACE, "'{' ተጠበቀ");
         cl->as.closure.body = parse_block(p);
         return cl;
+    }
+
+    if (is_tok_ident(peek(p), "asm", NULL) && peek_n(p, 1)->type == TOKEN_LPAREN) {
+        const Token *at = advance_tok(p);
+        advance_tok(p); /* ( */
+        ASTNode *n = ast_new(AST_ASM, at->line, at->column);
+        if (match_tok(p, TOKEN_STRING)) {
+            const Token *s = previous(p);
+            n->as.inline_asm.code = ak_strdup(s->string_value ? s->string_value : "");
+        } else {
+            const Token *bad = peek(p);
+            diag_add(p->diags, DIAG_ERROR, STAGE_PARSER, bad->line, bad->column,
+                     "Expected string literal inside asm(\"...\")");
+            n->as.inline_asm.code = ak_strdup("");
+        }
+        consume(p, TOKEN_RPAREN, "')' ተጠበቀ (Expected ')')");
+        return n;
     }
 
     if (match_tok(p, TOKEN_INTEGER)) {

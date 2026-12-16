@@ -29,6 +29,36 @@ static size_t g_doc_count = 0;
 static size_t g_doc_cap = 0;
 static char g_ws_root[1024] = "";
 
+#define LSP_MAX_CANCELLED 128
+static char g_cancelled_ids[LSP_MAX_CANCELLED][128];
+static size_t g_cancelled_count = 0;
+
+static void lsp_mark_cancelled(const char *id_raw) {
+    if (!id_raw || !id_raw[0]) return;
+    for (size_t i = 0; i < g_cancelled_count; i++) {
+        if (strcmp(g_cancelled_ids[i], id_raw) == 0) return;
+    }
+    if (g_cancelled_count >= LSP_MAX_CANCELLED) {
+        memmove(g_cancelled_ids[0], g_cancelled_ids[1], (LSP_MAX_CANCELLED - 1) * sizeof(g_cancelled_ids[0]));
+        g_cancelled_count = LSP_MAX_CANCELLED - 1;
+    }
+    snprintf(g_cancelled_ids[g_cancelled_count++], sizeof(g_cancelled_ids[0]), "%s", id_raw);
+}
+
+static bool lsp_consume_cancelled(const char *id_raw) {
+    if (!id_raw || !id_raw[0]) return false;
+    for (size_t i = 0; i < g_cancelled_count; i++) {
+        if (strcmp(g_cancelled_ids[i], id_raw) == 0) {
+            for (size_t j = i + 1; j < g_cancelled_count; j++) {
+                memcpy(g_cancelled_ids[j - 1], g_cancelled_ids[j], sizeof(g_cancelled_ids[0]));
+            }
+            g_cancelled_count--;
+            return true;
+        }
+    }
+    return false;
+}
+
 typedef struct {
     char *data;
     size_t len;
@@ -133,12 +163,14 @@ static void lsp_set_doc(const char *uri, const char *text) {
 static char *lsp_read_file_text(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    if (sz < 0 || sz > (4L * 1024L * 1024L)) { fclose(f); return NULL; }
-    rewind(f);
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > (4L * 1024L * 1024L)) {
+        fclose(f);
+        return NULL;
+    }
+    long sz = (long)st.st_size;
     char *buf = (char *)ak_malloc((size_t)sz + 1);
-    size_t n = fread(buf, 1, (size_t)sz, f);
+    size_t n = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
     fclose(f);
     buf[n] = '\0';
     return buf;
@@ -175,7 +207,11 @@ static void lsp_index_workspace_dir(const char *dir, int depth) {
             lsp_index_workspace_dir(full, depth + 1);
         } else if (S_ISREG(st.st_mode)) {
             size_t nl = strlen(ent->d_name);
-            if (nl > 3 && strcmp(ent->d_name + nl - 3, ".ak") == 0) {
+            if ((nl > 7 && strcmp(ent->d_name + nl - 7, ".ኣክ") == 0) ||
+                (nl > 3 && strcmp(ent->d_name + nl - 3, ".ak") == 0) ||
+                (nl > 4 && strcmp(ent->d_name + nl - 4, ".aks") == 0) ||
+                (nl > 6 && strcmp(ent->d_name + nl - 6, ".aksum") == 0) ||
+                (nl > 7 && strcmp(ent->d_name + nl - 7, ".አክ") == 0)) {
                 char *txt = lsp_read_file_text(full);
                 if (txt) {
                     char furi[2080];
@@ -1001,12 +1037,22 @@ static ASTNode *lsp_merge_imports(const char *uri, ASTNode *root_prog, DiagList 
     if (lsp_uri_to_path(uri, doc_path, sizeof(doc_path))) {
         canon_doc = realpath(doc_path, NULL);
     } else {
-        snprintf(doc_path, sizeof(doc_path), "%s/__unsaved.ak", proj_root);
+        snprintf(doc_path, sizeof(doc_path), "%s/__unsaved.ኣክ", proj_root);
     }
     const char *from_path = canon_doc ? canon_doc : doc_path;
 
+    char entry_dir[4096] = "";
+    snprintf(entry_dir, sizeof(entry_dir), "%s", from_path);
+    char *esl = strrchr(entry_dir, '/');
+    if (esl) {
+        if (esl == entry_dir) entry_dir[1] = '\0';
+        else *esl = '\0';
+    }
+
     LspImportCtx ctx = {0};
     ctx.cfg.project_root = proj_root;
+    ctx.cfg.entry_dir = entry_dir[0] ? entry_dir : NULL;
+    ctx.cfg.workspace_root = getenv("AKSUM_WORKSPACE_ROOT");
     ctx.merged = ast_new(AST_PROGRAM, 1, 1);
     ctx.out_diags = out_diags;
     ctx.record_uris = (out_imp_uris != NULL);
@@ -1220,6 +1266,8 @@ static bool find_enclosing_call(const char *src, size_t line0, size_t utf16_col0
 
 int lsp_cmd(void) {
     g_ws_root[0] = '\0';
+    g_cancelled_count = 0;
+    memset(g_cancelled_ids, 0, sizeof(g_cancelled_ids));
     bool running = true;
     while (running) {
         char line[1024];
@@ -1285,20 +1333,29 @@ int lsp_cmd(void) {
                 "\"codeActionProvider\":true,"
                 "\"documentFormattingProvider\":true,"
                 "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\"],\"tokenModifiers\":[]},\"full\":true}"
-                "},\"serverInfo\":{\"name\":\"aksum-lsp\",\"version\":\"2.2.0\"}}}",
+                "},\"serverInfo\":{\"name\":\"aksum-lsp\",\"version\":\"3.0.1\"}}}",
                 has_id ? id_buf : "null");
             lsp_send_buf(&resp);
             lsb_free(&resp);
+        } else if (strcmp(method, "$/cancelRequest") == 0) {
+            const char *pptr = NULL;
+            char cid[128] = "";
+            if (json_obj_find_val_ptr(body, "params", &pptr, false) &&
+                find_top_level_json_raw(pptr, "id", cid, sizeof(cid)) != NULL) {
+                lsp_mark_cancelled(cid);
+            }
         } else if (strcmp(method, "initialized") == 0 || strncmp(method, "$/", 2) == 0) {
             /* Notification: no response */
+        } else if (strcmp(method, "exit") == 0) {
+            running = false;
+        } else if (has_id && strcmp(method, "shutdown") != 0 && lsp_consume_cancelled(id_buf)) {
+            lsp_send_error(id_buf, -32800, "Request cancelled");
         } else if (strcmp(method, "shutdown") == 0) {
             LspStrBuf resp;
             lsb_init(&resp, 128);
             lsb_printf(&resp, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", has_id ? id_buf : "null");
             lsp_send_buf(&resp);
             lsb_free(&resp);
-        } else if (strcmp(method, "exit") == 0) {
-            running = false;
         } else if (strcmp(method, "textDocument/didClose") == 0) {
             if (uri[0]) lsp_close_doc(uri);
         } else if (strcmp(method, "textDocument/didOpen") == 0) {
@@ -1342,6 +1399,24 @@ int lsp_cmd(void) {
                         semantic_context_free(&sctx);
                     }
                     ast_free(prog);
+                    /* Also expose identifier tokens from active buffer even when partial syntax fails */
+                    for (size_t ti = 0; ti < toks.count; ti++) {
+                        if (toks.items[ti].type != TOKEN_IDENTIFIER || !toks.items[ti].lexeme || !toks.items[ti].lexeme[0]) continue;
+                        const char *iname = toks.items[ti].lexeme;
+                        bool dup = false;
+                        for (size_t si = 0; si < syms.count; si++) {
+                            if (strcmp(syms.items[si].name, iname) == 0) { dup = true; break; }
+                        }
+                        if (!dup) {
+                            LspSymbolInfo *dst = symvec_add(&syms);
+                            dst->name = ak_strdup(iname);
+                            dst->kind = ak_strdup("var");
+                            dst->detail = ak_strdup("identifier");
+                            dst->line = toks.items[ti].line;
+                            dst->col = toks.items[ti].column;
+                            dst->len_u16 = lsp_utf16_str_len(iname);
+                        }
+                    }
                 }
                 token_list_free(&toks); free(norm); diag_list_free(&diags);
             }
@@ -1379,20 +1454,55 @@ int lsp_cmd(void) {
                 token_list_free(&dt); free(dn); diag_list_free(&dd);
             }
             LspStrBuf resp;
-            lsb_init(&resp, 2048);
+            lsb_init(&resp, 4096);
             lsb_printf(&resp,
                 "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":["
-                "{\"label\":\"func\",\"kind\":14},{\"label\":\"ተግባር\",\"kind\":14},"
+                "{\"label\":\"func\",\"kind\":14,\"detail\":\"function declaration\"},"
+                "{\"label\":\"fn\",\"kind\":14,\"detail\":\"function declaration (alias)\"},"
+                "{\"label\":\"ተግባር\",\"kind\":14,\"detail\":\"Ge'ez keyword: func / fn\"},"
+                "{\"label\":\"main\",\"kind\":3,\"detail\":\"program entry point\"},"
+                "{\"label\":\"ዋና\",\"kind\":3,\"detail\":\"Ge'ez entry point: main\"},"
+                "{\"label\":\"var\",\"kind\":14,\"detail\":\"mutable variable\"},"
+                "{\"label\":\"let\",\"kind\":14,\"detail\":\"mutable variable (alias)\"},"
+                "{\"label\":\"ለውጥ\",\"kind\":14,\"detail\":\"Ge'ez keyword: var / let\"},"
+                "{\"label\":\"const\",\"kind\":14,\"detail\":\"immutable constant\"},"
+                "{\"label\":\"ቋሚ\",\"kind\":14,\"detail\":\"Ge'ez keyword: const\"},"
+                "{\"label\":\"if\",\"kind\":14,\"detail\":\"conditional branch\"},"
+                "{\"label\":\"ከሆነ\",\"kind\":14,\"detail\":\"Ge'ez keyword: if\"},"
+                "{\"label\":\"else\",\"kind\":14,\"detail\":\"alternative branch\"},"
+                "{\"label\":\"ሌላ\",\"kind\":14,\"detail\":\"Ge'ez keyword: else\"},"
+                "{\"label\":\"while\",\"kind\":14,\"detail\":\"condition loop\"},"
+                "{\"label\":\"እስከ\",\"kind\":14,\"detail\":\"Ge'ez keyword: while\"},"
+                "{\"label\":\"for\",\"kind\":14,\"detail\":\"for / range loop\"},"
+                "{\"label\":\"ለ\",\"kind\":14,\"detail\":\"Ge'ez keyword: for\"},"
+                "{\"label\":\"in\",\"kind\":14,\"detail\":\"range / collection membership\"},"
+                "{\"label\":\"ውስጥ\",\"kind\":14,\"detail\":\"Ge'ez keyword: in\"},"
+                "{\"label\":\"struct\",\"kind\":14,\"detail\":\"struct declaration\"},"
+                "{\"label\":\"መዋቅር\",\"kind\":14,\"detail\":\"Ge'ez keyword: struct\"},"
+                "{\"label\":\"import\",\"kind\":14,\"detail\":\"module import\"},"
+                "{\"label\":\"ጨምር\",\"kind\":14,\"detail\":\"Ge'ez keyword: import\"},"
+                "{\"label\":\"return\",\"kind\":14,\"detail\":\"return from function\"},"
+                "{\"label\":\"ተመለስ\",\"kind\":14,\"detail\":\"Ge'ez keyword: return\"},"
+                "{\"label\":\"print\",\"kind\":3,\"detail\":\"print output\"},"
+                "{\"label\":\"println\",\"kind\":3,\"detail\":\"print output with newline\"},"
+                "{\"label\":\"አትም\",\"kind\":3,\"detail\":\"Ge'ez builtin: print / println\"},"
+                "{\"label\":\"true\",\"kind\":14,\"detail\":\"boolean literal true\"},"
+                "{\"label\":\"እውነት\",\"kind\":14,\"detail\":\"Ge'ez literal: true\"},"
+                "{\"label\":\"false\",\"kind\":14,\"detail\":\"boolean literal false\"},"
+                "{\"label\":\"ሐሰት\",\"kind\":14,\"detail\":\"Ge'ez literal: false\"},"
+                "{\"label\":\"enum\",\"kind\":14},{\"label\":\"መረጃ\",\"kind\":14,\"detail\":\"Ge'ez keyword: enum\"},"
+                "{\"label\":\"break\",\"kind\":14},{\"label\":\"ሰብስብ\",\"kind\":14,\"detail\":\"Ge'ez keyword: break\"},"
+                "{\"label\":\"continue\",\"kind\":14},{\"label\":\"ቀጥል\",\"kind\":14,\"detail\":\"Ge'ez keyword: continue\"},"
+                "{\"label\":\"switch\",\"kind\":14},{\"label\":\"ወደ\",\"kind\":14,\"detail\":\"Ge'ez keyword: switch\"},"
+                "{\"label\":\"case\",\"kind\":14},{\"label\":\"ጉዳይ\",\"kind\":14,\"detail\":\"Ge'ez keyword: case\"},"
+                "{\"label\":\"default\",\"kind\":14},{\"label\":\"ነባሪ\",\"kind\":14,\"detail\":\"Ge'ez keyword: default\"},"
+                "{\"label\":\"defer\",\"kind\":14},{\"label\":\"አስተናግድ\",\"kind\":14,\"detail\":\"Ge'ez keyword: defer\"},"
+                "{\"label\":\"void\",\"kind\":14},{\"label\":\"ባዶ\",\"kind\":14,\"detail\":\"Ge'ez keyword: void\"},"
+                "{\"label\":\"trait\",\"kind\":14},{\"label\":\"impl\",\"kind\":14},"
+                "{\"label\":\"match\",\"kind\":14},{\"label\":\"unsafe\",\"kind\":14},"
                 "{\"label\":\"async\",\"kind\":14},{\"label\":\"await\",\"kind\":14},"
-                "{\"label\":\"ጠብቅ\",\"kind\":14},{\"label\":\"Future\",\"kind\":7},"
-                "{\"label\":\"var\",\"kind\":14},{\"label\":\"ለውጥ\",\"kind\":14},"
-                "{\"label\":\"const\",\"kind\":14},{\"label\":\"ቋሚ\",\"kind\":14},"
-                "{\"label\":\"struct\",\"kind\":14},{\"label\":\"መዋቅር\",\"kind\":14},"
-                "{\"label\":\"enum\",\"kind\":14},{\"label\":\"trait\",\"kind\":14},"
-                "{\"label\":\"impl\",\"kind\":14},{\"label\":\"match\",\"kind\":14},"
-                "{\"label\":\"unsafe\",\"kind\":14},{\"label\":\"import\",\"kind\":14},"
-                "{\"label\":\"println\",\"kind\":3},{\"label\":\"አትም\",\"kind\":3},"
-                "{\"label\":\"return\",\"kind\":14},{\"label\":\"ተመለስ\",\"kind\":14}",
+                "{\"label\":\"ጠብቅ\",\"kind\":14,\"detail\":\"Ge'ez keyword: await\"},"
+                "{\"label\":\"Future\",\"kind\":7}",
                 has_id ? id_buf : "null");
             for (size_t i = 0; i < syms.count; i++) {
                 int k = strcmp(syms.items[i].kind, "func") == 0 ? 3 :
@@ -1414,11 +1524,37 @@ int lsp_cmd(void) {
             find_json_field(body, "label", label, sizeof(label));
             find_json_field(body, "kind", kind_s, sizeof(kind_s));
             find_json_field(body, "detail", detail, sizeof(detail));
-            const char *doc = "AKSUM 2.2 language symbol.";
-            if (strcmp(label, "func") == 0 || strcmp(label, "ተግባር") == 0) {
-                doc = "Declare an AKSUM function (supports Ge'ez `ተግባር` and ASCII `func`).";
-            } else if (strcmp(label, "println") == 0 || strcmp(label, "አትም") == 0) {
-                doc = "Print formatted values followed by a newline.";
+            const char *doc = "AKSUM language symbol.";
+            if (strcmp(label, "func") == 0 || strcmp(label, "fn") == 0 || strcmp(label, "ተግባር") == 0) {
+                doc = "Declare an AKSUM function (`ተግባር` / `func` / `fn`).";
+            } else if (strcmp(label, "main") == 0 || strcmp(label, "ዋና") == 0) {
+                doc = "Program entry-point function (`ዋና` / `main`).";
+            } else if (strcmp(label, "var") == 0 || strcmp(label, "let") == 0 || strcmp(label, "ለውጥ") == 0) {
+                doc = "Declare a mutable variable (`ለውጥ` / `var` / `let`).";
+            } else if (strcmp(label, "const") == 0 || strcmp(label, "ቋሚ") == 0) {
+                doc = "Declare an immutable constant (`ቋሚ` / `const`).";
+            } else if (strcmp(label, "if") == 0 || strcmp(label, "ከሆነ") == 0) {
+                doc = "Conditional branch (`ከሆነ` / `if`).";
+            } else if (strcmp(label, "else") == 0 || strcmp(label, "ሌላ") == 0) {
+                doc = "Alternative conditional branch (`ሌላ` / `else`).";
+            } else if (strcmp(label, "while") == 0 || strcmp(label, "እስከ") == 0) {
+                doc = "Condition-controlled loop (`እስከ` / `while`).";
+            } else if (strcmp(label, "for") == 0 || strcmp(label, "ለ") == 0) {
+                doc = "Loop construct (`ለ` / `for`).";
+            } else if (strcmp(label, "in") == 0 || strcmp(label, "ውስጥ") == 0) {
+                doc = "Range or collection iteration operator (`ውስጥ` / `in`).";
+            } else if (strcmp(label, "struct") == 0 || strcmp(label, "መዋቅር") == 0) {
+                doc = "Declare a composite struct type (`መዋቅር` / `struct`).";
+            } else if (strcmp(label, "import") == 0 || strcmp(label, "ጨምር") == 0) {
+                doc = "Import an AKSUM module (`ጨምር` / `import`).";
+            } else if (strcmp(label, "return") == 0 || strcmp(label, "ተመለስ") == 0) {
+                doc = "Return a value from the current function (`ተመለስ` / `return`).";
+            } else if (strcmp(label, "print") == 0 || strcmp(label, "println") == 0 || strcmp(label, "አትም") == 0) {
+                doc = "Print formatted values to standard output (`አትም` / `print` / `println`).";
+            } else if (strcmp(label, "true") == 0 || strcmp(label, "እውነት") == 0) {
+                doc = "Boolean true literal (`እውነት` / `true`).";
+            } else if (strcmp(label, "false") == 0 || strcmp(label, "ሐሰት") == 0) {
+                doc = "Boolean false literal (`ሐሰት` / `false`).";
             } else if (strcmp(label, "async") == 0 || strcmp(label, "await") == 0 || strcmp(label, "ጠብቅ") == 0) {
                 doc = "Asynchronous coroutine / Future suspension primitive.";
             }
@@ -1485,6 +1621,8 @@ int lsp_cmd(void) {
             }
             const char *src = lsp_get_doc(uri);
             char sym_name[256] = "";
+            TokenType tok_type = TOKEN_ERROR;
+            int64_t tok_int_val = 0;
             TokenList toks = {0};
             char *norm = NULL;
             ASTNode *prog = NULL;
@@ -1494,7 +1632,11 @@ int lsp_cmd(void) {
             if (src && lexer_tokenize(src, strlen(src), &toks, &diags, &norm)) {
                 const char *ref_src = norm ? norm : src;
                 const Token *tok = find_token_at_pos(ref_src, &toks, line0, col0);
-                if (tok && tok->lexeme) snprintf(sym_name, sizeof(sym_name), "%s", tok->lexeme);
+                if (tok && tok->lexeme) {
+                    snprintf(sym_name, sizeof(sym_name), "%s", tok->lexeme);
+                    tok_type = tok->type;
+                    tok_int_val = tok->int_value;
+                }
                 prog = parser_parse(&toks, &diags);
                 if (prog && strcmp(method, "textDocument/definition") != 0 &&
                     strcmp(method, "textDocument/declaration") != 0) {
@@ -1528,8 +1670,63 @@ int lsp_cmd(void) {
                     lsb_append(&resp, "}}}");
                     lsb_free(&md);
                 } else if (sym_name[0]) {
-                    LspStrBuf md; lsb_init(&md, 128);
-                    lsb_printf(&md, "`%s` (AKSUM 2.2 symbol)", sym_name);
+                    const char *kw_doc = NULL;
+                    if (strcmp(sym_name, "func") == 0 || strcmp(sym_name, "fn") == 0 || strcmp(sym_name, "ተግባር") == 0) {
+                        kw_doc = "`ተግባር` / `func` / `fn` — Declare a function.";
+                    } else if (strcmp(sym_name, "main") == 0 || strcmp(sym_name, "ዋና") == 0) {
+                        kw_doc = "`ዋና` / `main` — Program entry-point function.";
+                    } else if (strcmp(sym_name, "var") == 0 || strcmp(sym_name, "let") == 0 || strcmp(sym_name, "ለውጥ") == 0) {
+                        kw_doc = "`ለውጥ` / `var` / `let` — Declare a mutable variable.";
+                    } else if (strcmp(sym_name, "const") == 0 || strcmp(sym_name, "ቋሚ") == 0) {
+                        kw_doc = "`ቋሚ` / `const` — Declare an immutable constant.";
+                    } else if (strcmp(sym_name, "if") == 0 || strcmp(sym_name, "ከሆነ") == 0) {
+                        kw_doc = "`ከሆነ` / `if` — Conditional branch statement.";
+                    } else if (strcmp(sym_name, "else") == 0 || strcmp(sym_name, "ሌላ") == 0) {
+                        kw_doc = "`ሌላ` / `else` — Alternative branch of a conditional.";
+                    } else if (strcmp(sym_name, "while") == 0 || strcmp(sym_name, "እስከ") == 0) {
+                        kw_doc = "`እስከ` / `while` — Condition-controlled loop.";
+                    } else if (strcmp(sym_name, "for") == 0 || strcmp(sym_name, "ለ") == 0) {
+                        kw_doc = "`ለ` / `for` — Loop statement (C-style or `ውስጥ` / `in` range loop).";
+                    } else if (strcmp(sym_name, "in") == 0 || strcmp(sym_name, "ውስጥ") == 0) {
+                        kw_doc = "`ውስጥ` / `in` — Iteration membership / range operator.";
+                    } else if (strcmp(sym_name, "struct") == 0 || strcmp(sym_name, "መዋቅር") == 0) {
+                        kw_doc = "`መዋቅር` / `struct` — Declare a composite data structure.";
+                    } else if (strcmp(sym_name, "import") == 0 || strcmp(sym_name, "ጨምር") == 0) {
+                        kw_doc = "`ጨምር` / `import` — Import an external or local AKSUM module.";
+                    } else if (strcmp(sym_name, "return") == 0 || strcmp(sym_name, "ተመለስ") == 0) {
+                        kw_doc = "`ተመለስ` / `return` — Return from the enclosing function.";
+                    } else if (strcmp(sym_name, "print") == 0 || strcmp(sym_name, "println") == 0 || strcmp(sym_name, "አትም") == 0) {
+                        kw_doc = "`አትም` / `print` / `println` — Builtin output routine.";
+                    } else if (strcmp(sym_name, "true") == 0 || strcmp(sym_name, "እውነት") == 0) {
+                        kw_doc = "`እውነት` / `true` — Boolean true literal (`bool`).";
+                    } else if (strcmp(sym_name, "false") == 0 || strcmp(sym_name, "ሐሰት") == 0) {
+                        kw_doc = "`ሐሰት` / `false` — Boolean false literal (`bool`).";
+                    } else if (strcmp(sym_name, "enum") == 0 || strcmp(sym_name, "መረጃ") == 0) {
+                        kw_doc = "`መረጃ` / `enum` — Declare an enumeration type.";
+                    } else if (strcmp(sym_name, "break") == 0 || strcmp(sym_name, "ሰብስብ") == 0) {
+                        kw_doc = "`ሰብስብ` / `break` — Exit the innermost loop.";
+                    } else if (strcmp(sym_name, "continue") == 0 || strcmp(sym_name, "ቀጥል") == 0) {
+                        kw_doc = "`ቀጥል` / `continue` — Skip to the next loop iteration.";
+                    } else if (strcmp(sym_name, "switch") == 0 || strcmp(sym_name, "ወደ") == 0) {
+                        kw_doc = "`ወደ` / `switch` — Multi-branch value dispatch.";
+                    } else if (strcmp(sym_name, "case") == 0 || strcmp(sym_name, "ጉዳይ") == 0) {
+                        kw_doc = "`ጉዳይ` / `case` — Switch branch arm.";
+                    } else if (strcmp(sym_name, "default") == 0 || strcmp(sym_name, "ነባሪ") == 0) {
+                        kw_doc = "`ነባሪ` / `default` — Default switch fallback arm.";
+                    } else if (strcmp(sym_name, "defer") == 0 || strcmp(sym_name, "አስተናግድ") == 0) {
+                        kw_doc = "`አስተናግድ` / `defer` — Run statement on scope exit (LIFO).";
+                    } else if (strcmp(sym_name, "void") == 0 || strcmp(sym_name, "ባዶ") == 0) {
+                        kw_doc = "`ባዶ` / `void` — Empty return type.";
+                    }
+                    LspStrBuf md; lsb_init(&md, 192);
+                    if (kw_doc) {
+                        lsb_append(&md, kw_doc);
+                    } else if (tok_type == TOKEN_INTEGER && (unsigned char)sym_name[0] >= 0x80) {
+                        lsb_printf(&md, "```aksum\n%s = %lld (Ethiopic integer literal)\n```",
+                                   sym_name, (long long)tok_int_val);
+                    } else {
+                        lsb_printf(&md, "`%s` (AKSUM 3.0.1 symbol)", sym_name);
+                    }
                     lsb_printf(&resp, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":",
                                has_id ? id_buf : "null");
                     lsb_append_json_str(&resp, md.data);

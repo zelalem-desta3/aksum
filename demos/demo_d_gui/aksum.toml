@@ -1,0 +1,13 @@
+[package]
+name = "demo_d_gui"
+version = "3.0.1"
+entry = "src/main.ak"
+description = "AKSUM 3.0.1 Adaptive TUI/X11 Dashboard Demo"
+license = "MIT"
+
+[build]
+opt_level = 2
+target = "x86_64-linux"
+
+[test]
+dir = "tests"

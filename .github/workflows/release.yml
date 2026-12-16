@@ -1,0 +1,49 @@
+name: AKSUM 3.0.1 Release
+
+on:
+  push:
+    tags:
+      - 'v3.*'
+  workflow_dispatch:
+
+jobs:
+  build-and-verify-release:
+    runs-on: ubuntu-24.04
+    env:
+      SOURCE_DATE_EPOCH: '1797033600'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install build & verification packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils python3 openssl
+
+      - name: Install Studio dependencies
+        run: npm ci
+
+      - name: Verify full CI gate & reproducible distribution
+        run: bash scripts/ci_verify.sh
+
+      - name: Build deterministic Studio frontend bundle
+        run: npm run build
+
+      - name: Upload release distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aksum-3.0.1-linux-x86_64
+          path: |
+            dist/aksum-3.0.1-linux-x86_64.tar.gz
+            dist/aksum-3.0.1-linux-x86_64.tar.gz.sha256
+            dist/AKSUM/MANIFEST.json
+            dist/AKSUM/BUILD_METADATA.json
+            dist/AKSUM/SUPPORTED_TARGETS.json
+            dist/AKSUM/SBOM.spdx.json
+            dist/AKSUM/SHA256SUMS

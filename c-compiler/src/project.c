@@ -95,8 +95,8 @@ static void manifest_init_defaults(AksumManifest *m) {
     memset(m, 0, sizeof(*m));
     m->name = ak_strdup("app");
     m->version = ak_strdup("0.1.0");
-    m->entry = ak_strdup("src/main.ak");
-    m->lib_entry = ak_strdup("src/lib.ak");
+    m->entry = ak_strdup("src/main.ኣክ");
+    m->lib_entry = ak_strdup("src/lib.ኣክ");
     m->description = ak_strdup("AKSUM Native project");
     m->license = ak_strdup("MIT");
     m->opt_level = 2;
@@ -220,6 +220,23 @@ bool manifest_load(const char *toml_path, AksumManifest *out, DiagList *diags) {
     return true;
 }
 
+static void toml_fputs_escaped(FILE *f, const char *s) {
+    if (!s) return;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '\\') fputs("\\\\", f);
+        else if (*p == '"') fputs("\\\"", f);
+        else if (*p == '\n' || *p == '\r' || *p == '\t' || *p < 0x20 || *p == 0x7f) fputc(' ', f);
+        else fputc((int)*p, f);
+    }
+}
+
+static void toml_fputs_ident(FILE *f, const char *s) {
+    if (!s || !s[0]) { fputs("dep", f); return; }
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (isalnum(*p) || *p == '_' || *p == '-') fputc((int)*p, f);
+    }
+}
+
 bool manifest_save(const char *toml_path, const AksumManifest *m, DiagList *diags) {
     FILE *f = fopen(toml_path, "wb");
     if (!f) {
@@ -230,41 +247,46 @@ bool manifest_save(const char *toml_path, const AksumManifest *m, DiagList *diag
         return false;
     }
     fprintf(f, "[package]\n");
-    fprintf(f, "name = \"%s\"\n", m->name ? m->name : "app");
-    fprintf(f, "version = \"%s\"\n", m->version ? m->version : "0.1.0");
-    fprintf(f, "entry = \"%s\"\n", m->entry ? m->entry : "src/main.ak");
-    if (m->lib_entry && m->lib_entry[0]) fprintf(f, "lib = \"%s\"\n", m->lib_entry);
-    fprintf(f, "description = \"%s\"\n", m->description ? m->description : "");
-    fprintf(f, "license = \"%s\"\n", m->license ? m->license : "MIT");
+    fputs("name = \"", f); toml_fputs_escaped(f, m->name ? m->name : "app"); fputs("\"\n", f);
+    fputs("version = \"", f); toml_fputs_escaped(f, m->version ? m->version : "0.1.0"); fputs("\"\n", f);
+    fputs("entry = \"", f); toml_fputs_escaped(f, m->entry ? m->entry : "src/main.ኣክ"); fputs("\"\n", f);
+    if (m->lib_entry && m->lib_entry[0]) {
+        fputs("lib = \"", f); toml_fputs_escaped(f, m->lib_entry); fputs("\"\n", f);
+    }
+    fputs("description = \"", f); toml_fputs_escaped(f, m->description ? m->description : ""); fputs("\"\n", f);
+    fputs("license = \"", f); toml_fputs_escaped(f, m->license ? m->license : "MIT"); fputs("\"\n", f);
     fprintf(f, "\n[build]\n");
     if (m->opt_size) fprintf(f, "opt_level = \"s\"\n");
     else fprintf(f, "opt_level = %d\n", m->opt_level);
-    fprintf(f, "target = \"%s\"\n", m->target ? m->target : "x86_64-linux");
+    fputs("target = \"", f); toml_fputs_escaped(f, m->target ? m->target : "x86_64-linux"); fputs("\"\n", f);
     if (m->freestanding) fprintf(f, "freestanding = true\n");
     fprintf(f, "\n[test]\n");
-    fprintf(f, "dir = \"%s\"\n", m->test_dir ? m->test_dir : "tests");
+    fputs("dir = \"", f); toml_fputs_escaped(f, m->test_dir ? m->test_dir : "tests"); fputs("\"\n", f);
     fprintf(f, "\n[dependencies]\n");
     for (size_t i = 0; i < m->dep_count; i++) {
         const AksumDep *d = &m->deps[i];
+        toml_fputs_ident(f, d->name);
         if (d->path && d->path[0]) {
+            fputs(" = { version = \"", f); toml_fputs_escaped(f, d->version ? d->version : "0.1.0");
+            fputs("\", path = \"", f); toml_fputs_escaped(f, d->path);
             if (d->sha256 && d->sha256[0]) {
-                fprintf(f, "%s = { version = \"%s\", path = \"%s\", sha256 = \"%s\" }\n",
-                        d->name, d->version ? d->version : "0.1.0", d->path, d->sha256);
-            } else {
-                fprintf(f, "%s = { version = \"%s\", path = \"%s\" }\n",
-                        d->name, d->version ? d->version : "0.1.0", d->path);
+                fputs("\", sha256 = \"", f); toml_fputs_escaped(f, d->sha256);
             }
+            fputs("\" }\n", f);
         } else if (d->sha256 && d->sha256[0]) {
-            fprintf(f, "%s = { version = \"%s\", sha256 = \"%s\" }\n",
-                    d->name, d->version ? d->version : "0.1.0", d->sha256);
+            fputs(" = { version = \"", f); toml_fputs_escaped(f, d->version ? d->version : "0.1.0");
+            fputs("\", sha256 = \"", f); toml_fputs_escaped(f, d->sha256);
+            fputs("\" }\n", f);
         } else {
-            fprintf(f, "%s = \"%s\"\n", d->name, d->version ? d->version : "0.1.0");
+            fputs(" = \"", f); toml_fputs_escaped(f, d->version ? d->version : "0.1.0");
+            fputs("\"\n", f);
         }
     }
     if (m->workspace_count > 0) {
         fprintf(f, "\n[workspace]\nmembers = [");
         for (size_t i = 0; i < m->workspace_count; i++) {
-            fprintf(f, "%s\"%s\"", i > 0 ? ", " : "", m->workspace_members[i]);
+            if (i > 0) fputs(", ", f);
+            fputc('"', f); toml_fputs_escaped(f, m->workspace_members[i]); fputc('"', f);
         }
         fprintf(f, "]\n");
     }
@@ -390,9 +412,9 @@ int project_cmd_new_ex(const char *name, const char *tmpl) {
     m.name = ak_strdup(pkg_name);
     if (is_lib || is_shared) {
         free(m.entry);
-        m.entry = ak_strdup("src/main.ak");
+        m.entry = ak_strdup("src/main.ኣክ");
         free(m.lib_entry);
-        m.lib_entry = ak_strdup("src/lib.ak");
+        m.lib_entry = ak_strdup("src/lib.ኣክ");
     }
     if (is_sys) {
         m.freestanding = true;
@@ -400,9 +422,9 @@ int project_cmd_new_ex(const char *name, const char *tmpl) {
 
     char toml_path[4096], main_path[4096], lib_path[4096], test_path[4096], readme_path[4096];
     snprintf(toml_path, sizeof(toml_path), "%s/aksum.toml", name);
-    snprintf(main_path, sizeof(main_path), "%s/src/main.ak", name);
-    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.ak", name);
-    snprintf(test_path, sizeof(test_path), "%s/tests/basic_test.ak", name);
+    snprintf(main_path, sizeof(main_path), "%s/src/main.ኣክ", name);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.ኣክ", name);
+    snprintf(test_path, sizeof(test_path), "%s/tests/basic_test.ኣክ", name);
     snprintf(readme_path, sizeof(readme_path), "%s/README.md", name);
 
     DiagList diags;
@@ -422,7 +444,7 @@ int project_cmd_new_ex(const char *name, const char *tmpl) {
             "}\n");
         write_if_missing(main_path,
             "import \"std/io\";\n"
-            "import \"./lib.ak\";\n\n"
+            "import \"./lib.ኣክ\";\n\n"
             "func main(): int {\n"
             "    io_println(lib_greet(\"Library\"));\n"
             "    println(\"lib_add(20, 22) =\", lib_add(20, 22));\n"
@@ -430,7 +452,7 @@ int project_cmd_new_ex(const char *name, const char *tmpl) {
             "}\n");
         write_if_missing(test_path,
             "import \"std/test\";\n"
-            "import \"../src/lib.ak\";\n\n"
+            "import \"../src/lib.ኣክ\";\n\n"
             "func main(): int {\n"
             "    test_suite_begin(\"lib_unit\");\n"
             "    test_eq_i(\"lib_add\", lib_add(20, 22), 42);\n"
@@ -548,7 +570,7 @@ int project_cmd_new_ex(const char *name, const char *tmpl) {
             "}\n");
     } else if (is_shared) {
         write_if_missing(lib_path,
-            "/// Shared library exports (`aksum build --shared src/lib.ak --emit-header target/api.h`)\n\n"
+            "/// Shared library exports (`aksum build --shared src/lib.ኣክ --emit-header target/api.h`)\n\n"
             "@repr(C)\n"
             "struct AkPair {\n"
             "    a: i64,\n"
@@ -560,14 +582,14 @@ int project_cmd_new_ex(const char *name, const char *tmpl) {
             "}\n");
         write_if_missing(main_path,
             "import \"std/io\";\n"
-            "import \"./lib.ak\";\n\n"
+            "import \"./lib.ኣክ\";\n\n"
             "func main(): int {\n"
             "    println(\"ak_exported_sum(19, 23) =\", ak_exported_sum(19, 23));\n"
             "    return 0;\n"
             "}\n");
         write_if_missing(test_path,
             "import \"std/test\";\n"
-            "import \"../src/lib.ak\";\n\n"
+            "import \"../src/lib.ኣክ\";\n\n"
             "func main(): int {\n"
             "    test_suite_begin(\"shared_unit\");\n"
             "    test_eq_i(\"exported_sum\", ak_exported_sum(19, 23), 42);\n"
@@ -616,7 +638,7 @@ int project_cmd_init(const char *dir) {
     snprintf(src_dir, sizeof(src_dir), "%s/src", base);
     snprintf(tst_dir, sizeof(tst_dir), "%s/tests", base);
     snprintf(toml_path, sizeof(toml_path), "%s/aksum.toml", base);
-    snprintf(main_path, sizeof(main_path), "%s/src/main.ak", base);
+    snprintf(main_path, sizeof(main_path), "%s/src/main.ኣክ", base);
 
     project_mkdir_p(src_dir);
     project_mkdir_p(tst_dir);
@@ -823,7 +845,7 @@ static void compute_project_cache_state(const char *project_root,
     }
     sha256_final_hex(&ictx, out_input_hex);
 
-    const char *ver = (opts && opts->compiler_version && opts->compiler_version[0]) ? opts->compiler_version : "2.1.0";
+    const char *ver = (opts && opts->compiler_version && opts->compiler_version[0]) ? opts->compiler_version : "3.0.1";
     AksumSha256 cctx;
     aksum_sha256_init(&cctx);
     char cfg_hdr[256];
@@ -910,7 +932,7 @@ bool project_cache_is_fresh_ex(const char *project_root,
     if (mask != 1023u || cache_v != 2) return false;
     if (!is_valid_hex64(cached_cfg) || !is_valid_hex64(cached_hash)) return false;
 
-    const char *exp_ver = (opts && opts->compiler_version && opts->compiler_version[0]) ? opts->compiler_version : "2.1.0";
+    const char *exp_ver = (opts && opts->compiler_version && opts->compiler_version[0]) ? opts->compiler_version : "3.0.1";
     int exp_opt = opts ? opts->opt_level : 2;
     int exp_sz = (opts && opts->opt_size) ? 1 : 0;
     int exp_fs = (opts && opts->freestanding) ? 1 : 0;
@@ -943,7 +965,7 @@ void project_cache_record_ex(const char *project_root,
     long long src_mtime = 0;
     compute_project_cache_state(project_root, entry_path, output_path, opts, cur_input, cur_cfg, &src_mtime);
 
-    const char *ver = (opts && opts->compiler_version && opts->compiler_version[0]) ? opts->compiler_version : "2.1.0";
+    const char *ver = (opts && opts->compiler_version && opts->compiler_version[0]) ? opts->compiler_version : "3.0.1";
     FILE *f = fopen(cache_path, "wb");
     if (!f) return;
     fprintf(f,
@@ -980,7 +1002,9 @@ void project_cache_record(const char *project_root,
 
 static bool has_ak_ext(const char *name) {
     size_t n = strlen(name);
+    if (n > 7 && strcmp(name + n - 7, ".ኣክ") == 0) return true;
     if (n > 3 && strcmp(name + n - 3, ".ak") == 0) return true;
+    if (n > 4 && strcmp(name + n - 4, ".aks") == 0) return true;
     if (n > 6 && strcmp(name + n - 6, ".aksum") == 0) return true;
     if (n > 7 && strcmp(name + n - 7, ".አክ") == 0) return true;
     return false;
@@ -1035,8 +1059,24 @@ static int run_single_test_file(const char *test_file,
         }
     }
 
+    char entry_dir[4096] = "";
+    if (test_file && test_file[0]) {
+        char *rp = realpath(test_file, NULL);
+        snprintf(entry_dir, sizeof(entry_dir), "%s", rp ? rp : test_file);
+        char *sl = strrchr(entry_dir, '/');
+        if (sl) {
+            if (sl == entry_dir) entry_dir[1] = '\0';
+            else *sl = '\0';
+        } else {
+            snprintf(entry_dir, sizeof(entry_dir), ".");
+        }
+        free(rp);
+    }
+
     ModuleSearchConfig mcfg = {0};
     mcfg.project_root = proj_root;
+    mcfg.entry_dir = entry_dir[0] ? entry_dir : NULL;
+    mcfg.workspace_root = getenv("AKSUM_WORKSPACE_ROOT");
     mcfg.std_dir = std_dir;
     mcfg.extra_dirs = extra_dirs;
     mcfg.extra_dir_count = extra_dir_count;

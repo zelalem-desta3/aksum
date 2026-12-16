@@ -104,7 +104,10 @@ static void scan_file_docs(const char *path, DocList *out) {
 
 static bool ends_with_ak(const char *s) {
     size_t n = strlen(s);
-    return (n > 3 && strcmp(s + n - 3, ".ak") == 0) ||
+    return (n > 7 && strcmp(s + n - 7, ".ኣክ") == 0) ||
+           (n > 3 && strcmp(s + n - 3, ".ak") == 0) ||
+           (n > 4 && strcmp(s + n - 4, ".aks") == 0) ||
+           (n > 6 && strcmp(s + n - 6, ".aksum") == 0) ||
            (n > 7 && strcmp(s + n - 7, ".አክ") == 0);
 }
 

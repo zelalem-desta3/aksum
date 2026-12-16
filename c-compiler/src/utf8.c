@@ -209,6 +209,7 @@ bool utf8_is_combining_mark(uint32_t cp) {
 
 bool utf8_is_geez_letter(uint32_t cp) {
     return (cp >= 0x1200 && cp <= 0x135C) ||
+           (cp >= 0x1380 && cp <= 0x138F) ||
            (cp >= 0x2D80 && cp <= 0x2DDF) ||
            (cp >= 0xAB00 && cp <= 0xAB2F);
 }
@@ -237,9 +238,21 @@ bool utf8_is_ident_continue(uint32_t cp) {
     return utf8_is_ident_start(cp) || utf8_is_digit(cp) || utf8_is_combining_mark(cp);
 }
 
-int64_t utf8_parse_ethiopic_numeral(const char *bytes, size_t len) {
-    int64_t total = 0;
-    int64_t current = 0;
+bool utf8_parse_ethiopic_numeral_checked(const char *bytes, size_t len, int64_t *out_val,
+                                         bool *out_invalid_seq, bool *out_overflow) {
+    if (out_val) *out_val = 0;
+    if (out_invalid_seq) *out_invalid_seq = false;
+    if (out_overflow) *out_overflow = false;
+    if (!bytes || len == 0) {
+        if (out_invalid_seq) *out_invalid_seq = true;
+        return false;
+    }
+
+    uint64_t total = 0;
+    uint64_t current = 0;
+    bool seen_ten = false;
+    bool seen_unit = false;
+    bool seen_hundred = false;
     size_t i = 0;
 
     while (i < len) {
@@ -247,18 +260,65 @@ int64_t utf8_parse_ethiopic_numeral(const char *bytes, size_t len) {
         bool valid = false;
         size_t adv = utf8_decode_strict(bytes + i, len - i, &cp, &valid);
         i += adv;
-        if (!valid) break;
+        if (!valid || !utf8_is_ethiopic_numeral(cp)) {
+            if (out_invalid_seq) *out_invalid_seq = true;
+            return false;
+        }
 
         if (cp >= 0x1369 && cp <= 0x1371) {
-            current += (int64_t)(cp - 0x1369 + 1);
+            if (seen_unit) {
+                if (out_invalid_seq) *out_invalid_seq = true;
+                return false;
+            }
+            seen_unit = true;
+            current += (uint64_t)(cp - 0x1369U + 1U);
         } else if (cp >= 0x1372 && cp <= 0x137A) {
-            current += (int64_t)(cp - 0x1372 + 1) * 10;
+            if (seen_ten || seen_unit) {
+                if (out_invalid_seq) *out_invalid_seq = true;
+                return false;
+            }
+            seen_ten = true;
+            current += (uint64_t)(cp - 0x1372U + 1U) * 10ULL;
         } else if (cp == 0x137B) {
-            current = (current == 0 ? 1 : current) * 100;
+            if (seen_hundred) {
+                if (out_invalid_seq) *out_invalid_seq = true;
+                return false;
+            }
+            seen_hundred = true;
+            seen_ten = false;
+            seen_unit = false;
+            uint64_t mult = (current == 0 ? 1ULL : current);
+            if (mult > (uint64_t)INT64_MAX / 100ULL) {
+                if (out_overflow) *out_overflow = true;
+                return false;
+            }
+            current = mult * 100ULL;
         } else if (cp == 0x137C) {
-            total += (current == 0 ? 1 : current) * 10000;
+            uint64_t base = (total == 0 && current == 0) ? 1ULL : (total + current);
+            if (total > (uint64_t)INT64_MAX - current || base > (uint64_t)INT64_MAX / 10000ULL) {
+                if (out_overflow) *out_overflow = true;
+                return false;
+            }
+            total = base * 10000ULL;
             current = 0;
+            seen_hundred = false;
+            seen_ten = false;
+            seen_unit = false;
         }
     }
-    return total + current;
+
+    if (total > (uint64_t)INT64_MAX - current) {
+        if (out_overflow) *out_overflow = true;
+        return false;
+    }
+    if (out_val) *out_val = (int64_t)(total + current);
+    return true;
+}
+
+int64_t utf8_parse_ethiopic_numeral(const char *bytes, size_t len) {
+    int64_t val = 0;
+    if (!utf8_parse_ethiopic_numeral_checked(bytes, len, &val, NULL, NULL)) {
+        return -1;
+    }
+    return val;
 }

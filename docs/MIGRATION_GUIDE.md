@@ -3,7 +3,7 @@
 ## 1. Compatibility Guarantee
 
 AKSUM 2.1 maintains **source backward compatibility** with valid AKSUM 1.0 and AKSUM 2.0 programs:
-- All `.ak`, `.aksum`, and `.አክ` extensions remain valid.
+- `.ኣክ` is the primary native AKSUM source extension (`src/main.ኣክ` / `src/lib.ኣክ`), with `.ak`, `.aks`, `.aksum`, and `.አክ` retained as optional compatibility aliases.
 - Legacy `func name(x: int): int` colon return syntax coexists cleanly with `func name(x: i64) -> i64` arrow syntax.
 - `int`, `float`, `str` aliases continue to map cleanly to `i64`, `f64`, and `string`.
 - All Ge'ez keywords (`ተግባር`, `ለውጥ`, `ከሆነ`, `ተመለስ`, etc.) and Ethiopic numerals (`፩`..`፼`) remain first-class equivalents.

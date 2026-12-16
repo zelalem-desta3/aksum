@@ -9,9 +9,9 @@ myapp/
   aksum.toml
   aksum.lock            # Generated when dependencies are added/installed
   src/
-    main.ak             # Binary entry point (or src/lib.ak for libraries)
+    main.ኣክ            # Binary entry point (or src/lib.ኣክ for libraries; .ak supported as legacy alias)
   tests/
-    basic_test.ak       # Discovered by `aksum test`
+    basic_test.ኣክ      # Discovered by `aksum test` (`*_test.ኣክ` / `*_test.ak`)
   .aksum/
     cache/build.cache   # Versioned (cache_v=2) SHA-256 + mtime incremental cache
     pkgs/<name>/        # Installed offline dependencies
@@ -27,8 +27,8 @@ myapp/
 [package]
 name = "myapp"
 version = "0.1.0"
-entry = "src/main.ak"
-lib = "src/lib.ak"
+entry = "src/main.ኣክ"
+lib = "src/lib.ኣክ"
 description = "AKSUM Native project"
 license = "MIT"
 

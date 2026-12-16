@@ -438,12 +438,14 @@ export function executeProgram(
     }
   };
 
+  const globalScope = new Map<string, RuntimeVal>();
+
   const execFunction = (fn: FunctionNode, args: RuntimeVal[]): RuntimeVal => {
     const fnScope = new Map<string, RuntimeVal>();
     fn.params.forEach((p, idx) => {
       fnScope.set(p.name, args[idx] ?? 0);
     });
-    const env = [fnScope];
+    const env = [globalScope, fnScope];
     const defers: ASTNode[] = [];
     let result: RuntimeVal = 0;
     try {
@@ -467,6 +469,14 @@ export function executeProgram(
   try {
     const entry = functions.get('ዋና') ?? functions.get('main');
     if (entry) {
+      if (program.statements.length > 0) {
+        const topEnv = [globalScope];
+        for (const s of program.statements) {
+          if (s.kind === 'VarDecl') {
+            execStmt(s, topEnv, []);
+          }
+        }
+      }
       const ret = execFunction(entry, []);
       return {
         stdout,
@@ -474,7 +484,7 @@ export function executeProgram(
         diagnostics,
       };
     } else if (program.statements.length > 0) {
-      const env = [new Map<string, RuntimeVal>()];
+      const env = [globalScope];
       const defers: ASTNode[] = [];
       try {
         for (const s of program.statements) {

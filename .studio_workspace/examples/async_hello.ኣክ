@@ -1,0 +1,10 @@
+// Minimal AKSUM standalone program (.ኣክ)
+func compute(a: int, b: int): int {
+    return a * 3 + b;
+}
+
+func main(): int {
+    var result: int = compute(10, 12);
+    println("compute(10, 12) =", result);
+    return 0;
+}

@@ -1,0 +1,8 @@
+// የአክሱም የሰላምታ ሞጁል (AKSUM Native Greetings Module)
+pub ተግባር ሰላምታ(ስም: str): str {
+    ተመለስ "ሰላም " + ስም + "!"
+}
+
+pub ተግባር የስሪት_መልእክት(): str {
+    ተመለስ "AKSUM Native (.ኣክ)"
+}

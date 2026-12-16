@@ -1,7 +1,7 @@
 CC ?= gcc
 AR ?= ar
-CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -Iinclude
-SAN_FLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude
+CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -Iinclude -ffile-prefix-map=$(CURDIR)/..=.
+SAN_FLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude -ffile-prefix-map=$(CURDIR)/..=.
 LDFLAGS := -ldl
 
 BUILD_DIR := build
@@ -56,7 +56,7 @@ SAN_CLI_BIN := $(BUILD_DIR)/aksum_san
 TEST_BIN := $(BUILD_DIR)/test_compiler
 SAN_TEST_BIN := $(BUILD_DIR)/test_compiler_san
 
-.PHONY: all test test-san clean dist
+.PHONY: all test test-san clean dist repro-check
 
 all: $(CLI_BIN) $(RT_LIB)
 
@@ -76,7 +76,7 @@ $(SAN_RT_OBJ): $(RT_SRC) include/runtime.h | $(SAN_OBJ_DIR)
 	$(CC) $(SAN_FLAGS) -c $(RT_SRC) -o $(SAN_RT_OBJ)
 
 $(RT_LIB): $(RT_OBJ) | $(BUILD_DIR)
-	$(AR) rcs $@ $^
+	$(AR) rcsD $@ $^
 
 $(CLI_BIN): $(LIB_OBJS) $(OBJ_DIR)/main.o $(RT_LIB)
 	$(CC) $(CFLAGS) $(LIB_OBJS) $(OBJ_DIR)/main.o -o $@ $(LDFLAGS)
@@ -98,6 +98,19 @@ test-san: $(SAN_CLI_BIN) $(RT_LIB) $(SAN_TEST_BIN)
 
 dist: $(CLI_BIN)
 	bash ../scripts/build_dist.sh
+
+repro-check:
+	@tdir=$$(mktemp -d "$${TMPDIR:-/tmp}/ak_repro_XXXXXX"); \
+	trap 'rm -rf "$$tdir"' EXIT; \
+	$(MAKE) --no-print-directory BUILD_DIR="$$tdir/b1" all >/dev/null; \
+	$(MAKE) --no-print-directory BUILD_DIR="$$tdir/b2" all >/dev/null; \
+	h1=$$(sha256sum "$$tdir/b1/aksum" | awk '{print $$1}'); \
+	h2=$$(sha256sum "$$tdir/b2/aksum" | awk '{print $$1}'); \
+	r1=$$(sha256sum "$$tdir/b1/libaksum_rt.a" | awk '{print $$1}'); \
+	r2=$$(sha256sum "$$tdir/b2/libaksum_rt.a" | awk '{print $$1}'); \
+	echo "aksum  b1=$$h1 b2=$$h2"; \
+	echo "rt_lib b1=$$r1 r2=$$r2"; \
+	test "$$h1" = "$$h2" && test "$$r1" = "$$r2"
 
 clean:
 	rm -rf $(BUILD_DIR)

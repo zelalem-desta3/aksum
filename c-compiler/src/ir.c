@@ -4093,6 +4093,24 @@ static void lower_function_with_prog(IRModule *mod, const SemanticContext *ctx, 
     fn->align_bytes = fn_ast->as.func.align_bytes;
     fn->asm_name = fn->is_no_mangle ? ak_strdup(eff_name) : ir_mangle_func_name(eff_name);
     fn->export_name = fn_ast->as.func.export_name ? ak_strdup(fn_ast->as.func.export_name) : NULL;
+    {
+        const char *fn_src = NULL;
+        if (program && program->kind == AST_PROGRAM &&
+            fn_ast->source_module_id >= 0 &&
+            (size_t)fn_ast->source_module_id < program->as.program.module_count &&
+            program->as.program.module_paths &&
+            program->as.program.module_paths[fn_ast->source_module_id]) {
+            fn_src = program->as.program.module_paths[fn_ast->source_module_id];
+        } else if (program && program->kind == AST_PROGRAM &&
+                   program->as.program.module_count > 0 &&
+                   program->as.program.module_paths &&
+                   program->as.program.module_paths[program->as.program.module_count - 1]) {
+            fn_src = program->as.program.module_paths[program->as.program.module_count - 1];
+        } else if (mod->source_file) {
+            fn_src = mod->source_file;
+        }
+        fn->source_file = (fn_src && fn_src[0]) ? ak_strdup(fn_src) : NULL;
+    }
     fn->return_type = dt_to_ir(fn_ast->as.func.return_type);
     fn->param_count = (int)fn_ast->as.func.param_count;
 
@@ -4175,6 +4193,7 @@ static void lower_function_with_prog(IRModule *mod, const SemanticContext *ctx, 
         size_t thunk_len = strlen(orig_eff_name) + 24;
         char *thunk_name = (char *)ak_malloc(thunk_len);
         snprintf(thunk_name, thunk_len, "__ak_async_thunk_%s", orig_eff_name);
+        char *orig_src_file = fn->source_file ? ak_strdup(fn->source_file) : NULL;
 
         if (mod->function_count == mod->function_cap) {
             mod->function_cap = mod->function_cap == 0 ? 8 : mod->function_cap * 2;
@@ -4184,6 +4203,7 @@ static void lower_function_with_prog(IRModule *mod, const SemanticContext *ctx, 
         memset(tfn, 0, sizeof(*tfn));
         tfn->name = thunk_name;
         tfn->asm_name = ir_mangle_func_name(thunk_name);
+        tfn->source_file = orig_src_file;
         tfn->return_type = IR_TY_I64;
         tfn->param_count = 1;
         tfn->param_names = (char **)ak_malloc(sizeof(char *));
@@ -4350,7 +4370,7 @@ IRModule *ir_lower(const ASTNode *program, const SemanticContext *ctx, DiagList 
             uint64_t align_b = st->as.var_decl.align_bytes > 0 ? st->as.var_decl.align_bytes : (uint64_t)bal;
             register_global_full(mod, st->as.var_decl.name, NULL,
                                  dt_to_ir(st->inferred_type),
-                                 st->as.var_decl.is_const,
+                                 !st->as.var_decl.is_mutable,
                                  st->as.var_decl.is_no_mangle,
                                  is_static,
                                  st->as.var_decl.section_name,
@@ -4460,6 +4480,7 @@ void ir_module_free(IRModule *mod) {
         free(fn->name);
         free(fn->asm_name);
         free(fn->export_name);
+        free(fn->source_file);
         free(fn->section_name);
         for (int p = 0; p < fn->param_count; p++) free(fn->param_names[p]);
         free(fn->param_names);

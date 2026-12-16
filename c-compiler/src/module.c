@@ -43,10 +43,25 @@ static bool try_with_exts(const char *dir, const char *spec, char *out, size_t o
     snprintf(cand, sizeof(cand), "%s/%s", dir, spec);
     if (try_candidate(cand, out, out_sz)) return true;
 
+    snprintf(cand, sizeof(cand), "%s/%s.ኣክ", dir, spec);
+    if (try_candidate(cand, out, out_sz)) return true;
+
     snprintf(cand, sizeof(cand), "%s/%s.ak", dir, spec);
     if (try_candidate(cand, out, out_sz)) return true;
 
+    snprintf(cand, sizeof(cand), "%s/%s.aks", dir, spec);
+    if (try_candidate(cand, out, out_sz)) return true;
+
+    snprintf(cand, sizeof(cand), "%s/%s.aksum", dir, spec);
+    if (try_candidate(cand, out, out_sz)) return true;
+
     snprintf(cand, sizeof(cand), "%s/%s.አክ", dir, spec);
+    if (try_candidate(cand, out, out_sz)) return true;
+
+    snprintf(cand, sizeof(cand), "%s/%s/mod.ኣክ", dir, spec);
+    if (try_candidate(cand, out, out_sz)) return true;
+
+    snprintf(cand, sizeof(cand), "%s/%s/lib.ኣክ", dir, spec);
     if (try_candidate(cand, out, out_sz)) return true;
 
     snprintf(cand, sizeof(cand), "%s/%s/mod.ak", dir, spec);
@@ -104,6 +119,31 @@ bool module_find_std_dir(const ModuleSearchConfig *cfg, char *out, size_t out_sz
     return false;
 }
 
+static bool path_within_root(const char *canon, const char *root_real) {
+    if (!root_real || root_real[0] == '\0') return true;
+    if (!canon || canon[0] == '\0') return false;
+    size_t rlen = strlen(root_real);
+    if (strcmp(canon, root_real) == 0) return true;
+    if (strncmp(canon, root_real, rlen) == 0) {
+        return root_real[rlen - 1] == '/' || canon[rlen] == '/';
+    }
+    return false;
+}
+
+static bool import_allowed_by_workspace(const char *from_canon,
+                                        const char *cand_canon,
+                                        const char *ws_real,
+                                        const char *std_real) {
+    if (!ws_real || ws_real[0] == '\0') return true;
+    if (path_within_root(cand_canon, ws_real)) return true;
+    if (std_real && std_real[0] != '\0' &&
+        from_canon && path_within_root(from_canon, std_real) &&
+        path_within_root(cand_canon, std_real)) {
+        return true;
+    }
+    return false;
+}
+
 bool module_resolve_import(const char *from_file,
                            const char *spec,
                            const ModuleSearchConfig *cfg,
@@ -111,14 +151,45 @@ bool module_resolve_import(const char *from_file,
                            size_t out_sz) {
     if (!spec || spec[0] == '\0') return false;
 
+    char ws_real[4096] = "";
+    const char *ws_cfg = (cfg && cfg->workspace_root && cfg->workspace_root[0])
+                             ? cfg->workspace_root
+                             : getenv("AKSUM_WORKSPACE_ROOT");
+    if (ws_cfg && ws_cfg[0]) {
+        canonicalize_path(ws_cfg, ws_real, sizeof(ws_real));
+    }
+
+    char std_dir[4096] = "";
+    char std_real[4096] = "";
+    bool has_std = (!cfg || !cfg->no_stdlib) && module_find_std_dir(cfg, std_dir, sizeof(std_dir));
+    if (has_std) {
+        canonicalize_path(std_dir, std_real, sizeof(std_real));
+    }
+
+    char from_canon[4096] = "";
+    if (from_file && from_file[0]) {
+        canonicalize_path(from_file, from_canon, sizeof(from_canon));
+    }
+
     /* 1. Relative to current file's directory */
     char *fcopy = ak_strdup(from_file);
     char *fdir = dirname(fcopy);
     if (try_with_exts(fdir, spec, out, out_sz)) {
         free(fcopy);
-        return true;
+        if (import_allowed_by_workspace(from_canon, out, ws_real, std_real)) return true;
+        out[0] = '\0';
+        return false;
     }
     free(fcopy);
+
+    /* 1b. Relative to entry file's directory (nested sub/a.ak importing models/user) */
+    if (cfg && cfg->entry_dir && cfg->entry_dir[0]) {
+        if (try_with_exts(cfg->entry_dir, spec, out, out_sz)) {
+            if (import_allowed_by_workspace(from_canon, out, ws_real, std_real)) return true;
+            out[0] = '\0';
+            return false;
+        }
+    }
 
     /* 2. Extra -I directories */
     if (cfg) {
@@ -128,26 +199,45 @@ bool module_resolve_import(const char *from_file,
     }
 
     /* 3. Standard library (skipped under --no-stdlib) */
-    if (!cfg || !cfg->no_stdlib) {
-        char std_dir[4096];
-        if (module_find_std_dir(cfg, std_dir, sizeof(std_dir))) {
-            const char *sub = spec;
-            if (strncmp(spec, "std/", 4) == 0) sub = spec + 4;
-            if (try_with_exts(std_dir, sub, out, out_sz)) return true;
-        }
+    if (has_std) {
+        const char *sub = spec;
+        if (strncmp(spec, "std/", 4) == 0) sub = spec + 4;
+        if (try_with_exts(std_dir, sub, out, out_sz)) return true;
     }
 
-    /* 4. Project src/ and .aksum/pkgs/ */
+    /* 4. Project root directly, project src/, and .aksum/pkgs/ */
     const char *proj = (cfg && cfg->project_root) ? cfg->project_root : ".";
+    if (try_with_exts(proj, spec, out, out_sz)) {
+        if (import_allowed_by_workspace(from_canon, out, ws_real, std_real)) return true;
+        out[0] = '\0';
+        return false;
+    }
+
     char src_dir[4096];
     snprintf(src_dir, sizeof(src_dir), "%s/src", proj);
-    if (try_with_exts(src_dir, spec, out, out_sz)) return true;
+    if (try_with_exts(src_dir, spec, out, out_sz)) {
+        if (import_allowed_by_workspace(from_canon, out, ws_real, std_real)) return true;
+        out[0] = '\0';
+        return false;
+    }
 
     char pkg_root[4096];
     snprintf(pkg_root, sizeof(pkg_root), "%s/.aksum/pkgs/%s", proj, spec);
-    if (try_with_exts(pkg_root, "src/lib", out, out_sz)) return true;
-    if (try_with_exts(pkg_root, "lib", out, out_sz)) return true;
-    if (try_with_exts(pkg_root, spec, out, out_sz)) return true;
+    if (try_with_exts(pkg_root, "src/lib", out, out_sz)) {
+        if (import_allowed_by_workspace(from_canon, out, ws_real, std_real)) return true;
+        out[0] = '\0';
+        return false;
+    }
+    if (try_with_exts(pkg_root, "lib", out, out_sz)) {
+        if (import_allowed_by_workspace(from_canon, out, ws_real, std_real)) return true;
+        out[0] = '\0';
+        return false;
+    }
+    if (try_with_exts(pkg_root, spec, out, out_sz)) {
+        if (import_allowed_by_workspace(from_canon, out, ws_real, std_real)) return true;
+        out[0] = '\0';
+        return false;
+    }
 
     const char *sl = strchr(spec, '/');
     if (sl && sl > spec && sl[1] != '\0') {
@@ -158,9 +248,33 @@ bool module_resolve_import(const char *from_file,
             pkg_name[plen] = '\0';
             const char *sub_spec = sl + 1;
             snprintf(pkg_root, sizeof(pkg_root), "%s/.aksum/pkgs/%s/src", proj, pkg_name);
-            if (try_with_exts(pkg_root, sub_spec, out, out_sz)) return true;
+            if (try_with_exts(pkg_root, sub_spec, out, out_sz)) {
+                if (import_allowed_by_workspace(from_canon, out, ws_real, std_real)) return true;
+                out[0] = '\0';
+                return false;
+            }
             snprintf(pkg_root, sizeof(pkg_root), "%s/.aksum/pkgs/%s", proj, pkg_name);
-            if (try_with_exts(pkg_root, sub_spec, out, out_sz)) return true;
+            if (try_with_exts(pkg_root, sub_spec, out, out_sz)) {
+                if (import_allowed_by_workspace(from_canon, out, ws_real, std_real)) return true;
+                out[0] = '\0';
+                return false;
+            }
+        }
+    }
+
+    /* 5. Workspace root and workspace_root/src fallback (for multi-folder workspaces without aksum.toml) */
+    if (ws_real[0] != '\0') {
+        if (try_with_exts(ws_real, spec, out, out_sz)) {
+            if (import_allowed_by_workspace(from_canon, out, ws_real, std_real)) return true;
+            out[0] = '\0';
+            return false;
+        }
+        char ws_src[4160];
+        snprintf(ws_src, sizeof(ws_src), "%s/src", ws_real);
+        if (try_with_exts(ws_src, spec, out, out_sz)) {
+            if (import_allowed_by_workspace(from_canon, out, ws_real, std_real)) return true;
+            out[0] = '\0';
+            return false;
         }
     }
 
@@ -473,13 +587,19 @@ void module_merge_ast(ASTNode *m, ASTNode *sub, bool is_root) {
 static bool load_recursive(ModLoader *ml, const char *file_path, bool is_root) {
     char canon[4096];
     canonicalize_path(file_path, canon, sizeof(canon));
+    const char *prev_diag_file = ml->diags ? ml->diags->default_file : NULL;
+    if (ml->diags) {
+        ml->diags->default_file = is_root ? file_path : canon;
+    }
 
     if (list_contains(ml->active, ml->active_count, canon)) {
         diag_add(ml->diags, DIAG_ERROR, STAGE_PARSER, 1, 1,
                  "Circular import detected involving '%s'", file_path);
+        if (ml->diags) ml->diags->default_file = prev_diag_file;
         return false;
     }
     if (list_contains(ml->loaded, ml->loaded_count, canon)) {
+        if (ml->diags) ml->diags->default_file = prev_diag_file;
         return true;
     }
 
@@ -489,6 +609,7 @@ static bool load_recursive(ModLoader *ml, const char *file_path, bool is_root) {
     if (!source_load_file(canon, &src, ml->diags)) {
         ml->active_count--;
         free(ml->active[ml->active_count]);
+        if (ml->diags) ml->diags->default_file = prev_diag_file;
         return false;
     }
 
@@ -501,6 +622,7 @@ static bool load_recursive(ModLoader *ml, const char *file_path, bool is_root) {
         source_free(&src);
         ml->active_count--;
         free(ml->active[ml->active_count]);
+        if (ml->diags) ml->diags->default_file = prev_diag_file;
         return false;
     }
 
@@ -513,6 +635,7 @@ static bool load_recursive(ModLoader *ml, const char *file_path, bool is_root) {
         ast_free(sub);
         ml->active_count--;
         free(ml->active[ml->active_count]);
+        if (ml->diags) ml->diags->default_file = prev_diag_file;
         return false;
     }
 
@@ -542,12 +665,14 @@ static bool load_recursive(ModLoader *ml, const char *file_path, bool is_root) {
             ast_free(sub);
             ml->active_count--;
             free(ml->active[ml->active_count]);
+            if (ml->diags) ml->diags->default_file = prev_diag_file;
             return false;
         }
         if (!load_recursive(ml, resolved, false)) {
             ast_free(sub);
             ml->active_count--;
             free(ml->active[ml->active_count]);
+            if (ml->diags) ml->diags->default_file = prev_diag_file;
             return false;
         }
     }
@@ -557,6 +682,7 @@ static bool load_recursive(ModLoader *ml, const char *file_path, bool is_root) {
     list_push_str(&ml->loaded, &ml->loaded_count, &ml->loaded_cap, canon);
 
     module_merge_ast_ex(ml->merged, sub, canon, is_root);
+    if (ml->diags) ml->diags->default_file = prev_diag_file;
     return true;
 }
 

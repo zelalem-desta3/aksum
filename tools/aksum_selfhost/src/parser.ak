@@ -1420,36 +1420,53 @@ func ps_parse_file(eb: int, path: str): int {
 }
 
 /// Module Loader: resolves imports relative to file, -I dirs, project src/.aksum/pkgs, and std_dir
+func mod_resolve_import_candidates(base_path: str, has_ext: bool): str {
+    if (has_ext) {
+        if (fs_is_file(base_path)) { return base_path; }
+        return "";
+    }
+    var c_geez = sh_path_normalize(base_path + ".ኣክ");
+    if (fs_is_file(c_geez)) { return c_geez; }
+    var c_ak = sh_path_normalize(base_path + ".ak");
+    if (fs_is_file(c_ak)) { return c_ak; }
+    var c_aks = sh_path_normalize(base_path + ".aks");
+    if (fs_is_file(c_aks)) { return c_aks; }
+    var c_alt = sh_path_normalize(base_path + ".አክ");
+    if (fs_is_file(c_alt)) { return c_alt; }
+    return "";
+}
+
 func mod_resolve_import(imp: str, cur_file: str, inc_dirs: int, std_dir: str): str {
     var cur_dir = sh_path_dir(cur_file);
-    var suffix = imp;
-    if (!str_ends_with(suffix, ".ak")) { suffix = imp + ".ak"; }
+    var has_ext = str_ends_with(imp, ".ኣክ") || str_ends_with(imp, ".ak") ||
+                  str_ends_with(imp, ".aks") || str_ends_with(imp, ".አክ") ||
+                  str_ends_with(imp, ".aksum");
 
     if (str_starts_with(imp, "std/")) {
         var sub = str_slice_bytes(imp, 4, str_byte_len(imp));
-        var c1 = sh_path_normalize(sh_path_join(std_dir, sub + ".ak"));
-        if (fs_is_file(c1)) { return c1; }
+        var c1 = mod_resolve_import_candidates(sh_path_join(std_dir, sub), has_ext);
+        if (c1 != "") { return c1; }
     }
 
-    var c_rel = sh_path_normalize(sh_path_join(cur_dir, suffix));
-    if (fs_is_file(c_rel)) { return c_rel; }
+    var c_rel = mod_resolve_import_candidates(sh_path_join(cur_dir, imp), has_ext);
+    if (c_rel != "") { return c_rel; }
 
     if (inc_dirs != 0) {
         var i = 0;
         var n = vec_len(inc_dirs);
         while (i < n) {
-            var c_inc = sh_path_normalize(sh_path_join(svec_get(inc_dirs, i), suffix));
-            if (fs_is_file(c_inc)) { return c_inc; }
-            var c_lib = sh_path_normalize(sh_path_join(sh_path_join(svec_get(inc_dirs, i), imp), "src/lib.ak"));
-            if (fs_is_file(c_lib)) { return c_lib; }
+            var c_inc = mod_resolve_import_candidates(sh_path_join(svec_get(inc_dirs, i), imp), has_ext);
+            if (c_inc != "") { return c_inc; }
+            var c_lib = mod_resolve_import_candidates(sh_path_join(sh_path_join(svec_get(inc_dirs, i), imp), "src/lib"), false);
+            if (c_lib != "") { return c_lib; }
             i += 1;
         }
     }
 
-    var c_src = sh_path_normalize(sh_path_join(sh_path_dir(cur_dir), "src/" + suffix));
-    if (fs_is_file(c_src)) { return c_src; }
-    var c_pkg = sh_path_normalize(sh_path_join(sh_path_dir(cur_dir), ".aksum/pkgs/" + imp + "/src/lib.ak"));
-    if (fs_is_file(c_pkg)) { return c_pkg; }
+    var c_src = mod_resolve_import_candidates(sh_path_join(sh_path_dir(cur_dir), "src/" + imp), has_ext);
+    if (c_src != "") { return c_src; }
+    var c_pkg = mod_resolve_import_candidates(sh_path_join(sh_path_dir(cur_dir), ".aksum/pkgs/" + imp + "/src/lib"), false);
+    if (c_pkg != "") { return c_pkg; }
 
     return "";
 }

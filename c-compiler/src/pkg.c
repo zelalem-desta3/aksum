@@ -193,16 +193,19 @@ static void pkg_list_push_file(PkgFileList *fl, const char *rel_path, const uint
 static bool read_whole_file(const char *path, uint8_t **out_buf, size_t *out_sz) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
-    long sz = ftell(f);
-    if (sz < 0) { fclose(f); return false; }
-    rewind(f);
-    uint8_t *buf = sz > 0 ? (uint8_t *)ak_malloc((size_t)sz) : NULL;
-    size_t got = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > (128ULL * 1024ULL * 1024ULL)) {
+        fclose(f);
+        return false;
+    }
+    size_t sz = (size_t)st.st_size;
+    uint8_t *buf = sz > 0 ? (uint8_t *)ak_malloc(sz) : NULL;
+    size_t got = sz > 0 ? fread(buf, 1, sz, f) : 0;
     fclose(f);
-    if (got != (size_t)sz) { free(buf); return false; }
+    if (got != sz) { free(buf); return false; }
     *out_buf = buf;
-    *out_sz = (size_t)sz;
+    *out_sz = sz;
     return true;
 }
 
@@ -747,8 +750,8 @@ static int cmd_pkg_init(void) {
         }
         m.name = ak_strdup(pname);
         m.version = ak_strdup("0.1.0");
-        m.entry = ak_strdup("src/lib.ak");
-        m.lib_entry = ak_strdup("src/lib.ak");
+        m.entry = ak_strdup("src/lib.ኣክ");
+        m.lib_entry = ak_strdup("src/lib.ኣክ");
         m.description = ak_strdup("AKSUM reusable library package");
         m.license = ak_strdup("MIT");
         m.opt_level = 2;
@@ -757,8 +760,8 @@ static int cmd_pkg_init(void) {
         manifest_save("aksum.toml", &m, NULL);
         manifest_free(&m);
     }
-    if (stat("src/lib.ak", &st) != 0) {
-        FILE *f = fopen("src/lib.ak", "wb");
+    if (stat("src/lib.ኣክ", &st) != 0 && stat("src/lib.ak", &st) != 0) {
+        FILE *f = fopen("src/lib.ኣክ", "wb");
         if (f) {
             fprintf(f, "/// AKSUM library module\n\nfunc pkg_hello(): str {\n    return \"hello from package\";\n}\n");
             fclose(f);
@@ -810,6 +813,7 @@ static bool verify_pkg_archive_sig(const char *pkg_path, const char *sig_file,
                                    const char *key_file, const char *kdir,
                                    bool print_ok, PkgSigInfo *out_info);
 static const char *default_keys_dir(const char *override_dir);
+static int lookup_key_trust_status(const char *keys_dir, const char *fp, const char *key_id);
 static int cmd_pkg_sign(int argc, char **argv);
 
 static char *pkg_base64_encode(const uint8_t *in, size_t len) {
@@ -877,9 +881,17 @@ static bool pkg_json_find_str(const char *json, const char *key, char *out, size
     return true;
 }
 
+static bool pkg_str_has_ctrl(const char *s) {
+    if (!s) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20u || *p == 0x7fu) return true;
+    }
+    return false;
+}
+
 static bool pkg_parse_http_url(const char *url, char *host_out, size_t hcap,
                                char *port_out, size_t pcap, char *prefix_out, size_t xcap) {
-    if (!url || strncmp(url, "http://", 7) != 0) return false;
+    if (!url || strncmp(url, "http://", 7) != 0 || pkg_str_has_ctrl(url) || strpbrk(url, " \t?#") != NULL) return false;
     const char *p = url + 7;
     const char *slash = strchr(p, '/');
     size_t hostport_len = slash ? (size_t)(slash - p) : strlen(p);
@@ -896,6 +908,9 @@ static bool pkg_parse_http_url(const char *url, char *host_out, size_t hcap,
     } else {
         snprintf(host_out, hcap, "%s", hp);
         snprintf(port_out, pcap, "80");
+    }
+    for (const char *pc = port_out; *pc; pc++) {
+        if (!isdigit((unsigned char)*pc)) return false;
     }
     if (slash) snprintf(prefix_out, xcap, "%s", slash);
     else if (xcap > 0) prefix_out[0] = '\0';
@@ -1007,6 +1022,12 @@ static bool pkg_http_request(const char *method, const char *base_url, const cha
     *out_body = NULL;
     *out_len = 0;
 
+    if (!method || !method[0] || pkg_str_has_ctrl(method) || strchr(method, ' ') != NULL ||
+        pkg_str_has_ctrl(path_qs) || pkg_str_has_ctrl(content_type) || pkg_str_has_ctrl(bearer_token)) {
+        fprintf(stderr, "aksum pkg security error: rejected HTTP control characters in request parameters\n");
+        return false;
+    }
+
     char host[512], port[64], prefix[512];
     if (!pkg_parse_http_url(base_url, host, sizeof(host), port, sizeof(port), prefix, sizeof(prefix))) {
         fprintf(stderr, "aksum pkg error: unsupported registry URL '%s' (expected http://host[:port])\n", base_url ? base_url : "");
@@ -1015,8 +1036,8 @@ static bool pkg_http_request(const char *method, const char *base_url, const cha
 
     char full_path[1024];
     int fp_len = snprintf(full_path, sizeof(full_path), "%s%s", prefix, path_qs ? path_qs : "/");
-    if (fp_len < 0 || (size_t)fp_len >= sizeof(full_path)) {
-        fprintf(stderr, "aksum pkg error: registry request path exceeds buffer limit\n");
+    if (fp_len < 0 || (size_t)fp_len >= sizeof(full_path) || pkg_str_has_ctrl(full_path) || strpbrk(full_path, " \t") != NULL) {
+        fprintf(stderr, "aksum pkg error: invalid or overlong registry request path\n");
         return false;
     }
 
@@ -1025,7 +1046,7 @@ static bool pkg_http_request(const char *method, const char *base_url, const cha
                         "%s %s HTTP/1.1\r\n"
                         "Host: %s:%s\r\n"
                         "Connection: close\r\n"
-                        "User-Agent: aksum-pkg/2.3\r\n",
+                        "User-Agent: aksum-pkg/3.0.1\r\n",
                         method, full_path, host, port);
     if (hlen < 0 || (size_t)hlen >= sizeof(hdr)) return false;
     if (bearer_token && bearer_token[0]) {
@@ -1668,26 +1689,49 @@ static bool resolve_install_dep_rec(const AksumDep *d,
     char sha[65] = "";
     bool used_offline = false;
 
-    if (offline && (!d->path || !d->path[0]) && !repo_dir) {
+    if (offline && !repo_dir) {
         char local_pkg[4096], local_toml[4160];
         snprintf(local_pkg, sizeof(local_pkg), ".aksum/pkgs/%s", d->name);
         snprintf(local_toml, sizeof(local_toml), "%s/aksum.toml", local_pkg);
         struct stat st;
-        if (stat(local_pkg, &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (lstat(local_pkg, &st) == 0) {
+            if (!S_ISDIR(st.st_mode)) {
+                fprintf(stderr, "aksum pkg security error: offline cached package '%s' is a symlink or non-directory\n", d->name);
+                return false;
+            }
+            char cur_tree[65] = "";
+            if (!dir_sha256_deterministic(local_pkg, cur_tree)) {
+                fprintf(stderr, "aksum pkg security error: failed to hash offline cached package '%s'\n", d->name);
+                return false;
+            }
             if (lck) {
                 if (lck->tree_sha256[0]) {
+                    if (strcmp(cur_tree, lck->tree_sha256) != 0) {
+                        fprintf(stderr, "aksum pkg security error: offline cached package '%s' tampered (tree sha256 mismatch)\n", d->name);
+                        return false;
+                    }
                     snprintf(sig.tree_sha256, sizeof(sig.tree_sha256), "%s", lck->tree_sha256);
+                } else {
+                    snprintf(sig.tree_sha256, sizeof(sig.tree_sha256), "%s", cur_tree);
                 }
                 if (lck->sig_verified) {
+                    const char *kdir = default_keys_dir(keys_dir);
+                    if (lookup_key_trust_status(kdir, lck->signer_fp, lck->signer_key) < 0) {
+                        fprintf(stderr, "aksum pkg security error: signer key '%s' for cached '%s' has been revoked\n",
+                                lck->signer_key, d->name);
+                        return false;
+                    }
                     sig.sig_verified = true;
                     snprintf(sig.alg, sizeof(sig.alg), "%s", lck->sig_alg[0] ? lck->sig_alg : "ed25519");
                     snprintf(sig.key_id, sizeof(sig.key_id), "%s", lck->signer_key);
                     snprintf(sig.fp, sizeof(sig.fp), "%s", lck->signer_fp);
                 }
                 if (lck->sha256[0]) snprintf(sha, sizeof(sha), "%s", lck->sha256);
+            } else {
+                snprintf(sig.tree_sha256, sizeof(sig.tree_sha256), "%s", cur_tree);
             }
             AksumManifest pm;
-            if (stat(local_toml, &st) == 0 && manifest_load(local_toml, &pm, NULL)) {
+            if (lstat(local_toml, &st) == 0 && S_ISREG(st.st_mode) && manifest_load(local_toml, &pm, NULL)) {
                 pname = ak_strdup(pm.name ? pm.name : d->name);
                 pver = ak_strdup(pm.version ? pm.version : (d->version ? d->version : "0.1.0"));
                 manifest_free(&pm);
@@ -1695,18 +1739,21 @@ static bool resolve_install_dep_rec(const AksumDep *d,
                 pname = ak_strdup(d->name);
                 pver = ak_strdup(d->version ? d->version : "0.1.0");
             }
-            psrc = lck && lck->source[0] ? ak_strdup(lck->source) : NULL;
-            if (!sha[0]) dir_sha256_deterministic(local_pkg, sha);
+            psrc = lck && lck->source[0] ? ak_strdup(lck->source) : (d->path ? ak_strdup(d->path) : NULL);
+            if (!sha[0]) snprintf(sha, sizeof(sha), "%s", cur_tree);
             printf("  Verified cached offline package %s@%s\n", pname, pver);
             used_offline = true;
+        } else if (!d->path || !d->path[0] || strncmp(d->path, "http://", 7) == 0) {
+            fprintf(stderr, "aksum pkg error: offline install requested but cached package '%s' is missing\n", d->name);
+            return false;
         }
     }
 
     if (!used_offline) {
         const char *eff_path = d->path;
-        const char *eff_reg = registry_url;
+        const char *eff_reg = offline ? NULL : registry_url;
         if (eff_path && strncmp(eff_path, "http://", 7) == 0) {
-            if (!eff_reg) eff_reg = eff_path;
+            if (!offline && !eff_reg) eff_reg = eff_path;
             eff_path = NULL;
         }
         const char *expected = is_update ? NULL : (locked_sha ? locked_sha : d->sha256);
@@ -1830,7 +1877,7 @@ static int cmd_pkg_list(void) {
         char dst[4096];
         snprintf(dst, sizeof(dst), ".aksum/pkgs/%s", d->name);
         struct stat st;
-        bool inst = (stat(dst, &st) == 0 && S_ISDIR(st.st_mode));
+        bool inst = (lstat(dst, &st) == 0 && S_ISDIR(st.st_mode));
         printf("  - %s@%s [%s] src=%s sha256=%.12s\n",
                d->name, d->version ? d->version : "?",
                inst ? "installed" : "missing",
@@ -1859,7 +1906,7 @@ static int cmd_pkg_info(const char *name) {
     dir_sha256_deterministic(pkg_dir, sha);
     printf("Name       : %s\n", pm.name);
     printf("Version    : %s\n", pm.version);
-    printf("Library    : %s\n", pm.lib_entry ? pm.lib_entry : "src/lib.ak");
+    printf("Library    : %s\n", pm.lib_entry ? pm.lib_entry : "src/lib.ኣክ");
     printf("License    : %s\n", pm.license ? pm.license : "MIT");
     printf("Description: %s\n", pm.description ? pm.description : "");
     printf("SHA-256    : %s\n", sha);
@@ -2712,13 +2759,17 @@ static int cmd_pkg_audit(int argc, char **argv) {
             snprintf(pkg_toml, sizeof(pkg_toml), "%s/aksum.toml", pkg_dir);
             const PkgLockEntry *lck = d->lck;
 
-            if (stat(pkg_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
-                status = "missing";
+            int lrc = lstat(pkg_dir, &st);
+            if (lrc != 0 || !S_ISDIR(st.st_mode)) {
+                status = (lrc == 0 && S_ISLNK(st.st_mode)) ? "unsafe_symlink" : "missing";
                 fail_cnt++;
-                if (!json_mode) fprintf(stderr, "AUDIT FAIL: package '%s' is not installed in .aksum/pkgs/\n", d->name);
+                if (!json_mode) {
+                    fprintf(stderr, "AUDIT FAIL: package '%s' %s in .aksum/pkgs/\n",
+                            d->name, (lrc == 0 && S_ISLNK(st.st_mode)) ? "is a symlink" : "is not installed");
+                }
             } else {
                 AksumManifest pm;
-                if (stat(pkg_toml, &st) == 0 && manifest_load(pkg_toml, &pm, NULL)) {
+                if (lstat(pkg_toml, &st) == 0 && S_ISREG(st.st_mode) && manifest_load(pkg_toml, &pm, NULL)) {
                     snprintf(inst_ver, sizeof(inst_ver), "%s", pm.version ? pm.version : "0.1.0");
                     if (d->ver_req && !semver_satisfies(pm.version, d->ver_req)) {
                         status = "version_mismatch";
@@ -2847,30 +2898,38 @@ static int cmd_pkg_graph(void) {
     return 0;
 }
 
+static void pkg_print_usage(void) {
+    printf("Usage:\n"
+           "  aksum pkg init\n"
+           "  aksum pkg build [-o <file.akpkg>]\n"
+           "  aksum pkg pack [-o <file.akpkg>]\n"
+           "  aksum pkg publish [--repo <dir> | --registry <url>] [--key <key_file>] [--keys-dir <dir>]\n"
+           "  aksum pkg search [query] --registry <url>\n"
+           "  aksum pkg keygen [--name <id>] [--keys-dir <dir>]\n"
+           "  aksum pkg sign <file.akpkg> [--key <key_file>] [--sig <sig_file>] [--keys-dir <dir>]\n"
+           "  aksum pkg verify <file.akpkg> [--sig <sig_file>] [--key <key_or_pub>] [--keys-dir <dir>]\n"
+           "  aksum pkg trust <key_or_pub_or_id> [--keys-dir <dir>]\n"
+           "  aksum pkg revoke <key_id_or_fp> [--keys-dir <dir>]\n"
+           "  aksum pkg add <name_or_path> [--path <dir_or_akpkg>] [--repo <dir>] [--registry <url>] [--keys-dir <dir>] [--allow-unsigned]\n"
+           "  aksum pkg remove <name>\n"
+           "  aksum pkg install [--offline] [--repo <dir>] [--registry <url>] [--keys-dir <dir>] [--allow-unsigned]\n"
+           "  aksum pkg update [--repo <dir>] [--registry <url>] [--keys-dir <dir>] [--allow-unsigned]\n"
+           "  aksum pkg audit [--json]\n"
+           "  aksum pkg graph\n"
+           "  aksum pkg list\n"
+           "  aksum pkg info <name>\n");
+}
+
 int pkg_cmd_dispatch(int argc, char **argv) {
     if (argc < 3) {
-        printf("Usage:\n"
-               "  aksum pkg init\n"
-               "  aksum pkg build [-o <file.akpkg>]\n"
-               "  aksum pkg pack [-o <file.akpkg>]\n"
-               "  aksum pkg publish [--repo <dir> | --registry <url>] [--key <key_file>] [--keys-dir <dir>]\n"
-               "  aksum pkg search [query] --registry <url>\n"
-               "  aksum pkg keygen [--name <id>] [--keys-dir <dir>]\n"
-               "  aksum pkg sign <file.akpkg> [--key <key_file>] [--sig <sig_file>] [--keys-dir <dir>]\n"
-               "  aksum pkg verify <file.akpkg> [--sig <sig_file>] [--key <key_or_pub>] [--keys-dir <dir>]\n"
-               "  aksum pkg trust <key_or_pub_or_id> [--keys-dir <dir>]\n"
-               "  aksum pkg revoke <key_id_or_fp> [--keys-dir <dir>]\n"
-               "  aksum pkg add <name_or_path> [--path <dir_or_akpkg>] [--repo <dir>] [--registry <url>] [--keys-dir <dir>] [--allow-unsigned]\n"
-               "  aksum pkg remove <name>\n"
-               "  aksum pkg install [--offline] [--repo <dir>] [--registry <url>] [--keys-dir <dir>] [--allow-unsigned]\n"
-               "  aksum pkg update [--repo <dir>] [--registry <url>] [--keys-dir <dir>] [--allow-unsigned]\n"
-               "  aksum pkg audit [--json]\n"
-               "  aksum pkg graph\n"
-               "  aksum pkg list\n"
-               "  aksum pkg info <name>\n");
+        pkg_print_usage();
         return 1;
     }
     const char *sub = argv[2];
+    if (strcmp(sub, "--help") == 0 || strcmp(sub, "-h") == 0 || strcmp(sub, "help") == 0) {
+        pkg_print_usage();
+        return 0;
+    }
     if (strcmp(sub, "init") == 0) return cmd_pkg_init();
     if (strcmp(sub, "build") == 0 || strcmp(sub, "pack") == 0) {
         const char *out = NULL;

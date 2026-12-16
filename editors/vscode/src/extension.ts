@@ -26,7 +26,7 @@ function startLanguageClient(context: vscode.ExtensionContext): void {
             { scheme: 'untitled', language: 'aksum' }
         ],
         synchronize: {
-            fileEvents: vscode.workspace.createFileSystemWatcher('**/*.ak')
+            fileEvents: vscode.workspace.createFileSystemWatcher('**/*.{ኣክ,ak,aks,aksum,አክ}')
         }
     };
 
