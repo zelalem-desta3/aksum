@@ -12,6 +12,7 @@
 #include "linker.h"
 #include "mem.h"
 #include "module.h"
+#include "os_cmd.h"
 #include "parser.h"
 #include "pkg.h"
 #include "project.h"
@@ -6006,6 +6007,500 @@ static void test_v302_native_geez_and_ethiopic_numerals(void) {
     diag_list_free(&diags);
 }
 
+static const char *test_aksum_cli_bin(void) {
+    if (access("./build/aksum", X_OK) == 0) return "./build/aksum";
+    if (access("./build/aksum_san", X_OK) == 0) return "./build/aksum_san";
+    return "./build/aksum";
+}
+
+static void read_file_all_str(const char *path, char *out, size_t out_sz) {
+    out[0] = '\0';
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    size_t nr = fread(out, 1, out_sz - 1, f);
+    out[nr] = '\0';
+    fclose(f);
+}
+
+static void test_v303_baremetal_and_freestanding(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+    const char *ak_bin = test_aksum_cli_bin();
+
+    /* 1. Target listing & inspection */
+    {
+        char out_p[512];
+        snprintf(out_p, sizeof(out_p), "%s/target_show.txt", tmp_dir);
+        char cmd[1200];
+        snprintf(cmd, sizeof(cmd), "%s target list > %s && %s target show x86_64-none-elf >> %s",
+                 ak_bin, out_p, ak_bin, out_p);
+        int rc = system(cmd);
+        assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 0);
+        char buf[4096];
+        read_file_all_str(out_p, buf, sizeof(buf));
+        assert(strstr(buf, "x86_64-none-elf") != NULL);
+        assert(strstr(buf, "none") != NULL);
+    }
+
+    /* 2. Build higher-half freestanding kernel ELF from .ak + .s + custom linker.ld */
+    {
+        char boot_s[512], kern_ak[512], ld_p[512], obj_p[512], elf1[512], elf2[512], read_txt[512];
+        snprintf(boot_s, sizeof(boot_s), "%s/boot.s", tmp_dir);
+        snprintf(kern_ak, sizeof(kern_ak), "%s/kernel.ak", tmp_dir);
+        snprintf(ld_p, sizeof(ld_p), "%s/linker.ld", tmp_dir);
+        snprintf(obj_p, sizeof(obj_p), "%s/kernel.o", tmp_dir);
+        snprintf(elf1, sizeof(elf1), "%s/kernel1.elf", tmp_dir);
+        snprintf(elf2, sizeof(elf2), "%s/kernel2.elf", tmp_dir);
+        snprintf(read_txt, sizeof(read_txt), "%s/readelf.txt", tmp_dir);
+
+        write_text_file(boot_s,
+            ".section .text.boot, \"ax\"\n"
+            ".global _start\n"
+            "_start:\n"
+            "    lea kernel_stack_top(%rip), %rsp\n"
+            "    xor %rbp, %rbp\n"
+            "    call kernel_main\n"
+            "1:\n"
+            "    cli\n"
+            "    hlt\n"
+            "    jmp 1b\n"
+            ".section .bss\n"
+            ".align 4096\n"
+            "kernel_stack_bottom:\n"
+            "    .skip 16384\n"
+            "kernel_stack_top:\n");
+
+        write_text_file(ld_p,
+            "ENTRY(_start)\n"
+            "PHDRS {\n"
+            "    text PT_LOAD FLAGS(5);\n"
+            "    rodata PT_LOAD FLAGS(4);\n"
+            "    data PT_LOAD FLAGS(6);\n"
+            "}\n"
+            "SECTIONS {\n"
+            "    . = 0xffffffff80000000;\n"
+            "    .text : {\n"
+            "        KEEP(*(.text.boot))\n"
+            "        *(.text .text.*)\n"
+            "    } :text\n"
+            "    . = ALIGN(0x1000);\n"
+            "    .rodata : {\n"
+            "        *(.rodata .rodata.*)\n"
+            "    } :rodata\n"
+            "    . = ALIGN(0x1000);\n"
+            "    .limine_requests : {\n"
+            "        KEEP(*(.limine_requests))\n"
+            "    } :data\n"
+            "    .data : {\n"
+            "        *(.data .data.*)\n"
+            "    } :data\n"
+            "    .bss : {\n"
+            "        *(COMMON)\n"
+            "        *(.bss .bss.*)\n"
+            "    } :data\n"
+            "    /DISCARD/ : {\n"
+            "        *(.eh_frame*)\n"
+            "        *(.note*)\n"
+            "    }\n"
+            "}\n");
+
+        write_text_file(kern_ak,
+            "@repr(C)\n"
+            "struct LimineTag {\n"
+            "    id0: u64,\n"
+            "    id1: u64,\n"
+            "    id2: u64,\n"
+            "    id3: u64,\n"
+            "    rev: u64,\n"
+            "}\n"
+            "@section(\".limine_requests\")\n"
+            "@no_mangle\n"
+            "let limine_base_rev: LimineTag = LimineTag {\n"
+            "    id0: 0xf9562b2d5c95a6c8,\n"
+            "    id1: 0x6a7b384944536bdc,\n"
+            "    id2: 2,\n"
+            "    id3: 0,\n"
+            "    rev: 0,\n"
+            "};\n"
+            "@align(4096)\n"
+            "@no_mangle\n"
+            "var kpage_buf: [u8; 4096] = [0; 4096];\n"
+            "@no_mangle\n"
+            "func kernel_main() -> i64 {\n"
+            "    unsafe {\n"
+            "        let p = (&raw mut kpage_buf as u64) as *u8;\n"
+            "        volatile_write64(p, 0x414b53554d4f53);\n"
+            "        outb(0x3F8, 0x4F);\n"
+            "        outb(0x3F8, 0x4B);\n"
+            "        return volatile_read64(p) as i64;\n"
+            "    }\n"
+            "}\n");
+
+        char *oargs[] = {"build", "--target=x86_64-none-elf", "--freestanding", "--no-stdlib",
+                         "--emit=obj", "-O2", kern_ak, "-o", obj_p, NULL};
+        int oec = -1;
+        assert(toolchain_run_binary_args(ak_bin, 9, oargs, &oec, &diags) && oec == 0);
+
+        /* Verify object is ET_REL x86-64 */
+        uint8_t eh[64] = {0};
+        FILE *fo = fopen(obj_p, "rb");
+        assert(fo && fread(eh, 1, sizeof(eh), fo) == sizeof(eh));
+        fclose(fo);
+        assert(eh[0] == 0x7F && eh[1] == 'E' && eh[2] == 'L' && eh[3] == 'F');
+        assert(eh[16] == 1 && eh[17] == 0); /* ET_REL */
+        assert(eh[18] == 62 && eh[19] == 0); /* EM_X86_64 */
+
+        char *bargs1[] = {"build", "--target=x86_64-none-elf", "--freestanding", "--no-stdlib",
+                          "--emit=elf", "-O2", "-e", "_start", "-T", ld_p, "--stack-size=128K",
+                          kern_ak, boot_s, "-o", elf1, NULL};
+        int bec1 = -1;
+        assert(toolchain_run_binary_args(ak_bin, 15, bargs1, &bec1, &diags) && bec1 == 0);
+
+        char *bargs2[] = {"build", "--target=x86_64-none-elf", "--freestanding", "--no-stdlib",
+                          "--emit=elf", "-O2", "--entry=_start", "--linker-script", ld_p,
+                          "--stack-size", "128K", kern_ak, boot_s, "-o", elf2, NULL};
+        int bec2 = -1;
+        assert(toolchain_run_binary_args(ak_bin, 15, bargs2, &bec2, &diags) && bec2 == 0);
+
+        char h1[65], h2[65];
+        assert(aksum_sha256_file_hex(elf1, h1) && aksum_sha256_file_hex(elf2, h2));
+        assert(strcmp(h1, h2) == 0);
+
+        /* Validate higher-half ELF64 header, segments, sections, symbols via readelf */
+        char cmd[1200];
+        snprintf(cmd, sizeof(cmd), "readelf -h -l -S -s %s > %s", elf1, read_txt);
+        int rc = system(cmd);
+        assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 0);
+        char rbuf[32768];
+        read_file_all_str(read_txt, rbuf, sizeof(rbuf));
+        assert(strstr(rbuf, "EXEC (Executable file)") != NULL);
+        assert(strstr(rbuf, "0xffffffff80000000") != NULL);
+        assert(strstr(rbuf, ".limine_requests") != NULL);
+        assert(strstr(rbuf, ".bss") != NULL);
+        assert(strstr(rbuf, "kernel_main") != NULL);
+        assert(strstr(rbuf, "limine_base_rev") != NULL);
+        assert(strstr(rbuf, "kpage_buf") != NULL);
+        assert(strstr(rbuf, "__stack_size") != NULL);
+
+        /* Verify Limine magic bytes actually exist in the ELF file */
+        FILE *fe = fopen(elf1, "rb");
+        assert(fe != NULL);
+        fseek(fe, 0, SEEK_END);
+        long fsz = ftell(fe);
+        assert(fsz > 0 && fsz < 4 * 1024 * 1024);
+        fseek(fe, 0, SEEK_SET);
+        uint8_t *ebytes = (uint8_t *)ak_malloc((size_t)fsz);
+        assert(fread(ebytes, 1, (size_t)fsz, fe) == (size_t)fsz);
+        fclose(fe);
+        uint64_t magic0 = 0xf9562b2d5c95a6c8ULL;
+        bool found_magic = false;
+        for (long i = 0; i + 8 <= fsz; i++) {
+            if (memcmp(ebytes + i, &magic0, 8) == 0) { found_magic = true; break; }
+        }
+        free(ebytes);
+        assert(found_magic);
+    }
+
+    /* 3. Manifest bare-metal project build + asm_sources + cache invalidation */
+    {
+        char proj_dir[512], src_dir[768], main_ak[1024], boot_s[1024], ld_p[768], toml_p[768];
+        snprintf(proj_dir, sizeof(proj_dir), "%s/bm_proj", tmp_dir);
+        snprintf(src_dir, sizeof(src_dir), "%s/src", proj_dir);
+        assert(project_mkdir_p(src_dir));
+        snprintf(main_ak, sizeof(main_ak), "%s/main.ak", src_dir);
+        snprintf(boot_s, sizeof(boot_s), "%s/boot.s", src_dir);
+        snprintf(ld_p, sizeof(ld_p), "%s/linker.ld", proj_dir);
+        snprintf(toml_p, sizeof(toml_p), "%s/aksum.toml", proj_dir);
+
+        write_text_file(boot_s,
+            ".section .text.boot, \"ax\"\n"
+            ".global _start\n"
+            "_start:\n"
+            "    call kmain\n"
+            "    hlt\n");
+        write_text_file(main_ak,
+            "@no_mangle\n"
+            "func kmain() -> i64 { return 42; }\n");
+        write_text_file(ld_p,
+            "ENTRY(_start)\n"
+            "SECTIONS {\n"
+            "    . = 0xffffffff80100000;\n"
+            "    .text : { KEEP(*(.text.boot)) *(.text .text.*) }\n"
+            "    .rodata : { *(.rodata .rodata.*) }\n"
+            "    .data : { *(.data .data.*) }\n"
+            "    .bss : { *(COMMON) *(.bss .bss.*) }\n"
+            "}\n");
+        write_text_file(toml_p,
+            "[package]\n"
+            "name = \"bm_os\"\n"
+            "version = \"0.1.0\"\n"
+            "entry = \"src/main.ak\"\n\n"
+            "[build]\n"
+            "opt_level = 2\n"
+            "target = \"x86_64-none-elf\"\n"
+            "freestanding = true\n"
+            "no_stdlib = true\n"
+            "linker_script = \"linker.ld\"\n"
+            "entry_symbol = \"_start\"\n"
+            "stack_size = \"64K\"\n"
+            "asm_sources = [\"src/boot.s\"]\n");
+
+        char orig_cwd[4096], abs_ak[4352];
+        assert(getcwd(orig_cwd, sizeof(orig_cwd)) != NULL);
+        snprintf(abs_ak, sizeof(abs_ak), "%s/%s", orig_cwd, ak_bin);
+        assert(chdir(proj_dir) == 0);
+        char *pargs[] = {"build", NULL};
+        int pec = -1;
+        assert(toolchain_run_binary_args(abs_ak, 1, pargs, &pec, &diags) && pec == 0);
+        struct stat est;
+        assert(stat("target/release/bm_os.elf", &est) == 0 && est.st_size > 0);
+        assert(chdir(orig_cwd) == 0);
+    }
+
+    /* 4. Negative diagnostics: host-only builtins / stdlib under bare-metal + --no-stdlib + unsafe */
+    {
+        char bad1[512], bad2[512], bad3[512], out_bad[512];
+        snprintf(bad1, sizeof(bad1), "%s/bad_host.ak", tmp_dir);
+        snprintf(bad2, sizeof(bad2), "%s/bad_nostd.ak", tmp_dir);
+        snprintf(bad3, sizeof(bad3), "%s/bad_unsafe.ak", tmp_dir);
+        snprintf(out_bad, sizeof(out_bad), "%s/bad.elf", tmp_dir);
+
+        write_text_file(bad1, "func _start() -> void { println(\"no host\"); }\n");
+        char *a1[] = {"build", "--target=x86_64-none-elf", "--freestanding", bad1, "-o", out_bad, NULL};
+        int ec1 = 0;
+        assert(toolchain_run_binary_args(ak_bin, 6, a1, &ec1, &diags) && ec1 != 0);
+
+        write_text_file(bad2, "import \"std/io\";\nfunc _start() -> void { }\n");
+        char *a2[] = {"build", "--target=x86_64-none-elf", "--freestanding", "--no-stdlib",
+                      "--std-dir", "../lib/std", bad2, "-o", out_bad, NULL};
+        int ec2 = 0;
+        assert(toolchain_run_binary_args(ak_bin, 9, a2, &ec2, &diags) && ec2 != 0);
+
+        write_text_file(bad3, "func _start() -> void { asm(\"cli\"); }\n");
+        char *a3[] = {"build", "--target=x86_64-none-elf", "--freestanding", "--no-stdlib", bad3, "-o", out_bad, NULL};
+        int ec3 = 0;
+        assert(toolchain_run_binary_args(ak_bin, 7, a3, &ec3, &diags) && ec3 != 0);
+    }
+
+    assert(project_rm_rf(tmp_dir));
+    diag_list_free(&diags);
+}
+
+static void test_v303_lowlevel_systems_features(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+    const char *ak_bin = test_aksum_cli_bin();
+
+    /* 1. @packed, @repr(C), @align, volatile R/W 8/16/32/64, atomic_*64, pointer math, never */
+    {
+        const char *sys_src =
+            "@packed\n"
+            "struct Gdtr {\n"
+            "    limit: u16,\n"
+            "    base: u64,\n"
+            "}\n"
+            "@packed\n"
+            "struct IdtGate {\n"
+            "    off_lo: u16,\n"
+            "    sel: u16,\n"
+            "    ist: u8,\n"
+            "    attr: u8,\n"
+            "    off_mid: u16,\n"
+            "    off_hi: u32,\n"
+            "    zero: u32,\n"
+            "}\n"
+            "@repr(C)\n"
+            "struct Pair {\n"
+            "    tag: u8,\n"
+            "    val: u64,\n"
+            "}\n"
+            "func spin_halt() -> never {\n"
+            "    while true {\n"
+            "        unsafe { asm(\"pause\"); }\n"
+            "    }\n"
+            "}\n"
+            "func main() -> i32 {\n"
+            "    unsafe {\n"
+            "        var gd = Gdtr { limit: 0x0027, base: 0x1122334455667788 };\n"
+            "        let gp = (&raw gd as u64) as *u8;\n"
+            "        let lim = volatile_read16(gp);\n"
+            "        let b0 = volatile_read8((gp as u64 + 2) as *u8);\n"
+            "        let b7 = volatile_read8((gp as u64 + 9) as *u8);\n"
+            "        if lim != 0x0027 || b0 != 0x88 || b7 != 0x11 { return 10; }\n"
+            "\n"
+            "        var gate = IdtGate {\n"
+            "            off_lo: 0xABCD, sel: 0x0008, ist: 1, attr: 0x8E,\n"
+            "            off_mid: 0x1234, off_hi: 0x89ABCDEF, zero: 0\n"
+            "        };\n"
+            "        let ip = (&raw gate as u64) as *u8;\n"
+            "        if volatile_read8((ip as u64 + 4) as *u8) != 1 { return 11; }\n"
+            "        if volatile_read8((ip as u64 + 5) as *u8) != 0x8E { return 12; }\n"
+            "        if volatile_read16((ip as u64 + 6) as *u8) != 0x1234 { return 13; }\n"
+            "        if volatile_read32((ip as u64 + 8) as *u8) != 0x89ABCDEF { return 14; }\n"
+            "\n"
+            "        var pr = Pair { tag: 0x5A, val: 0xCAFEBABE12345678 };\n"
+            "        let pp = (&raw pr as u64) as *u8;\n"
+            "        if volatile_read64((pp as u64 + 8) as *u8) != 0xCAFEBABE12345678 { return 15; }\n"
+            "\n"
+            "        var slot: u64 = 10;\n"
+            "        let sp = (&raw mut slot as u64) as *u8;\n"
+            "        let prev = atomic_add64(sp, 5);\n"
+            "        let cur = atomic_load64(sp);\n"
+            "        let old = atomic_cas64(sp, 15, 99);\n"
+            "        let fin = atomic_xchg64(sp, 42);\n"
+            "        if prev != 10 || cur != 15 || old != 15 || fin != 99 { return 16; }\n"
+            "        if atomic_load64(sp) != 42 { return 17; }\n"
+            "\n"
+            "        volatile_write32(sp, 0x12345678);\n"
+            "        if volatile_read32(sp) != 0x12345678 { return 18; }\n"
+            "        if false { spin_halt(); }\n"
+            "        return 0;\n"
+            "    }\n"
+            "}\n";
+
+        char src_p[512], bin_o0[512], bin_o2[512];
+        snprintf(src_p, sizeof(src_p), "%s/lowlevel.ak", tmp_dir);
+        snprintf(bin_o0, sizeof(bin_o0), "%s/ll_o0", tmp_dir);
+        snprintf(bin_o2, sizeof(bin_o2), "%s/ll_o2", tmp_dir);
+        write_text_file(src_p, sys_src);
+
+        char *args0[] = {"build", "-O0", "--std-dir", "../lib/std", src_p, "-o", bin_o0, NULL};
+        char *args2[] = {"build", "-O2", "--std-dir", "../lib/std", src_p, "-o", bin_o2, NULL};
+        int ec0 = -1, ec2 = -1;
+        assert(toolchain_run_binary_args(ak_bin, 7, args0, &ec0, &diags) && ec0 == 0);
+        assert(toolchain_run_binary_args(ak_bin, 7, args2, &ec2, &diags) && ec2 == 0);
+        int r0 = system(bin_o0);
+        int r2 = system(bin_o2);
+        assert(WIFEXITED(r0) && WEXITSTATUS(r0) == 0);
+        assert(WIFEXITED(r2) && WEXITSTATUS(r2) == 0);
+    }
+
+    /* 2. Privileged bare-metal ops survive -O2 and emit exact x86-64 opcodes in .o */
+    {
+        char hw_ak[512], hw_o[512], dis_txt[512];
+        snprintf(hw_ak, sizeof(hw_ak), "%s/hw_ops.ak", tmp_dir);
+        snprintf(hw_o, sizeof(hw_o), "%s/hw_ops.o", tmp_dir);
+        snprintf(dis_txt, sizeof(dis_txt), "%s/hw_dis.txt", tmp_dir);
+
+        write_text_file(hw_ak,
+            "@no_mangle\n"
+            "func hw_probe(port: u16, desc: u64, vaddr: u64, cr3v: u64) -> u64 {\n"
+            "    unsafe {\n"
+            "        asm(\"cli; nop; pause\");\n"
+            "        outb(port, 0xAA);\n"
+            "        let b = inb(port) as u64;\n"
+            "        lgdt(desc);\n"
+            "        lidt(desc);\n"
+            "        write_cr3(cr3v);\n"
+            "        invlpg(vaddr);\n"
+            "        mfence();\n"
+            "        let eax0 = cpuid_eax(0, 0) as u64;\n"
+            "        asm(\"sti\");\n"
+            "        return b + eax0 + read_cr0();\n"
+            "    }\n"
+            "}\n");
+
+        char *hargs[] = {"build", "--target=x86_64-none-elf", "--freestanding", "--no-stdlib",
+                         "--emit=obj", "-O2", hw_ak, "-o", hw_o, NULL};
+        int hec = -1;
+        assert(toolchain_run_binary_args(ak_bin, 9, hargs, &hec, &diags) && hec == 0);
+
+        char cmd[1200];
+        snprintf(cmd, sizeof(cmd), "objdump -d %s > %s", hw_o, dis_txt);
+        int rc = system(cmd);
+        assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 0);
+        char dbuf[16384];
+        read_file_all_str(dis_txt, dbuf, sizeof(dbuf));
+        assert(strstr(dbuf, "cli") != NULL);
+        assert(strstr(dbuf, "sti") != NULL);
+        assert(strstr(dbuf, "out") != NULL);
+        assert(strstr(dbuf, "in ") != NULL || strstr(dbuf, "in\t") != NULL);
+        assert(strstr(dbuf, "lgdt") != NULL);
+        assert(strstr(dbuf, "lidt") != NULL);
+        assert(strstr(dbuf, "invlpg") != NULL);
+        assert(strstr(dbuf, "mfence") != NULL);
+        assert(strstr(dbuf, "cpuid") != NULL);
+        assert(strstr(dbuf, "%cr3") != NULL);
+        assert(strstr(dbuf, "%cr0") != NULL);
+    }
+
+    assert(project_rm_rf(tmp_dir));
+    diag_list_free(&diags);
+}
+
+static void test_v303_os_cli_and_iso(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+    const char *ak_bin = test_aksum_cli_bin();
+
+    char ws_dir[512];
+    snprintf(ws_dir, sizeof(ws_dir), "%s/my_aksum_os", tmp_dir);
+
+    /* 1. aksum os init */
+    {
+        char *iargs[] = {"os", "init", ws_dir, NULL};
+        int ec = -1;
+        assert(toolchain_run_binary_args(ak_bin, 3, iargs, &ec, &diags) && ec == 0);
+    }
+
+    /* 2. check, build, image, test, info, dry-run */
+    {
+        char *cargs[] = {"os", "check", "--dir", ws_dir, NULL};
+        int cec = -1;
+        assert(toolchain_run_binary_args(ak_bin, 4, cargs, &cec, &diags) && cec == 0);
+
+        char *bargs[] = {"os", "build", "--dir", ws_dir, NULL};
+        int bec = -1;
+        assert(toolchain_run_binary_args(ak_bin, 4, bargs, &bec, &diags) && bec == 0);
+
+        char *margs[] = {"os", "image", "--dir", ws_dir, NULL};
+        int mec = -1;
+        assert(toolchain_run_binary_args(ak_bin, 4, margs, &mec, &diags) && mec == 0);
+
+        char elf_p[768], iso_p[768];
+        snprintf(elf_p, sizeof(elf_p), "%s/target/aksum-kernel.elf", ws_dir);
+        snprintf(iso_p, sizeof(iso_p), "%s/target/aksum-os.iso", ws_dir);
+        OsKernelElfInfo info;
+        assert(os_verify_kernel_elf(elf_p, &info, &diags));
+        assert(info.higher_half_entry);
+        assert(info.has_limine_section);
+        assert(os_verify_iso9660(iso_p, &diags));
+
+        char *targs[] = {"os", "test", "--dir", ws_dir, NULL};
+        int tec = -1;
+        assert(toolchain_run_binary_args(ak_bin, 4, targs, &tec, &diags) && tec == 0);
+
+        char *dargs[] = {"os", "run", "--dir", ws_dir, "--machine=qemu", "--dry-run", NULL};
+        int dec = -1;
+        assert(toolchain_run_binary_args(ak_bin, 6, dargs, &dec, &diags) && dec == 0);
+
+        char *inf_args[] = {"os", "info", "--dir", ws_dir, NULL};
+        int iec = -1;
+        assert(toolchain_run_binary_args(ak_bin, 4, inf_args, &iec, &diags) && iec == 0);
+
+        /* Without QEMU installed, non-dry-run must honestly fail rather than fake execution */
+        char qemu_probe[512] = "";
+        if (!toolchain_find_exe("qemu-system-x86_64", qemu_probe, sizeof(qemu_probe))) {
+            char *rargs[] = {"os", "run", "--dir", ws_dir, "--machine=qemu", NULL};
+            int rec = 0;
+            assert(toolchain_run_binary_args(ak_bin, 5, rargs, &rec, &diags) && rec != 0);
+        }
+
+        char *clargs[] = {"os", "clean", "--dir", ws_dir, NULL};
+        int clec = -1;
+        assert(toolchain_run_binary_args(ak_bin, 4, clargs, &clec, &diags) && clec == 0);
+    }
+
+    assert(project_rm_rf(tmp_dir));
+    diag_list_free(&diags);
+}
+
 int main(void) {
     printf("Running AKSUM C Compiler Test Suite:\n");
     RUN_TEST(test_utf8_and_normalization);
@@ -6051,6 +6546,9 @@ int main(void) {
     RUN_TEST(test_v3_security_cli_and_lsp_hardening);
     RUN_TEST(test_v301_opt_parity_and_runtime_hardening);
     RUN_TEST(test_v302_native_geez_and_ethiopic_numerals);
+    RUN_TEST(test_v303_baremetal_and_freestanding);
+    RUN_TEST(test_v303_lowlevel_systems_features);
+    RUN_TEST(test_v303_os_cli_and_iso);
     printf("All %d/%d C compiler tests passed.\n", g_tests_passed, g_tests_run);
     return 0;
 }

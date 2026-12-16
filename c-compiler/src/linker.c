@@ -520,10 +520,10 @@ static bool ld_lookup_sym(const LdEvalCtx *ctx, const char *name, uint64_t *out)
     if (!name) return false;
     if (strcmp(name, ".") == 0) { *out = ctx->dot; return true; }
     if (strcmp(name, "SIZEOF_HEADERS") == 0) { *out = ctx->sizeof_headers; return true; }
-    if (strcmp(name, "__stack_size") == 0) { *out = ctx->stack_size; return true; }
     for (size_t i = 0; i < ctx->sym_count; i++) {
         if (strcmp(ctx->syms[i].name, name) == 0) { *out = ctx->syms[i].value; return true; }
     }
+    if (strcmp(name, "__stack_size") == 0) { *out = ctx->stack_size; return true; }
     int gi = find_gsym(ctx->gsyms, ctx->gsym_count, name);
     if (gi >= 0 && ctx->gsyms[gi].defined) {
         const GlobalSym *g = &ctx->gsyms[gi];
@@ -781,6 +781,7 @@ static bool link_with_script(const LinkConfig *cfg,
     ctx.objs = objs;
     ctx.stack_size = cfg->stack_size ? cfg->stack_size : 65536ULL;
     ctx.sizeof_headers = sizeof(LinkEhdr64) + 4 * sizeof(LinkPhdr64);
+    ld_set_sym(&ctx, "__stack_size", ctx.stack_size, true);
     ctx.places = (LdSecPlace **)ak_calloc(obj_count, sizeof(LdSecPlace *));
     for (size_t oi = 0; oi < obj_count; oi++) {
         ctx.places[oi] = (LdSecPlace *)ak_calloc(objs[oi].ptr->sec_count, sizeof(LdSecPlace));

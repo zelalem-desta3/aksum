@@ -1,0 +1,18 @@
+[package]
+name = "aksum-os"
+version = "0.1.0"
+entry = "src/main.ak"
+description = "AKSUM OS — Bare-metal x86-64 UEFI/Limine operating system written in AKSUM"
+
+[build]
+opt_level = 2
+target = "x86_64-none-elf"
+freestanding = true
+no_stdlib = true
+linker_script = "linker.ld"
+entry_symbol = "_start"
+stack_size = "128K"
+asm_sources = ["src/arch/x86_64/boot.s", "src/arch/x86_64/isr.s", "src/arch/x86_64/ctx.s"]
+
+[test]
+dir = "tests"

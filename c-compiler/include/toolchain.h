@@ -14,6 +14,8 @@ bool toolchain_assemble_and_link(const char *asm_path,
                                  const char *asm_copy_path,
                                  DiagList *diags);
 
+bool toolchain_assemble_s(const char *asm_path, const char *out_obj_path, DiagList *diags);
+
 bool toolchain_run_binary(const char *exe_path, int *out_exit_code, DiagList *diags);
 bool toolchain_run_binary_args(const char *exe_path, int argc, char *const user_argv[], int *out_exit_code, DiagList *diags);
 

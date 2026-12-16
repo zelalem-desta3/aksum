@@ -1732,7 +1732,70 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
                     size_t foff = 0;
                     const ASTStructField *sf = NULL;
                     semantic_struct_field_layout(l->ctx, st, n->as.struct_lit.fields[i].name, &foff, &sf);
-                    IROperand val = lower_expr(l, n->as.struct_lit.fields[i].value);
+                    ASTNode *fval_node = n->as.struct_lit.fields[i].value;
+                    if (sf && sf->type_desc && td_is_fixed_array(sf->type_desc) && !raw_stack_mode(l)) {
+                        const TypeDesc *etd = sf->type_desc->inner;
+                        size_t esz = 8, eal = 8;
+                        if (etd && etd->kind != TYPE_VOID) semantic_type_layout(l->ctx, etd, &esz, &eal);
+                        size_t stride = ir_align_up(esz > 0 ? esz : 1, eal > 0 ? eal : 1);
+                        size_t cnt = sf->type_desc->array_len;
+                        IRType ety = etd ? dt_to_ir(etd->kind) : IR_TY_I64;
+                        if (ety == IR_TY_VOID) ety = IR_TY_I64;
+                        if (fval_node->kind == AST_ARRAY_REPEAT) {
+                            if (fval_node->as.array_repeat.value->kind == AST_INTEGER &&
+                                fval_node->as.array_repeat.value->as.int_lit.value == 0) {
+                                continue; /* aksum_rt_alloc already zero-initialized */
+                            }
+                            IROperand rv = lower_expr(l, fval_node->as.array_repeat.value);
+                            rv.type = ety;
+                            for (size_t k = 0; k < cnt; k++) {
+                                IRInst store = {0};
+                                store.opcode = IR_STORE;
+                                store.dest = op_clone(&sptr);
+                                store.src1 = op_i64((int64_t)(foff + k * stride), IR_TY_I64);
+                                store.src2 = op_clone(&rv);
+                                store.line = n->line; store.column = n->column;
+                                emit_inst(l, store);
+                            }
+                            op_free(&rv);
+                        } else if (fval_node->kind == AST_ARRAY_LIT) {
+                            size_t lcnt = fval_node->as.array_lit.element_count;
+                            for (size_t k = 0; k < lcnt && k < cnt; k++) {
+                                IROperand ev = lower_expr(l, fval_node->as.array_lit.elements[k]);
+                                ev.type = ety;
+                                IRInst store = {0};
+                                store.opcode = IR_STORE;
+                                store.dest = op_clone(&sptr);
+                                store.src1 = op_i64((int64_t)(foff + k * stride), IR_TY_I64);
+                                store.src2 = ev;
+                                store.line = n->line; store.column = n->column;
+                                emit_inst(l, store);
+                            }
+                        } else {
+                            IROperand arrv = lower_expr(l, fval_node);
+                            for (size_t k = 0; k < cnt; k++) {
+                                int gt = new_temp(l);
+                                IROperand gv = op_temp(gt, ety);
+                                IRInst get = {0};
+                                get.opcode = IR_ARRAY_GET;
+                                get.dest = op_clone(&gv);
+                                get.src1 = op_clone(&arrv);
+                                get.src2 = op_i64((int64_t)k, IR_TY_I64);
+                                get.line = n->line; get.column = n->column;
+                                emit_inst(l, get);
+                                IRInst store = {0};
+                                store.opcode = IR_STORE;
+                                store.dest = op_clone(&sptr);
+                                store.src1 = op_i64((int64_t)(foff + k * stride), IR_TY_I64);
+                                store.src2 = gv;
+                                store.line = n->line; store.column = n->column;
+                                emit_inst(l, store);
+                            }
+                            op_free(&arrv);
+                        }
+                        continue;
+                    }
+                    IROperand val = lower_expr(l, fval_node);
                     if (sf && sf->type_desc && td_is_inline_aggregate(l, sf->type_desc)) {
                         size_t fsz = 0, fal = 1;
                         semantic_type_layout(l->ctx, sf->type_desc, &fsz, &fal);
@@ -1874,7 +1937,7 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
                 semantic_struct_field_layout(l->ctx, st, n->as.member_expr.property, &foff, &sf);
                 if (sf && sf->type_desc &&
                     (find_c_struct_for_td(l, sf->type_desc) != NULL ||
-                     (td_is_fixed_array(sf->type_desc) && (raw_stack_mode(l) || obj.type == IR_TY_PTR)))) {
+                     td_is_fixed_array(sf->type_desc))) {
                     IRType rty = (sf->type_desc->kind == TYPE_STRUCT) ? IR_TY_STRUCT : IR_TY_PTR;
                     int tmp = new_temp(l);
                     IROperand dst = op_temp(tmp, rty);
@@ -3493,7 +3556,7 @@ static void lower_stmt(Lowerer *l, const ASTNode *n) {
                     semantic_struct_field_layout(l->ctx, st, n->as.assign.target_prop, &foff, &sf);
                     if (sf && sf->type_desc &&
                         (find_c_struct_for_td(l, sf->type_desc) != NULL ||
-                         (td_is_fixed_array(sf->type_desc) && (raw_stack_mode(l) || obj.type == IR_TY_PTR))) &&
+                         td_is_fixed_array(sf->type_desc)) &&
                         n->as.assign.op == TOKEN_EQUAL) {
                         size_t fsz = 0, fal = 1;
                         semantic_type_layout(l->ctx, sf->type_desc, &fsz, &fal);

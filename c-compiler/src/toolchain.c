@@ -270,6 +270,33 @@ bool toolchain_assemble_and_link(const char *asm_path,
     return true;
 }
 
+bool toolchain_assemble_s(const char *asm_path, const char *out_obj_path, DiagList *diags) {
+    if (!asm_path || !out_obj_path) return false;
+    char as_exe[4096];
+    if (!toolchain_find_exe("as", as_exe, sizeof(as_exe))) {
+        diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                 "Missing GNU assembler 'as' on PATH (needed to assemble '%s')", asm_path);
+        return false;
+    }
+    char *as_argv[] = {
+        as_exe,
+        (char *)"--64",
+        (char *)"-o",
+        (char *)out_obj_path,
+        (char *)asm_path,
+        NULL
+    };
+    int as_rc = 0;
+    if (!run_exec_wait(as_exe, as_argv, &as_rc, diags) || as_rc != 0) {
+        if (!diag_has_errors(diags)) {
+            diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                     "GNU assembler 'as' failed with exit code %d assembling '%s'", as_rc, asm_path);
+        }
+        return false;
+    }
+    return true;
+}
+
 bool toolchain_run_binary_args(const char *exe_path, int argc, char *const user_argv[], int *out_exit_code, DiagList *diags) {
     char **argv = (char **)ak_malloc((size_t)(argc + 2) * sizeof(char *));
     argv[0] = (char *)exe_path;

@@ -18,16 +18,6 @@ const STUDIO_VERSION = '3.0.1';
 const CSRF_SECRET = (process.env.AKSUM_CSRF_SECRET || '').trim() || randomBytes(32).toString('hex');
 let activeCmdCount = 0;
 const MAX_CONCURRENT_CMDS = 6;
-const ALLOWED_TARGETS = new Set([
-  'x86_64-linux-gnu',
-  'x86_64-linux',
-  'aarch64-linux-gnu',
-  'aarch64-linux',
-  'wasm32-wasi',
-  'wasm32',
-]);
-const ALLOWED_BACKENDS = new Set(['native', 'llvm']);
-const ALLOWED_OPT_LEVELS = new Set(['-O0', '-O1', '-O2', '-O3', '-Os', '-Oz']);
 
 interface TreeNode {
   name: string;
@@ -1066,7 +1056,7 @@ interface RunSession {
   timeoutHandle: NodeJS.Timeout | null;
 }
 
-class AksumRunManager {
+export class AksumRunManager {
   private sessions = new Map<string, RunSession>();
 
   private pruneOld(): void {
@@ -1363,8 +1353,6 @@ class AksumRunManager {
     }
   }
 }
-
-const runManager = new AksumRunManager();
 
 interface SearchMatch {
   path: string;
@@ -2210,7 +2198,8 @@ async function startServer() {
       const cleanBps = Array.isArray(breakpoints)
         ? breakpoints.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 1)
         : [];
-      const started = await dapManager.start(abs, cleanBps, Boolean(stopOnEntry));
+      const bpMap = new Map<string, number[]>([[abs, cleanBps]]);
+      const started = await dapManager.start(abs, bpMap, Boolean(stopOnEntry));
       res.json({ ok: true, ...started });
     } catch (err: unknown) {
       res.status(400).json({ ok: false, error: sanitizeErrorMessage(err) });
@@ -2252,7 +2241,7 @@ async function startServer() {
         const cleanBps = Array.isArray(breakpoints)
           ? breakpoints.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 1)
           : [];
-        const updated = await sess.applyBreakpoints(cleanBps);
+        const updated = await sess.applyBreakpoints(sess.sourcePath, cleanBps);
         res.json({ ok: true, breakpoints: updated });
         return;
       }

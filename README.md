@@ -1,34 +1,40 @@
-# አክሱም (AKSUM 2.1) — Native Systems Programming Language & Workbench
+# አክሱም (AKSUM 3.0.1) — Native Systems Programming Language, Bare-Metal OS Toolchain & Workbench
 
 AKSUM is an independent Ge'ez-first and bilingual (Ge'ez / English) compiled systems programming language and ecosystem featuring:
 
 1. **Standalone C11 Native Compiler, Linker & ABI (`c-compiler/`):**
    - Full UTF-8 + NFC Unicode + Ethiopic numeral frontend, generics monomorphization, traits/impls, lexical borrow/move & `unsafe` checking, RAII `Drop`, `async`/`await`, and `-O0`..`-O3`/`-Os`/`-Oz` optimization passes.
-   - Built-in **x86-64 encoder** (`x86_64_enc.c`), **linear-scan register allocator** (`codegen_elf64.c`), **ELF64 writer** (`elf64.c`, `elf_obj.c`), and **independent native linker** (`linker.c`) emitting static/dynamic `ET_EXEC`, `ET_REL` `.o`, `.a` archives, `ET_DYN` `.so` shared libraries (`--emit-header`), and `--freestanding` binaries for `x86_64-linux`.
-   - Pure Linux x86-64 syscall runtime (`rt_x86_64.c`) — zero external `gcc`, `as`, `ld`, or `libc` required for pure AKSUM programs, with seamless bidirectional `extern "C"` / `@export` C FFI when linking external `.o`/`.a`/`.so` libraries.
-2. **23-Module Pure AKSUM Standard Library (`lib/std/`):**
+   - Built-in **x86-64 encoder** (`x86_64_enc.c`), **linear-scan register allocator** (`codegen_elf64.c`), **ELF64 writer** (`elf64.c`, `elf_obj.c`), and **independent native linker** (`linker.c`) emitting static/dynamic `ET_EXEC`, `ET_REL` `.o`, `.a` archives, `ET_DYN` `.so` shared libraries (`--emit-header`), `--target=x86_64-none-elf` / `--freestanding` / `--no-stdlib` higher-half kernels, `aarch64-linux-gnu`, `wasm32-wasi`, and standalone `wasm32`.
+   - Bare-metal & OS development primitives: custom linker scripts (`-T` / `--linker-script`), custom entry symbol (`-e` / `--entry`), configurable stack size (`--stack-size`), assembly source linking (`.s` + `asm_sources`), `@packed` / `@repr(C)` / `@align(N)` / `@section(...)`, `volatile_read{8,16,32,64}` / `volatile_write{8,16,32,64}`, `atomic_{load,store,add,cas,xchg}64`, `inb`/`outb`/`inl`/`outl`, `asm(...)`, and `-> never`.
+   - Pure Linux x86-64 syscall runtime (`rt_x86_64.c`) for hosted executables — zero external `libc` required for pure AKSUM programs, with seamless bidirectional `extern "C"` / `@export` C FFI when linking external `.o`/`.a`/`.so` libraries.
+2. **AKSUM OS — Bare-Metal x86-64 Kernel & `aksum os` CLI (`os/`):**
+   - Higher-half ELF64 kernel (`os/target/aksum-kernel.elf`, entry `0xffffffff80000000`) with Limine boot protocol tags in `.limine_requests`, COM1 serial + 32bpp framebuffer console, GDT/TSS/IDT/PIC/PIT/LAPIC/CPUID, physical bitmap PMM, 4-level paging VMM with W^X & HHDM, coalescing heap (`kmalloc`/`kfree`), `SpinLock`/`Mutex`/preemptive round-robin scheduler, PCI + PS/2 + VirtIO drivers, VFS/RAMFS + FAT32 parser, zero-Linux TCP/IP/ICMP/DNS/Firewall stack, syscall ABI + Ring-3 ELF64 loader (`os/userspace/hello_ring3.ak`), and framebuffer GUI compositor/shell.
+   - CLI workflow: `aksum os <init|check|build|image|run|debug|test|clean|info>` (emits ECMA-119 ISO-9660 images at `target/aksum-os.iso`; live QEMU/OVMF boot requires external `qemu-system-x86_64` and `ovmf`, which are absent in this host environment).
+3. **24-Module Pure AKSUM Standard Library (`lib/std/`):**
    - Core: `core`, `str`, `collections`, `math`, `io`, `fs`, `time`, `sync` (including `RwLock`, `WaitGroup`, channels, thread pool), `crypto`, `json`, `csv`, `net`, `test`.
-   - AKSUM 2.0/2.1: `arena`, `bytes`, `rand`, `log`, `compress`, `process`, `cli`, `http`, `db`, `gui`.
-3. **Hardened Developer Toolchain (`aksum` CLI):**
-   - `new`, `init`, `build` (workspaces + `cache_v=2` SHA-256 cache), `run`, `link`, `ar`, `test`, `clean`, `check`, `fmt`, `doc`, `debug` (`ptrace`), `prof`, `lsp` (JSON-RPC 2.0), `pkg` (`.akpkg` with HMAC-SHA256 signing, `audit --json`, `graph`, symlink/archive-bomb defenses), and `doctor`.
-4. **Deterministic Self-Hosting Compiler, Benchmarks & Showcase Apps:**
-   - Verified `Stage 2 == Stage 3` self-hosting fixpoint (`tools/aksum_selfhost/`), GCC parity benchmarks with regression gates (`benchmarks/`), 11 verified applications (`apps/01..11`), unified CI verification (`scripts/ci_verify.sh`), and preserved Vite/React Browser Workbench (`src-web/`).
+   - AKSUM 2.0–3.0: `arena`, `bytes`, `rand`, `log`, `compress`, `process`, `cli`, `http`, `db`, `gui`, `async`.
+4. **Hardened Developer Toolchain (`aksum` CLI):**
+   - `new`, `init`, `build` (workspaces + `cache_v=2` SHA-256 cache), `run`, `link`, `ar`, `test`, `clean`, `check`, `fmt`, `doc`, `debug` (`ptrace`), `prof`, `lsp` (JSON-RPC 2.0), `dap`, `pkg` (`.akpkg` with Ed25519 signing, `audit --json`, `graph`, symlink/archive-bomb defenses), `os`, `target`, and `doctor`.
+5. **Deterministic Self-Hosting Compiler, Benchmarks & Showcase Apps:**
+   - Verified `Stage 2 == Stage 3` self-hosting fixpoint (`tools/aksum_selfhost/`), GCC parity benchmarks with regression gates (`benchmarks/`), 11 verified applications (`apps/01..11`), 5 release demos (`demos/demo_a..e`), unified CI verification (`scripts/ci_verify.sh`), and preserved Vite/React Browser Workbench (`src-web/`).
 
-## Quick Start (Native)
+## Quick Start (Native & Bare-Metal OS)
 
 ```sh
-# Build the standalone native compiler & run tests (+ ASan/UBSan)
+# Build the standalone native compiler & run all 46 C compiler tests (+ ASan/UBSan)
 make -C c-compiler
 make -C c-compiler test
 make -C c-compiler test-san
 
-# Run full AKSUM 2.1 CI verification
-bash scripts/ci_verify.sh
+# Build & verify AKSUM OS kernel ELF, ISO image, and host unit test suites
+./c-compiler/build/aksum os check --dir os
+./c-compiler/build/aksum os build --dir os
+./c-compiler/build/aksum os image --dir os
+./c-compiler/build/aksum os test --dir os
+./c-compiler/build/aksum os info --dir os
 
-# Run standard library & stress test suites individually
-./c-compiler/build/aksum run tests/stdlib_stability.ak
-./c-compiler/build/aksum run tests/conformance_v21.ak
-./c-compiler/build/aksum run tests/concurrency_stress.ak
+# Run full AKSUM 3.0.1 CI verification
+bash scripts/ci_verify.sh
 ```
 
 ## Distributable Offline Installer

@@ -28,6 +28,8 @@ typedef struct {
     char *linker_script;
     char *entry_symbol;
     uint64_t stack_size;
+    char **asm_sources;
+    size_t asm_source_count;
     char *test_dir;
     AksumDep *deps;
     size_t dep_count;

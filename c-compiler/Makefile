@@ -41,7 +41,8 @@ LIB_SRCS := \
 	src/docgen.c \
 	src/debugger.c \
 	src/dap.c \
-	src/lsp.c
+	src/lsp.c \
+	src/os_cmd.c
 
 LIB_OBJS := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(LIB_SRCS))
 SAN_LIB_OBJS := $(patsubst src/%.c,$(SAN_OBJ_DIR)/%.o,$(LIB_SRCS))

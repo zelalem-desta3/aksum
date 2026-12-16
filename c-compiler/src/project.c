@@ -188,6 +188,37 @@ bool manifest_load(const char *toml_path, AksumManifest *out, DiagList *diags) {
                 out->target = ak_strdup(v);
             } else if (strcmp(k, "freestanding") == 0) {
                 out->freestanding = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0);
+            } else if (strcmp(k, "no_stdlib") == 0) {
+                out->no_stdlib = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0);
+            } else if (strcmp(k, "linker_script") == 0) {
+                free(out->linker_script);
+                out->linker_script = ak_strdup(v);
+            } else if (strcmp(k, "entry_symbol") == 0 || strcmp(k, "entry") == 0) {
+                free(out->entry_symbol);
+                out->entry_symbol = ak_strdup(v);
+            } else if (strcmp(k, "stack_size") == 0) {
+                char *endp = NULL;
+                unsigned long long sz = strtoull(v, &endp, 0);
+                if (endp && (*endp == 'k' || *endp == 'K')) sz *= 1024ULL;
+                else if (endp && (*endp == 'm' || *endp == 'M')) sz *= 1024ULL * 1024ULL;
+                out->stack_size = (uint64_t)sz;
+            } else if (strcmp(k, "asm_sources") == 0) {
+                char *arr = ak_strdup(v_raw);
+                char *t = trim_ws(arr);
+                size_t tn = strlen(t);
+                if (tn >= 2 && t[0] == '[' && t[tn - 1] == ']') {
+                    t[tn - 1] = '\0';
+                    char *sp = NULL;
+                    for (char *tok = strtok_r(t + 1, ",", &sp); tok; tok = strtok_r(NULL, ",", &sp)) {
+                        char *av = unquote(tok);
+                        if (av[0]) {
+                            out->asm_sources = (char **)ak_realloc(out->asm_sources,
+                                                                   (out->asm_source_count + 1) * sizeof(char *));
+                            out->asm_sources[out->asm_source_count++] = ak_strdup(av);
+                        }
+                    }
+                }
+                free(arr);
             }
         } else if (strcmp(section, "test") == 0) {
             if (strcmp(k, "dir") == 0) { free(out->test_dir); out->test_dir = ak_strdup(v); }
@@ -260,6 +291,22 @@ bool manifest_save(const char *toml_path, const AksumManifest *m, DiagList *diag
     else fprintf(f, "opt_level = %d\n", m->opt_level);
     fputs("target = \"", f); toml_fputs_escaped(f, m->target ? m->target : "x86_64-linux"); fputs("\"\n", f);
     if (m->freestanding) fprintf(f, "freestanding = true\n");
+    if (m->no_stdlib) fprintf(f, "no_stdlib = true\n");
+    if (m->linker_script && m->linker_script[0]) {
+        fputs("linker_script = \"", f); toml_fputs_escaped(f, m->linker_script); fputs("\"\n", f);
+    }
+    if (m->entry_symbol && m->entry_symbol[0]) {
+        fputs("entry_symbol = \"", f); toml_fputs_escaped(f, m->entry_symbol); fputs("\"\n", f);
+    }
+    if (m->stack_size > 0) fprintf(f, "stack_size = %llu\n", (unsigned long long)m->stack_size);
+    if (m->asm_source_count > 0) {
+        fprintf(f, "asm_sources = [");
+        for (size_t i = 0; i < m->asm_source_count; i++) {
+            if (i > 0) fputs(", ", f);
+            fputc('"', f); toml_fputs_escaped(f, m->asm_sources[i]); fputc('"', f);
+        }
+        fprintf(f, "]\n");
+    }
     fprintf(f, "\n[test]\n");
     fputs("dir = \"", f); toml_fputs_escaped(f, m->test_dir ? m->test_dir : "tests"); fputs("\"\n", f);
     fprintf(f, "\n[dependencies]\n");
@@ -340,6 +387,8 @@ void manifest_free(AksumManifest *m) {
     free(m->description);
     free(m->license);
     free(m->target);
+    free(m->linker_script);
+    free(m->entry_symbol);
     free(m->test_dir);
     for (size_t i = 0; i < m->dep_count; i++) {
         free(m->deps[i].name);
@@ -352,6 +401,10 @@ void manifest_free(AksumManifest *m) {
         free(m->workspace_members[i]);
     }
     free(m->workspace_members);
+    for (size_t i = 0; i < m->asm_source_count; i++) {
+        free(m->asm_sources[i]);
+    }
+    free(m->asm_sources);
     memset(m, 0, sizeof(*m));
 }
 
@@ -834,6 +887,9 @@ static void compute_project_cache_state(const char *project_root,
     hash_file_into(&ictx, entry_path);
     hash_dir_deterministic(&ictx, src_dir);
     hash_file_into(&ictx, toml_p);
+    if (opts && opts->linker_script && opts->linker_script[0]) {
+        hash_file_into(&ictx, opts->linker_script);
+    }
     hash_dir_deterministic(&ictx, pkgs_dir);
     if (std_dir[0]) hash_dir_deterministic(&ictx, std_dir);
     if (opts) {
@@ -846,14 +902,22 @@ static void compute_project_cache_state(const char *project_root,
     sha256_final_hex(&ictx, out_input_hex);
 
     const char *ver = (opts && opts->compiler_version && opts->compiler_version[0]) ? opts->compiler_version : "3.0.1";
+    const char *tgt = (opts && opts->target && opts->target[0]) ? opts->target : "";
+    const char *ls = (opts && opts->linker_script && opts->linker_script[0]) ? opts->linker_script : "";
+    const char *es = (opts && opts->entry_symbol && opts->entry_symbol[0]) ? opts->entry_symbol : "";
     AksumSha256 cctx;
     aksum_sha256_init(&cctx);
     char cfg_hdr[256];
-    snprintf(cfg_hdr, sizeof(cfg_hdr), "v2|opt=%d|sz=%d|fs=%d|",
+    snprintf(cfg_hdr, sizeof(cfg_hdr), "v3|opt=%d|sz=%d|fs=%d|ns=%d|stk=%llu|",
              opts ? opts->opt_level : 2,
              (opts && opts->opt_size) ? 1 : 0,
-             (opts && opts->freestanding) ? 1 : 0);
+             (opts && opts->freestanding) ? 1 : 0,
+             (opts && opts->no_stdlib) ? 1 : 0,
+             (unsigned long long)(opts ? opts->stack_size : 0));
     aksum_sha256_update(&cctx, (const uint8_t *)cfg_hdr, strlen(cfg_hdr));
+    aksum_sha256_update(&cctx, (const uint8_t *)tgt, strlen(tgt) + 1);
+    aksum_sha256_update(&cctx, (const uint8_t *)ls, strlen(ls) + 1);
+    aksum_sha256_update(&cctx, (const uint8_t *)es, strlen(es) + 1);
     aksum_sha256_update(&cctx, (const uint8_t *)entry_path, strlen(entry_path) + 1);
     aksum_sha256_update(&cctx, (const uint8_t *)output_path, strlen(output_path) + 1);
     aksum_sha256_update(&cctx, (const uint8_t *)ver, strlen(ver) + 1);
@@ -873,6 +937,10 @@ static void compute_project_cache_state(const char *project_root,
     if (m1 > best) best = m1;
     if (m2 > best) best = m2;
     if (m3 > best) best = m3;
+    if (opts && opts->linker_script && opts->linker_script[0]) {
+        long long ml = max_mtime_recursive(opts->linker_script);
+        if (ml > best) best = ml;
+    }
     if (std_dir[0]) {
         long long ms = max_mtime_recursive(std_dir);
         if (ms > best) best = ms;

@@ -10,6 +10,7 @@
 #include "linker.h"
 #include "mem.h"
 #include "module.h"
+#include "os_cmd.h"
 #include "parser.h"
 #include "pkg.h"
 #include "project.h"
@@ -24,17 +25,18 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define AKSUM_VERSION_STR "aksum 3.0.1 (AKSUM 3.0.1 C11 standalone compiler, targets x86_64-linux / aarch64-linux / wasm32-wasi / wasm32)"
+#define AKSUM_VERSION_STR "aksum 3.0.1 (AKSUM 3.0.1 C11 standalone compiler, targets x86_64-linux / x86_64-none-elf / aarch64-linux / wasm32-wasi / wasm32)"
 
 static void print_usage(void) {
     printf("AKSUM Ge'ez Native Compiler & Development Environment\n");
     printf("Usage:\n");
     printf("  aksum new <name> [--template T]  Create a new AKSUM project (cli|lib|net|gui|sys|shared)\n");
     printf("  aksum init                       Initialize aksum.toml in current directory\n");
-    printf("  aksum build [files...] [options] Compile file(s), .o/.a/.so, or aksum.toml project\n");
+    printf("  aksum build [files...] [options] Compile file(s), .s/.o/.a/.so, or aksum.toml project\n");
     printf("  aksum run [file.ኣክ] [-- args]   Build and execute file or project\n");
     printf("  aksum link <objs...> -o <out>    Independent native ELF64/archive linker\n");
     printf("  aksum ar <out.a> <objs...>       Create static archive (.a)\n");
+    printf("  aksum os <subcmd> [options]      OS kernel workspace builder, ISO image, & QEMU runner\n");
     printf("  aksum test [path] [options]      Discover and run AKSUM tests\n");
     printf("  aksum clean                      Remove target/ and build caches\n");
     printf("  aksum check <file.ኣክ>           Typecheck and verify without emitting\n");
@@ -51,11 +53,16 @@ static void print_usage(void) {
     printf("  aksum version                    Show compiler version\n");
     printf("\nBuild & Link Options:\n");
     printf("  -o <output>                      Output binary/object/library path\n");
-    printf("  -c | --emit-obj                  Emit relocatable ELF64 object (.o)\n");
+    printf("  -c | --emit-obj | --emit=obj     Emit relocatable ELF64 object (.o)\n");
+    printf("  --emit=<obj|elf|asm|llvm|ir|shared|lib> Select output artifact format\n");
     printf("  --shared                         Emit shared library (.so, ET_DYN)\n");
     printf("  --lib                            Emit static archive library (.a)\n");
     printf("  --freestanding                   No AKSUM runtime startup or libc linkage\n");
-    printf("  --target <triple>                Target triple (x86_64-linux, aarch64-linux, wasm32-wasi, wasm32)\n");
+    printf("  --no-stdlib                      Disable standard library auto-resolution\n");
+    printf("  --target <triple>                Target (x86_64-linux, x86_64-none-elf, aarch64-linux, wasm32-wasi, wasm32)\n");
+    printf("  --entry <sym> | -e <sym>         Override ELF entry point symbol\n");
+    printf("  -T <file> | --linker-script <f>  Use custom GNU LD linker script\n");
+    printf("  --stack-size <bytes>             Set __stack_size / stack allocation (supports K/M suffix)\n");
     printf("  --backend <native|llvm>          Select codegen backend (default: native)\n");
     printf("  --soname <name>                  Set DT_SONAME for shared library\n");
     printf("  --emit-header <file.h>           Emit C header for @export / @repr(C) decls\n");
@@ -87,6 +94,20 @@ static bool has_ext(const char *s, const char *ext) {
 
 static bool is_ak_source(const char *path) {
     return has_ext(path, ".ኣክ") || has_ext(path, ".ak") || has_ext(path, ".aks") || has_ext(path, ".aksum") || has_ext(path, ".አክ");
+}
+
+static bool is_asm_source(const char *path) {
+    return has_ext(path, ".s") || has_ext(path, ".S");
+}
+
+static uint64_t parse_size_arg(const char *s) {
+    if (!s || !s[0]) return 0;
+    char *endp = NULL;
+    unsigned long long v = strtoull(s, &endp, 0);
+    if (endp && (*endp == 'k' || *endp == 'K')) v *= 1024ULL;
+    else if (endp && (*endp == 'm' || *endp == 'M')) v *= 1024ULL * 1024ULL;
+    else if (endp && (*endp == 'g' || *endp == 'G')) v *= 1024ULL * 1024ULL * 1024ULL;
+    return (uint64_t)v;
 }
 
 static const char *resolve_manifest_entry_or_default(const AksumManifest *m) {
@@ -139,10 +160,12 @@ typedef struct {
     bool emit_llvm;
     bool emit_arm64_experimental;
     bool emit_obj;
+    bool emit_elf;
     bool emit_shared;
     bool emit_static_lib;
     bool freestanding;
     bool no_runtime;
+    bool no_stdlib;
     int opt_level;
     bool opt_explicit;
     bool opt_size;
@@ -151,6 +174,9 @@ typedef struct {
     int jobs;
     const char *std_dir;
     const char *target;
+    const char *entry_symbol;
+    const char *linker_script;
+    uint64_t stack_size;
     AksumBackendKind backend;
     const char *soname;
     const char *emit_header_path;
@@ -172,7 +198,7 @@ static bool validate_supported_target(const char *t) {
     }
     fprintf(stderr,
             "error [target]: Unsupported target '%s'. "
-            "Supported native targets: x86_64-linux-gnu, aarch64-linux-gnu, wasm32-wasi, wasm32.\n",
+            "Supported native targets: x86_64-linux-gnu, x86_64-none-elf, aarch64-linux-gnu, wasm32-wasi, wasm32.\n",
             t);
     return false;
 }
@@ -250,14 +276,20 @@ static bool compile_frontend_to_ir(const char *input_path,
         free(rp);
     }
 
+    AksumTargetArch eff_arch = resolve_effective_target_arch(flags ? flags->target : NULL,
+                                                             flags && flags->emit_arm64_experimental);
+    bool is_bare_metal = (eff_arch == AK_TARGET_X86_64_NONE_ELF);
+
     ModuleSearchConfig mcfg = {0};
     mcfg.project_root = inferred_root;
     mcfg.entry_dir = entry_dir[0] ? entry_dir : NULL;
     mcfg.workspace_root = getenv("AKSUM_WORKSPACE_ROOT");
+    mcfg.bare_metal = is_bare_metal;
     if (flags) {
         mcfg.std_dir = flags->std_dir;
         mcfg.extra_dirs = flags->extra_dirs;
         mcfg.extra_dir_count = flags->extra_dir_count;
+        mcfg.no_stdlib = flags->no_stdlib;
     }
 
     ASTNode *program = module_load_program(input_path, &mcfg, diags);
@@ -271,7 +303,11 @@ static bool compile_frontend_to_ir(const char *input_path,
     }
 
     SemanticContext sctx = {0};
-    if (!semantic_analyze(program, &sctx, diags) || diag_has_errors(diags)) {
+    SemanticOpts sopts = {0};
+    sopts.freestanding = (flags && flags->freestanding) || is_bare_metal;
+    sopts.no_stdlib = (flags && flags->no_stdlib);
+    sopts.is_bare_metal = is_bare_metal;
+    if (!semantic_analyze_with_opts(program, &sctx, &sopts, diags) || diag_has_errors(diags)) {
         semantic_context_free(&sctx);
         ast_free(program);
         return false;
@@ -516,6 +552,7 @@ static int cmd_target(int argc, char **argv) {
     if (strcmp(sub, "list") == 0) {
         printf("Supported AKSUM targets:\n");
         printf("  x86_64-linux-gnu   (default, native ELF64 + DWARF-4, LLVM IR backend)\n");
+        printf("  x86_64-none-elf    (bare-metal x86-64 ELF64 kernel/OS target, freestanding, custom linker script)\n");
         printf("  aarch64-linux-gnu  (native AArch64 ELF64 ET_REL/ET_EXEC, LLVM IR backend)\n");
         printf("  wasm32-wasi        (native WebAssembly 1.0 + WASI preview1 binary)\n");
         printf("  wasm32             (native standalone WebAssembly 1.0 library/browser module)\n");
@@ -532,6 +569,7 @@ static int cmd_target(int argc, char **argv) {
             return 1;
         }
         bool is_wasm = (info.arch == AK_TARGET_WASM32_WASI || info.arch == AK_TARGET_WASM32);
+        bool is_bm = (info.arch == AK_TARGET_X86_64_NONE_ELF);
         printf("target: %s\n", info.canonical_triple);
         printf("llvm_triple: %s\n", info.llvm_triple);
         printf("llvm_datalayout: %s\n", info.llvm_datalayout ? info.llvm_datalayout : "");
@@ -539,8 +577,9 @@ static int cmd_target(int argc, char **argv) {
         printf("endianness: little\n");
         printf("object_format: %s\n", is_wasm ? "WASM" : "ELF64");
         printf("dwarf_version: %s\n",
-               info.arch == AK_TARGET_X86_64_LINUX ? "DWARF-4" :
+               (info.arch == AK_TARGET_X86_64_LINUX || is_bm) ? "DWARF-4" :
                (is_wasm ? "WASM-name" : "none"));
+        printf("freestanding: %s\n", is_bm ? "default" : "optional");
         printf("backends: native, llvm\n");
         printf("native_backend: supported\n");
         return 0;
@@ -550,11 +589,13 @@ static int cmd_target(int argc, char **argv) {
 }
 
 static CodegenBuildOpts build_opts_from_flags(const CompileFlags *flags,
+                                              bool is_bare_metal,
                                               const char *const *extra_inputs,
                                               size_t extra_input_count) {
     CodegenBuildOpts opts = {0};
+    opts.bare_metal = is_bare_metal;
     if (flags) {
-        opts.freestanding = flags->freestanding;
+        opts.freestanding = flags->freestanding || is_bare_metal;
         opts.emit_obj = flags->emit_obj;
         opts.emit_shared = flags->emit_shared;
         opts.emit_static_lib = flags->emit_static_lib;
@@ -563,6 +604,9 @@ static CodegenBuildOpts build_opts_from_flags(const CompileFlags *flags,
         opts.lib_dirs = flags->lib_dirs;
         opts.lib_dir_count = flags->lib_dir_count;
         opts.soname = flags->soname;
+        opts.entry_symbol = flags->entry_symbol;
+        opts.linker_script = flags->linker_script;
+        opts.stack_size = flags->stack_size;
     }
     opts.extra_inputs = extra_inputs;
     opts.extra_input_count = extra_input_count;
@@ -580,9 +624,18 @@ static int cmd_build_or_run(const char *argv0,
     DiagList diags;
     diag_list_init(&diags);
 
-    /* Separate any extra .ak sources from .o/.a inputs */
+    AksumTargetArch target_arch = resolve_effective_target_arch(flags ? flags->target : NULL,
+                                                              flags && flags->emit_arm64_experimental);
+    bool is_arm64 = (target_arch == AK_TARGET_AARCH64_LINUX || target_arch == AK_TARGET_AARCH64_EXPERIMENTAL);
+    bool is_wasm = (target_arch == AK_TARGET_WASM32_WASI || target_arch == AK_TARGET_WASM32);
+    bool is_bare_metal = (target_arch == AK_TARGET_X86_64_NONE_ELF);
+    bool eff_freestanding = (flags && flags->freestanding) || is_bare_metal;
+
+    /* Separate extra .ak sources, .s/.S assembly files, and .o/.a inputs */
     const char *ak_extras[32];
     size_t ak_extra_cnt = 0;
+    const char *asm_extras[32];
+    size_t asm_extra_cnt = 0;
     const char *bin_extras[64];
     size_t bin_extra_cnt = 0;
     if (flags) {
@@ -590,16 +643,13 @@ static int cmd_build_or_run(const char *argv0,
             const char *p = flags->extra_inputs[i];
             if (is_ak_source(p)) {
                 if (ak_extra_cnt < 32) ak_extras[ak_extra_cnt++] = p;
+            } else if (is_asm_source(p)) {
+                if (asm_extra_cnt < 32) asm_extras[asm_extra_cnt++] = p;
             } else {
                 if (bin_extra_cnt < 64) bin_extras[bin_extra_cnt++] = p;
             }
         }
     }
-
-    AksumTargetArch target_arch = resolve_effective_target_arch(flags ? flags->target : NULL,
-                                                              flags && flags->emit_arm64_experimental);
-    bool is_arm64 = (target_arch == AK_TARGET_AARCH64_LINUX || target_arch == AK_TARGET_AARCH64_EXPERIMENTAL);
-    bool is_wasm = (target_arch == AK_TARGET_WASM32_WASI || target_arch == AK_TARGET_WASM32);
 
     char exe_path[4096];
     char tmp_dir[256] = {0};
@@ -608,7 +658,8 @@ static int cmd_build_or_run(const char *argv0,
                              is_wasm ? ".wasm" :
                              flags->emit_obj ? ".o" :
                              flags->emit_shared ? ".so" :
-                             flags->emit_static_lib ? ".a" : NULL;
+                             flags->emit_static_lib ? ".a" :
+                             (flags->emit_elf || is_bare_metal) ? ".elf" : NULL;
 
     if (run_after_build) {
         if (!toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags)) {
@@ -623,10 +674,11 @@ static int cmd_build_or_run(const char *argv0,
         default_output_name(input_path, out_suffix, exe_path, sizeof(exe_path));
     }
 
-    /* If extra .ak source files were passed alongside main input, compile them to temp .o files */
+    /* Compile extra .ak source files and .s assembly files to temp .o files */
     char extra_obj_dir[256] = {0};
-    char extra_obj_paths[32][320];
-    if (ak_extra_cnt > 0) {
+    char extra_obj_paths[64][320];
+    size_t extra_obj_total = 0;
+    if (ak_extra_cnt > 0 || asm_extra_cnt > 0) {
         if (!toolchain_make_temp_dir(extra_obj_dir, sizeof(extra_obj_dir), &diags)) {
             diag_print_all(&diags, input_path);
             diag_list_free(&diags);
@@ -639,35 +691,52 @@ static int cmd_build_or_run(const char *argv0,
                 diag_list_free(&diags);
                 return 1;
             }
-            snprintf(extra_obj_paths[i], sizeof(extra_obj_paths[i]), "%s/extra_%zu.o", extra_obj_dir, i);
+            snprintf(extra_obj_paths[extra_obj_total], sizeof(extra_obj_paths[0]), "%s/extra_%zu.o", extra_obj_dir, extra_obj_total);
             ElfObj obj;
             bool ok_obj = (is_arm64
-                           ? codegen_arm64_build_module_obj(em, &obj, flags->freestanding, &diags)
-                           : codegen_elf64_build_module_obj(em, &obj, flags->freestanding, &diags)) &&
-                          elf_obj_write_rel(extra_obj_paths[i], &obj, &diags);
+                           ? codegen_arm64_build_module_obj(em, &obj, eff_freestanding, &diags)
+                           : codegen_elf64_build_module_obj_with_opts(em, &obj, eff_freestanding, is_bare_metal, &diags)) &&
+                          elf_obj_write_rel(extra_obj_paths[extra_obj_total], &obj, &diags);
             elf_obj_free(&obj);
             ir_module_free(em);
             if (!ok_obj) {
+                const char *ptrs[64];
+                for (size_t k = 0; k < extra_obj_total; k++) ptrs[k] = extra_obj_paths[k];
+                toolchain_cleanup_temp_dir(extra_obj_dir, ptrs, extra_obj_total);
                 diag_print_all(&diags, ak_extras[i]);
                 diag_list_free(&diags);
                 return 1;
             }
-            if (bin_extra_cnt < 64) bin_extras[bin_extra_cnt++] = extra_obj_paths[i];
+            if (bin_extra_cnt < 64) bin_extras[bin_extra_cnt++] = extra_obj_paths[extra_obj_total];
+            extra_obj_total++;
+        }
+        for (size_t i = 0; i < asm_extra_cnt; i++) {
+            snprintf(extra_obj_paths[extra_obj_total], sizeof(extra_obj_paths[0]), "%s/asm_%zu.o", extra_obj_dir, i);
+            if (!toolchain_assemble_s(asm_extras[i], extra_obj_paths[extra_obj_total], &diags)) {
+                const char *ptrs[64];
+                for (size_t k = 0; k < extra_obj_total; k++) ptrs[k] = extra_obj_paths[k];
+                toolchain_cleanup_temp_dir(extra_obj_dir, ptrs, extra_obj_total);
+                diag_print_all(&diags, asm_extras[i]);
+                diag_list_free(&diags);
+                return 1;
+            }
+            if (bin_extra_cnt < 64) bin_extras[bin_extra_cnt++] = extra_obj_paths[extra_obj_total];
+            extra_obj_total++;
         }
     }
 
     IRModule *mod = NULL;
     if (!compile_frontend_to_ir(input_path, NULL, flags, &diags, &mod)) {
         if (extra_obj_dir[0]) {
-            const char *ptrs[32];
-            for (size_t i = 0; i < ak_extra_cnt; i++) ptrs[i] = extra_obj_paths[i];
-            toolchain_cleanup_temp_dir(extra_obj_dir, ptrs, ak_extra_cnt);
+            const char *ptrs[64];
+            for (size_t i = 0; i < extra_obj_total; i++) ptrs[i] = extra_obj_paths[i];
+            toolchain_cleanup_temp_dir(extra_obj_dir, ptrs, extra_obj_total);
         }
         diag_print_all(&diags, input_path);
         diag_list_free(&diags);
         return 1;
     }
-    CodegenBuildOpts opts = build_opts_from_flags(flags, bin_extras, bin_extra_cnt);
+    CodegenBuildOpts opts = build_opts_from_flags(flags, is_bare_metal, bin_extras, bin_extra_cnt);
     AksumBackendCompileRequest req = {
         .mod = mod,
         .target = target_arch,
@@ -683,9 +752,9 @@ static int cmd_build_or_run(const char *argv0,
     ir_module_free(mod);
 
     if (extra_obj_dir[0]) {
-        const char *ptrs[32];
-        for (size_t i = 0; i < ak_extra_cnt; i++) ptrs[i] = extra_obj_paths[i];
-        toolchain_cleanup_temp_dir(extra_obj_dir, ptrs, ak_extra_cnt);
+        const char *ptrs[64];
+        for (size_t i = 0; i < extra_obj_total; i++) ptrs[i] = extra_obj_paths[i];
+        toolchain_cleanup_temp_dir(extra_obj_dir, ptrs, extra_obj_total);
     }
 
     if (!built) {
@@ -746,7 +815,8 @@ static int cmd_project_build_or_run(const char *output_path,
                 overall = 1;
                 break;
             }
-            int rc = cmd_project_build_or_run(NULL, flags, false, 0, NULL);
+            CompileFlags member_flags = *flags;
+            int rc = cmd_project_build_or_run(NULL, &member_flags, false, 0, NULL);
             if (chdir(orig_cwd) != 0 || rc != 0) {
                 overall = 1;
                 break;
@@ -757,6 +827,8 @@ static int cmd_project_build_or_run(const char *output_path,
         return overall;
     }
 
+    CompileFlags eff_flags = *flags;
+    flags = &eff_flags;
     if (!flags->opt_explicit) {
         flags->opt_level = m.opt_level;
         flags->opt_size = m.opt_size;
@@ -770,6 +842,27 @@ static int cmd_project_build_or_run(const char *output_path,
     if (m.freestanding) {
         flags->freestanding = true;
     }
+    if (m.no_stdlib) {
+        flags->no_stdlib = true;
+    }
+    if ((!flags->target || !flags->target[0]) && eff_target && eff_target[0]) {
+        flags->target = eff_target;
+    }
+    if ((!flags->linker_script || !flags->linker_script[0]) && m.linker_script && m.linker_script[0]) {
+        flags->linker_script = m.linker_script;
+    }
+    if ((!flags->entry_symbol || !flags->entry_symbol[0]) && m.entry_symbol && m.entry_symbol[0]) {
+        flags->entry_symbol = m.entry_symbol;
+    }
+    if (flags->stack_size == 0 && m.stack_size > 0) {
+        flags->stack_size = m.stack_size;
+    }
+
+    AksumTargetArch target_arch = resolve_effective_target_arch(eff_target, flags->emit_arm64_experimental);
+    bool is_arm64 = (target_arch == AK_TARGET_AARCH64_LINUX || target_arch == AK_TARGET_AARCH64_EXPERIMENTAL);
+    bool is_wasm = (target_arch == AK_TARGET_WASM32_WASI || target_arch == AK_TARGET_WASM32);
+    bool is_bare_metal = (target_arch == AK_TARGET_X86_64_NONE_ELF);
+    if (is_bare_metal) flags->freestanding = true;
 
     const char *entry = resolve_manifest_entry_or_default(&m);
     const char *profile = (flags->opt_level == 0) ? "debug" : "release";
@@ -787,25 +880,32 @@ static int cmd_project_build_or_run(const char *output_path,
         snprintf(exe_path, sizeof(exe_path), "%s/%s", out_dir, (m.name && m.name[0]) ? m.name : "app");
     }
 
-    ProjectCacheOpts copts = {0};
-    copts.opt_level = flags->opt_level;
-    copts.opt_size = flags->opt_size;
-    copts.freestanding = flags->freestanding;
-    copts.compiler_version = AKSUM_VERSION_STR;
-    copts.std_dir = flags->std_dir;
-    copts.extra_dirs = flags->extra_dirs;
-    copts.extra_dir_count = flags->extra_dir_count;
-
-    AksumTargetArch target_arch = resolve_effective_target_arch(eff_target, flags->emit_arm64_experimental);
-    bool is_arm64 = (target_arch == AK_TARGET_AARCH64_LINUX || target_arch == AK_TARGET_AARCH64_EXPERIMENTAL);
-    bool is_wasm = (target_arch == AK_TARGET_WASM32_WASI || target_arch == AK_TARGET_WASM32);
-
     if (is_wasm && (!output_path || !output_path[0])) {
         size_t elen = strlen(exe_path);
         if (elen + 6 < sizeof(exe_path)) {
             memcpy(exe_path + elen, ".wasm", 6);
         }
+    } else if ((flags->emit_elf || is_bare_metal) && !flags->emit_obj && !flags->emit_shared &&
+               !flags->emit_static_lib && !flags->emit_llvm && (!output_path || !output_path[0])) {
+        size_t elen = strlen(exe_path);
+        if (elen + 5 < sizeof(exe_path)) {
+            memcpy(exe_path + elen, ".elf", 5);
+        }
     }
+
+    ProjectCacheOpts copts = {0};
+    copts.opt_level = flags->opt_level;
+    copts.opt_size = flags->opt_size;
+    copts.freestanding = flags->freestanding;
+    copts.no_stdlib = flags->no_stdlib;
+    copts.target = eff_target;
+    copts.linker_script = flags->linker_script;
+    copts.entry_symbol = flags->entry_symbol;
+    copts.stack_size = flags->stack_size;
+    copts.compiler_version = AKSUM_VERSION_STR;
+    copts.std_dir = flags->std_dir;
+    copts.extra_dirs = flags->extra_dirs;
+    copts.extra_dir_count = flags->extra_dir_count;
 
     bool custom_output_kind = flags->emit_obj || flags->emit_shared || flags->emit_static_lib ||
                               flags->emit_llvm || flags->emit_arm64_experimental ||
@@ -821,14 +921,67 @@ static int cmd_project_build_or_run(const char *output_path,
             printf("Up-to-date: %s (%s)\n", exe_path, profile);
         }
     } else {
+        /* Assemble any .s/.S extra inputs passed via CLI or listed in aksum.toml [build].asm_sources */
+        const char *proj_extras[64];
+        size_t proj_extra_cnt = 0;
+        char asm_obj_dir[256] = {0};
+        char asm_obj_paths[32][320];
+        size_t asm_obj_cnt = 0;
+        const char *combined_extras[64];
+        size_t combined_cnt = 0;
+        for (size_t i = 0; i < flags->extra_input_count && combined_cnt < 64; i++) {
+            combined_extras[combined_cnt++] = flags->extra_inputs[i];
+        }
+        for (size_t i = 0; i < m.asm_source_count && combined_cnt < 64; i++) {
+            bool dup = false;
+            for (size_t j = 0; j < combined_cnt; j++) {
+                if (strcmp(combined_extras[j], m.asm_sources[i]) == 0) { dup = true; break; }
+            }
+            if (!dup) combined_extras[combined_cnt++] = m.asm_sources[i];
+        }
+        for (size_t i = 0; i < combined_cnt; i++) {
+            const char *p = combined_extras[i];
+            if (is_asm_source(p)) {
+                if (!asm_obj_dir[0]) {
+                    if (!toolchain_make_temp_dir(asm_obj_dir, sizeof(asm_obj_dir), &diags)) {
+                        diag_print_all(&diags, entry);
+                        manifest_free(&m);
+                        diag_list_free(&diags);
+                        return 1;
+                    }
+                }
+                if (asm_obj_cnt < 32) {
+                    snprintf(asm_obj_paths[asm_obj_cnt], sizeof(asm_obj_paths[0]), "%s/asm_%zu.o", asm_obj_dir, asm_obj_cnt);
+                    if (!toolchain_assemble_s(p, asm_obj_paths[asm_obj_cnt], &diags)) {
+                        const char *ptrs[32];
+                        for (size_t k = 0; k < asm_obj_cnt; k++) ptrs[k] = asm_obj_paths[k];
+                        toolchain_cleanup_temp_dir(asm_obj_dir, ptrs, asm_obj_cnt);
+                        diag_print_all(&diags, p);
+                        manifest_free(&m);
+                        diag_list_free(&diags);
+                        return 1;
+                    }
+                    if (proj_extra_cnt < 64) proj_extras[proj_extra_cnt++] = asm_obj_paths[asm_obj_cnt];
+                    asm_obj_cnt++;
+                }
+            } else {
+                if (proj_extra_cnt < 64) proj_extras[proj_extra_cnt++] = p;
+            }
+        }
+
         IRModule *mod = NULL;
         if (!compile_frontend_to_ir(entry, ".", flags, &diags, &mod)) {
+            if (asm_obj_dir[0]) {
+                const char *ptrs[32];
+                for (size_t k = 0; k < asm_obj_cnt; k++) ptrs[k] = asm_obj_paths[k];
+                toolchain_cleanup_temp_dir(asm_obj_dir, ptrs, asm_obj_cnt);
+            }
             diag_print_all(&diags, entry);
             manifest_free(&m);
             diag_list_free(&diags);
             return 1;
         }
-        CodegenBuildOpts opts = build_opts_from_flags(flags, flags->extra_inputs, flags->extra_input_count);
+        CodegenBuildOpts opts = build_opts_from_flags(flags, is_bare_metal, proj_extras, proj_extra_cnt);
         AksumBackendCompileRequest req = {
             .mod = mod,
             .target = target_arch,
@@ -842,6 +995,11 @@ static int cmd_project_build_or_run(const char *output_path,
         };
         bool built = aksum_backend_compile(&req, &diags);
         ir_module_free(mod);
+        if (asm_obj_dir[0]) {
+            const char *ptrs[32];
+            for (size_t k = 0; k < asm_obj_cnt; k++) ptrs[k] = asm_obj_paths[k];
+            toolchain_cleanup_temp_dir(asm_obj_dir, ptrs, asm_obj_cnt);
+        }
         if (!built) {
             diag_print_all(&diags, entry);
             manifest_free(&m);
@@ -942,6 +1100,8 @@ static int cmd_link(int argc, char **argv) {
     const char *out_path = "a.out";
     const char *soname = NULL;
     const char *entry = "_start";
+    const char *linker_script = NULL;
+    uint64_t stack_size = 0;
     bool shared = false;
     bool freestanding = false;
     bool no_runtime = false;
@@ -960,6 +1120,18 @@ static int cmd_link(int argc, char **argv) {
             soname = argv[++i];
         } else if ((strcmp(a, "-e") == 0 || strcmp(a, "--entry") == 0) && i + 1 < argc) {
             entry = argv[++i];
+        } else if (strncmp(a, "--entry=", 8) == 0 && a[8]) {
+            entry = a + 8;
+        } else if ((strcmp(a, "-T") == 0 || strcmp(a, "--linker-script") == 0) && i + 1 < argc) {
+            linker_script = argv[++i];
+        } else if (strncmp(a, "--linker-script=", 16) == 0 && a[16]) {
+            linker_script = a + 16;
+        } else if (strncmp(a, "-T", 2) == 0 && a[2]) {
+            linker_script = a + 2;
+        } else if (strcmp(a, "--stack-size") == 0 && i + 1 < argc) {
+            stack_size = parse_size_arg(argv[++i]);
+        } else if (strncmp(a, "--stack-size=", 13) == 0 && a[13]) {
+            stack_size = parse_size_arg(a + 13);
         } else if (strcmp(a, "-l") == 0 && i + 1 < argc) {
             if (shared_lib_cnt < 32) shared_libs[shared_lib_cnt++] = argv[++i];
             else i++;
@@ -981,16 +1153,49 @@ static int cmd_link(int argc, char **argv) {
     }
 
     if (input_cnt == 0) {
-        fprintf(stderr, "Usage: aksum link <obj1.o> [obj2.o ...] -o <output> [--shared] [--freestanding] [-l<lib>] [-L<dir>]\n");
+        fprintf(stderr, "Usage: aksum link <obj1.o> [obj2.o ...] -o <output> [--shared] [--freestanding] [-T <script>] [-e <entry>] [-l<lib>] [-L<dir>]\n");
         return 1;
     }
 
     DiagList diags;
     diag_list_init(&diags);
 
+    /* Assemble any .s/.S inputs before inspection & linking */
+    char asm_tmp_dir[256] = {0};
+    char asm_tmp_objs[32][320];
+    size_t asm_tmp_cnt = 0;
+    const char *resolved_inputs[128];
+    for (size_t i = 0; i < input_cnt; i++) {
+        if (is_asm_source(inputs[i])) {
+            if (!asm_tmp_dir[0]) {
+                if (!toolchain_make_temp_dir(asm_tmp_dir, sizeof(asm_tmp_dir), &diags)) {
+                    diag_print_all(&diags, inputs[i]);
+                    diag_list_free(&diags);
+                    return 1;
+                }
+            }
+            if (asm_tmp_cnt >= 32) {
+                diag_add(&diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0, "Too many .s inputs in aksum link");
+                break;
+            }
+            snprintf(asm_tmp_objs[asm_tmp_cnt], sizeof(asm_tmp_objs[0]), "%s/link_asm_%zu.o", asm_tmp_dir, asm_tmp_cnt);
+            if (!toolchain_assemble_s(inputs[i], asm_tmp_objs[asm_tmp_cnt], &diags)) {
+                const char *ptrs[32];
+                for (size_t k = 0; k < asm_tmp_cnt; k++) ptrs[k] = asm_tmp_objs[k];
+                toolchain_cleanup_temp_dir(asm_tmp_dir, ptrs, asm_tmp_cnt);
+                diag_print_all(&diags, inputs[i]);
+                diag_list_free(&diags);
+                return 1;
+            }
+            resolved_inputs[i] = asm_tmp_objs[asm_tmp_cnt++];
+        } else {
+            resolved_inputs[i] = inputs[i];
+        }
+    }
+
     bool has_start = false, needs_rt = false;
     uint16_t detected_machine = 0;
-    inspect_inputs_for_runtime(inputs, input_cnt, &has_start, &needs_rt, &detected_machine);
+    inspect_inputs_for_runtime(resolved_inputs, input_cnt, &has_start, &needs_rt, &detected_machine);
 
     ElfObj rt_obj;
     bool include_rt = (!freestanding && !no_runtime && (needs_rt || (!shared && !has_start)));
@@ -1002,6 +1207,11 @@ static int cmd_link(int argc, char **argv) {
                      ? codegen_arm64_build_runtime_obj(&rt_obj, emit_start, &diags)
                      : codegen_elf64_build_runtime_obj(&rt_obj, emit_start, &diags);
         if (!ok_rt) {
+            if (asm_tmp_dir[0]) {
+                const char *ptrs[32];
+                for (size_t k = 0; k < asm_tmp_cnt; k++) ptrs[k] = asm_tmp_objs[k];
+                toolchain_cleanup_temp_dir(asm_tmp_dir, ptrs, asm_tmp_cnt);
+            }
             diag_print_all(&diags, "aksum link");
             diag_list_free(&diags);
             return 1;
@@ -1013,7 +1223,7 @@ static int cmd_link(int argc, char **argv) {
     LinkConfig cfg = {0};
     cfg.mem_objs = mem_objs;
     cfg.mem_obj_count = mem_cnt;
-    cfg.input_paths = inputs;
+    cfg.input_paths = resolved_inputs;
     cfg.input_path_count = input_cnt;
     cfg.shared_libs = shared_libs;
     cfg.shared_lib_count = shared_lib_cnt;
@@ -1021,12 +1231,19 @@ static int cmd_link(int argc, char **argv) {
     cfg.lib_dir_count = lib_dir_cnt;
     cfg.output_path = out_path;
     cfg.entry_symbol = entry;
+    cfg.linker_script = linker_script;
+    cfg.stack_size = stack_size;
     cfg.soname = soname;
     cfg.machine = detected_machine;
     cfg.kind = shared ? LINK_SHARED_LIB : (shared_lib_cnt > 0 ? LINK_EXEC_DYNAMIC : LINK_EXEC_STATIC);
 
     bool ok = aksum_link(&cfg, &diags);
     if (include_rt) elf_obj_free(&rt_obj);
+    if (asm_tmp_dir[0]) {
+        const char *ptrs[32];
+        for (size_t k = 0; k < asm_tmp_cnt; k++) ptrs[k] = asm_tmp_objs[k];
+        toolchain_cleanup_temp_dir(asm_tmp_dir, ptrs, asm_tmp_cnt);
+    }
     if (!ok) {
         diag_print_all(&diags, out_path);
         diag_list_free(&diags);
@@ -1060,6 +1277,18 @@ static int cmd_ar(int argc, char **argv) {
     return 0;
 }
 
+static bool apply_emit_kind(const char *kind, CompileFlags *flags) {
+    if (!kind || !kind[0]) return false;
+    if (strcmp(kind, "obj") == 0) { flags->emit_obj = true; return true; }
+    if (strcmp(kind, "elf") == 0) { flags->emit_elf = true; return true; }
+    if (strcmp(kind, "asm") == 0) { flags->emit_asm = true; return true; }
+    if (strcmp(kind, "llvm") == 0) { flags->emit_llvm = true; return true; }
+    if (strcmp(kind, "ir") == 0) { flags->emit_ir = true; return true; }
+    if (strcmp(kind, "shared") == 0) { flags->emit_shared = true; return true; }
+    if (strcmp(kind, "lib") == 0) { flags->emit_static_lib = true; return true; }
+    return false;
+}
+
 static bool parse_common_flag(int argc, char **argv, int *i_ptr, CompileFlags *flags) {
     int i = *i_ptr;
     const char *a = argv[i];
@@ -1070,10 +1299,48 @@ static bool parse_common_flag(int argc, char **argv, int *i_ptr, CompileFlags *f
     if (strcmp(a, "--dump-tokens") == 0) { flags->dump_tokens = true; return true; }
     if (strcmp(a, "--dump-ast") == 0) { flags->dump_ast = true; return true; }
     if (strcmp(a, "-c") == 0 || strcmp(a, "--emit-obj") == 0) { flags->emit_obj = true; return true; }
+    if (strncmp(a, "--emit=", 7) == 0 && a[7]) { return apply_emit_kind(a + 7, flags); }
+    if (strcmp(a, "--emit") == 0 && i + 1 < argc) {
+        const char *k = argv[++i];
+        *i_ptr = i;
+        return apply_emit_kind(k, flags);
+    }
     if (strcmp(a, "--shared") == 0 || strcmp(a, "-shared") == 0) { flags->emit_shared = true; return true; }
     if (strcmp(a, "--lib") == 0) { flags->emit_static_lib = true; return true; }
     if (strcmp(a, "--freestanding") == 0) { flags->freestanding = true; return true; }
     if (strcmp(a, "--no-runtime") == 0) { flags->no_runtime = true; return true; }
+    if (strcmp(a, "--no-stdlib") == 0) { flags->no_stdlib = true; return true; }
+    if ((strcmp(a, "-e") == 0 || strcmp(a, "--entry") == 0) && i + 1 < argc) {
+        flags->entry_symbol = argv[++i];
+        *i_ptr = i;
+        return true;
+    }
+    if (strncmp(a, "--entry=", 8) == 0 && a[8]) {
+        flags->entry_symbol = a + 8;
+        return true;
+    }
+    if ((strcmp(a, "-T") == 0 || strcmp(a, "--linker-script") == 0) && i + 1 < argc) {
+        flags->linker_script = argv[++i];
+        *i_ptr = i;
+        return true;
+    }
+    if (strncmp(a, "--linker-script=", 16) == 0 && a[16]) {
+        flags->linker_script = a + 16;
+        return true;
+    }
+    if (strncmp(a, "-T", 2) == 0 && a[2]) {
+        flags->linker_script = a + 2;
+        return true;
+    }
+    if (strcmp(a, "--stack-size") == 0 && i + 1 < argc) {
+        flags->stack_size = parse_size_arg(argv[++i]);
+        *i_ptr = i;
+        return true;
+    }
+    if (strncmp(a, "--stack-size=", 13) == 0 && a[13]) {
+        flags->stack_size = parse_size_arg(a + 13);
+        return true;
+    }
     if (strcmp(a, "--soname") == 0 && i + 1 < argc) {
         flags->soname = argv[++i];
         *i_ptr = i;
@@ -1297,6 +1564,9 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "target") == 0) {
         return cmd_target(argc, argv);
     }
+    if (strcmp(cmd, "os") == 0) {
+        return os_cmd_dispatch(argc, argv);
+    }
     if (strcmp(cmd, "doc") == 0) {
         return docgen_cmd(argc, argv);
     }
@@ -1511,24 +1781,53 @@ int main(int argc, char **argv) {
         }
 
         if (!is_ak_source(input_path) && !is_run) {
-            /* User passed only .o/.a files to `aksum build` -> route to linker */
-            const char *link_inputs[65];
+            /* User passed .s/.o/.a files to `aksum build` -> assemble .s if needed & route to linker */
+            const char *raw_inputs[65];
             size_t cnt = 0;
-            link_inputs[cnt++] = input_path;
+            raw_inputs[cnt++] = input_path;
             for (size_t k = 0; k < flags.extra_input_count && cnt < 65; k++) {
-                link_inputs[cnt++] = flags.extra_inputs[k];
+                raw_inputs[cnt++] = flags.extra_inputs[k];
             }
             DiagList diags;
             diag_list_init(&diags);
+            char asm_tmp_dir[256] = {0};
+            char asm_tmp_objs[32][320];
+            size_t asm_tmp_cnt = 0;
+            const char *link_inputs[65];
+            for (size_t i = 0; i < cnt; i++) {
+                if (is_asm_source(raw_inputs[i])) {
+                    if (!asm_tmp_dir[0]) {
+                        if (!toolchain_make_temp_dir(asm_tmp_dir, sizeof(asm_tmp_dir), &diags)) {
+                            diag_print_all(&diags, raw_inputs[i]);
+                            diag_list_free(&diags);
+                            return 1;
+                        }
+                    }
+                    if (asm_tmp_cnt >= 32) break;
+                    snprintf(asm_tmp_objs[asm_tmp_cnt], sizeof(asm_tmp_objs[0]), "%s/bld_asm_%zu.o", asm_tmp_dir, asm_tmp_cnt);
+                    if (!toolchain_assemble_s(raw_inputs[i], asm_tmp_objs[asm_tmp_cnt], &diags)) {
+                        const char *ptrs[32];
+                        for (size_t k = 0; k < asm_tmp_cnt; k++) ptrs[k] = asm_tmp_objs[k];
+                        toolchain_cleanup_temp_dir(asm_tmp_dir, ptrs, asm_tmp_cnt);
+                        diag_print_all(&diags, raw_inputs[i]);
+                        diag_list_free(&diags);
+                        return 1;
+                    }
+                    link_inputs[i] = asm_tmp_objs[asm_tmp_cnt++];
+                } else {
+                    link_inputs[i] = raw_inputs[i];
+                }
+            }
             bool has_start = false, needs_rt = false;
             uint16_t detected_machine = 0;
             inspect_inputs_for_runtime(link_inputs, cnt, &has_start, &needs_rt, &detected_machine);
+            AksumTargetArch ta = resolve_effective_target_arch(flags.target, flags.emit_arm64_experimental);
+            bool is_bm = (ta == AK_TARGET_X86_64_NONE_ELF);
             if (detected_machine == 0 && flags.target) {
-                AksumTargetArch ta = resolve_effective_target_arch(flags.target, flags.emit_arm64_experimental);
                 if (ta == AK_TARGET_AARCH64_LINUX || ta == AK_TARGET_AARCH64_EXPERIMENTAL) detected_machine = AK_EM_AARCH64;
             }
             ElfObj rt_obj;
-            bool inc_rt = (!flags.freestanding && !flags.no_runtime && (needs_rt || (!flags.emit_shared && !has_start)));
+            bool inc_rt = (!flags.freestanding && !is_bm && !flags.no_runtime && (needs_rt || (!flags.emit_shared && !has_start)));
             const ElfObj *mems[1];
             size_t mem_cnt = 0;
             if (inc_rt) {
@@ -1537,6 +1836,11 @@ int main(int argc, char **argv) {
                              ? codegen_arm64_build_runtime_obj(&rt_obj, emit_start, &diags)
                              : codegen_elf64_build_runtime_obj(&rt_obj, emit_start, &diags);
                 if (!ok_rt) {
+                    if (asm_tmp_dir[0]) {
+                        const char *ptrs[32];
+                        for (size_t k = 0; k < asm_tmp_cnt; k++) ptrs[k] = asm_tmp_objs[k];
+                        toolchain_cleanup_temp_dir(asm_tmp_dir, ptrs, asm_tmp_cnt);
+                    }
                     diag_print_all(&diags, input_path);
                     diag_list_free(&diags);
                     return 1;
@@ -1553,13 +1857,20 @@ int main(int argc, char **argv) {
             cfg.shared_lib_count = flags.shared_lib_count;
             cfg.lib_dirs = flags.lib_dirs;
             cfg.lib_dir_count = flags.lib_dir_count;
-            cfg.output_path = output_path ? output_path : (flags.emit_shared ? "libout.so" : "a.out");
-            cfg.entry_symbol = "_start";
+            cfg.output_path = output_path ? output_path : (flags.emit_shared ? "libout.so" : (is_bm ? "out.elf" : "a.out"));
+            cfg.entry_symbol = (flags.entry_symbol && flags.entry_symbol[0]) ? flags.entry_symbol : "_start";
+            cfg.linker_script = flags.linker_script;
+            cfg.stack_size = flags.stack_size;
             cfg.soname = flags.soname;
             cfg.machine = detected_machine;
             cfg.kind = flags.emit_shared ? LINK_SHARED_LIB : (flags.shared_lib_count > 0 ? LINK_EXEC_DYNAMIC : LINK_EXEC_STATIC);
             bool ok = aksum_link(&cfg, &diags);
             if (inc_rt) elf_obj_free(&rt_obj);
+            if (asm_tmp_dir[0]) {
+                const char *ptrs[32];
+                for (size_t k = 0; k < asm_tmp_cnt; k++) ptrs[k] = asm_tmp_objs[k];
+                toolchain_cleanup_temp_dir(asm_tmp_dir, ptrs, asm_tmp_cnt);
+            }
             if (!ok) {
                 diag_print_all(&diags, cfg.output_path);
                 diag_list_free(&diags);
