@@ -267,11 +267,39 @@ function findProjectRootForFile(absFile: string): string {
   return path.dirname(absFile);
 }
 
+let aksumBuildPromise: Promise<boolean> | null = null;
+
+async function ensureAksumBuilt(): Promise<boolean> {
+  if (fs.existsSync(AKSUM_BIN)) return true;
+  if (!aksumBuildPromise) {
+    aksumBuildPromise = (async () => {
+      try {
+        const cDir = path.resolve(ROOT_DIR, 'c-compiler');
+        if (!fs.existsSync(path.join(cDir, 'Makefile'))) return false;
+        await execFileAsync('make', ['-C', cDir, 'all'], {
+          timeout: 60000,
+          maxBuffer: 2 * 1024 * 1024,
+        });
+        return fs.existsSync(AKSUM_BIN);
+      } catch (err) {
+        console.error('Failed to auto-build native aksum compiler:', sanitizeErrorMessage(err));
+        return fs.existsSync(AKSUM_BIN);
+      } finally {
+        aksumBuildPromise = null;
+      }
+    })();
+  }
+  return aksumBuildPromise;
+}
+
 async function runAksumCmd(
   args: string[],
   cwd: string,
   timeoutMs = 8000,
 ): Promise<{ exitCode: number; stdout: string; stderr: string; durationMs: number }> {
+  if (!fs.existsSync(AKSUM_BIN)) {
+    await ensureAksumBuilt();
+  }
   if (!fs.existsSync(AKSUM_BIN)) {
     return {
       exitCode: 127,
@@ -394,8 +422,14 @@ class AksumLspBridge {
   private initialized = false;
   private queue: Promise<unknown> = Promise.resolve();
 
-  private ensureStarted(): void {
+  private async ensureStarted(): Promise<void> {
     if (this.proc && !this.proc.killed && this.proc.exitCode === null) return;
+    if (!fs.existsSync(AKSUM_BIN)) {
+      await ensureAksumBuilt();
+    }
+    if (!fs.existsSync(AKSUM_BIN)) {
+      throw new Error('Native AKSUM compiler binary is unavailable. Build c-compiler first.');
+    }
     this.initialized = false;
     this.buffer = Buffer.alloc(0);
     const proc = spawn(AKSUM_BIN, ['lsp'], {
@@ -404,11 +438,36 @@ class AksumLspBridge {
       env: { ...process.env, AKSUM_STD_DIR: STD_DIR, AKSUM_WORKSPACE_ROOT: WORKSPACE_ROOT },
     });
     this.proc = proc;
+    proc.stdin.on('error', () => {
+      // Handled via proc error/exit listeners
+    });
+    proc.stdout.on('error', () => {
+      // Ignore stream close errors
+    });
+    proc.stderr.on('error', () => {
+      // Ignore stream close errors
+    });
+    proc.stderr.on('data', () => {
+      // Drain stderr to prevent pipe backpressure
+    });
     proc.stdout.on('data', (chunk: Buffer) => this.onData(chunk));
+    proc.on('error', (err) => {
+      if (this.proc === proc) {
+        this.proc = null;
+        this.initialized = false;
+      }
+      for (const p of this.pending.values()) {
+        p.reject(new Error(`LSP process error: ${err.message}`));
+      }
+      this.pending.clear();
+    });
     proc.on('exit', () => {
+      if (this.proc === proc) {
+        this.proc = null;
+        this.initialized = false;
+      }
       for (const p of this.pending.values()) p.reject(new Error('LSP process exited'));
       this.pending.clear();
-      if (this.proc === proc) this.proc = null;
     });
   }
 
@@ -453,7 +512,15 @@ class AksumLspBridge {
   }
 
   private sendFrame(obj: unknown): void {
-    if (!this.proc) throw new Error('LSP not running');
+    if (
+      !this.proc ||
+      this.proc.killed ||
+      this.proc.exitCode !== null ||
+      this.proc.stdin.destroyed ||
+      !this.proc.stdin.writable
+    ) {
+      throw new Error('LSP not running');
+    }
     const json = JSON.stringify(obj);
     const bytes = Buffer.from(json, 'utf8');
     const header = Buffer.from(`Content-Length: ${bytes.length}\r\n\r\n`, 'ascii');
@@ -467,6 +534,11 @@ class AksumLspBridge {
         this.pending.delete(id);
         reject(new Error(`LSP request '${method}' timed out`));
       }, timeoutMs);
+      const rejectWaiter = (err: Error) => {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      };
       this.pending.set(id, {
         resolve: (val) => {
           clearTimeout(timer);
@@ -477,7 +549,11 @@ class AksumLspBridge {
           reject(err);
         },
       });
-      this.sendFrame({ jsonrpc: '2.0', id, method, params });
+      try {
+        this.sendFrame({ jsonrpc: '2.0', id, method, params });
+      } catch (err) {
+        rejectWaiter(err instanceof Error ? err : new Error('LSP write failed'));
+      }
     });
   }
 
@@ -497,7 +573,7 @@ class AksumLspBridge {
     query?: string;
   }): Promise<{ result: unknown; diagnostics: unknown[] }> {
     return this.execute(async () => {
-      this.ensureStarted();
+      await this.ensureStarted();
       if (!this.initialized) {
         await this.sendRequest('initialize', { rootUri: `file://${WORKSPACE_ROOT}` });
         this.sendFrame({ jsonrpc: '2.0', method: 'initialized', params: {} });
@@ -691,16 +767,38 @@ class AksumDapSession {
   constructor(tmpDir: string, sourcePath: string, exePath: string) {
     this.tmpDir = tmpDir;
     this.sourcePath = sourcePath;
+    if (!fs.existsSync(AKSUM_BIN)) {
+      throw new Error('Native AKSUM compiler binary is unavailable. Build c-compiler first.');
+    }
     this.proc = spawn(AKSUM_BIN, ['dap'], {
       cwd: path.dirname(sourcePath),
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, AKSUM_STD_DIR: STD_DIR, AKSUM_WORKSPACE_ROOT: WORKSPACE_ROOT },
+    });
+    this.proc.stdin.on('error', () => {
+      // Handled via proc error/exit listeners
+    });
+    this.proc.stdout.on('error', () => {
+      // Ignore stream close errors
+    });
+    this.proc.stderr.on('error', () => {
+      // Ignore stream close errors
     });
     this.proc.stdout.on('data', (chunk: Buffer) => this.onStdout(chunk));
     this.proc.stderr.on('data', (chunk: Buffer) => {
       if (this.outputBuf.length < 65536) {
         this.outputBuf += chunk.toString('utf8');
       }
+    });
+    this.proc.on('error', (err) => {
+      this.status = 'terminated';
+      if (this.exitCode === undefined) this.exitCode = 1;
+      if (this.outputBuf.length < 65536) {
+        this.outputBuf += `DAP process error: ${err.message}\n`;
+      }
+      for (const p of this.pending.values()) p.reject(new Error(`DAP process error: ${err.message}`));
+      this.pending.clear();
+      this.pushEvent({ event: 'terminated', body: { exitCode: this.exitCode } });
     });
     this.proc.on('exit', (code) => {
       this.status = 'terminated';
@@ -784,12 +882,26 @@ class AksumDapSession {
 
   private sendRequest(command: string, args: unknown = undefined, timeoutMs = 4000): Promise<Record<string, unknown>> {
     this.lastActivity = Date.now();
+    if (
+      this.status === 'terminated' ||
+      this.proc.killed ||
+      this.proc.exitCode !== null ||
+      this.proc.stdin.destroyed ||
+      !this.proc.stdin.writable
+    ) {
+      return Promise.reject(new Error('DAP process is not running'));
+    }
     const seq = this.seq++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(seq);
         reject(new Error(`DAP '${command}' timed out`));
       }, timeoutMs);
+      const rejectWaiter = (err: Error) => {
+        clearTimeout(timer);
+        this.pending.delete(seq);
+        reject(err);
+      };
       this.pending.set(seq, {
         resolve: (v) => {
           clearTimeout(timer);
@@ -800,17 +912,28 @@ class AksumDapSession {
           reject(err);
         },
       });
-      const json = JSON.stringify({ seq, type: 'request', command, arguments: args ?? {} });
-      const bytes = Buffer.from(json, 'utf8');
-      const header = Buffer.from(`Content-Length: ${bytes.length}\r\n\r\n`, 'ascii');
-      this.proc.stdin.write(Buffer.concat([header, bytes]));
+      try {
+        const json = JSON.stringify({ seq, type: 'request', command, arguments: args ?? {} });
+        const bytes = Buffer.from(json, 'utf8');
+        const header = Buffer.from(`Content-Length: ${bytes.length}\r\n\r\n`, 'ascii');
+        this.proc.stdin.write(Buffer.concat([header, bytes]));
+      } catch (err) {
+        rejectWaiter(err instanceof Error ? err : new Error('DAP write failed'));
+      }
     });
   }
 
   private waitForStopOrExit(timeoutMs = 3500): Promise<void> {
+    if (this.status === 'terminated') {
+      return Promise.resolve();
+    }
     return new Promise((resolve) => {
       const deadline = Date.now() + timeoutMs;
       const checkNext = () => {
+        if (this.status === 'terminated') {
+          resolve();
+          return;
+        }
         while (this.queuedEvents.length > 0) {
           const ev = this.queuedEvents.shift()!;
           if (ev.event === 'stopped' || ev.event === 'terminated') {
@@ -1195,6 +1318,12 @@ export class AksumRunManager {
     });
     sess.proc = proc;
 
+    proc.stdout?.on('error', () => {
+      // Ignore stream close errors
+    });
+    proc.stderr?.on('error', () => {
+      // Ignore stream close errors
+    });
     proc.stdout?.on('data', (chunk: Buffer) => {
       this.appendOutput(sess, 'stdout', chunk.toString('utf8'));
     });
@@ -1656,6 +1785,7 @@ function apiSecurityGuard(req: Request, res: Response, next: NextFunction): void
 
 async function startServer() {
   ensureStarterWorkspace();
+  await ensureAksumBuilt();
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '1mb' }));
@@ -2118,7 +2248,9 @@ async function startServer() {
       });
       res.json({ ok: true, ...result });
     } catch (err: unknown) {
-      res.status(500).json({ ok: false, error: sanitizeErrorMessage(err) });
+      const msg = sanitizeErrorMessage(err);
+      const status = msg.includes('unavailable') ? 503 : 500;
+      res.status(status).json({ ok: false, error: msg });
     }
   });
 
@@ -2379,7 +2511,7 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

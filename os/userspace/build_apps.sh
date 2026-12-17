@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+AKSUM="${ROOT_DIR}/c-compiler/build/aksum"
+US_DIR="${ROOT_DIR}/os/userspace"
+OUT_DIR="${US_DIR}/build"
+mkdir -p "${OUT_DIR}"
+
+APPS=(hello_ring3 sysmon files editor calc netdiag ps_cmd sh_selfhost_probe)
+for app in "${APPS[@]}"; do
+    "${AKSUM}" build "${US_DIR}/${app}.ak" "${US_DIR}/crt0.s" \
+        --target x86_64-none-elf --freestanding --no-stdlib \
+        -T "${US_DIR}/user.ld" -e _start \
+        -o "${OUT_DIR}/${app}.elf"
+    echo "[USERSPACE] Built ${OUT_DIR}/${app}.elf ($(wc -c < "${OUT_DIR}/${app}.elf") bytes)"
+done
