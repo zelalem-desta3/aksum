@@ -143,3 +143,83 @@ bool scope_insert(Scope *scope, const Symbol *sym) {
     scope->symbols[scope->count++] = copy;
     return true;
 }
+
+int scope_depth(const Scope *scope) {
+    int d = 0;
+    for (const Scope *cur = scope; cur != NULL && cur->parent != NULL; cur = cur->parent) {
+        d++;
+    }
+    return d;
+}
+
+ScopeChainSnapshot scope_snapshot_take(Scope *cur) {
+    ScopeChainSnapshot snap = {0};
+    size_t total = 0;
+    for (Scope *s = cur; s != NULL && s->parent != NULL; s = s->parent) {
+        total += s->count;
+    }
+    if (total == 0) return snap;
+    snap.entries = (SymbolStateSnap *)ak_calloc(total, sizeof(SymbolStateSnap));
+    size_t idx = 0;
+    for (Scope *s = cur; s != NULL && s->parent != NULL; s = s->parent) {
+        for (size_t i = 0; i < s->count; i++) {
+            Symbol *sym = &s->symbols[i];
+            snap.entries[idx].scope = s;
+            snap.entries[idx].sym_idx = i;
+            snap.entries[idx].is_moved = sym->is_moved;
+            snap.entries[idx].is_initialized = sym->is_initialized;
+            snap.entries[idx].borrowed_from_local = sym->borrowed_from_local;
+            snap.entries[idx].borrow_origin_depth = sym->borrow_origin_depth;
+            idx++;
+        }
+    }
+    snap.count = idx;
+    return snap;
+}
+
+void scope_snapshot_restore(const ScopeChainSnapshot *snap) {
+    if (!snap || !snap->entries) return;
+    for (size_t i = 0; i < snap->count; i++) {
+        const SymbolStateSnap *e = &snap->entries[i];
+        if (e->scope && e->sym_idx < e->scope->count) {
+            Symbol *sym = &e->scope->symbols[e->sym_idx];
+            sym->is_moved = e->is_moved;
+            sym->is_initialized = e->is_initialized;
+            sym->borrowed_from_local = e->borrowed_from_local;
+            sym->borrow_origin_depth = e->borrow_origin_depth;
+        }
+    }
+}
+
+void scope_snapshot_merge_into(ScopeChainSnapshot *acc, const ScopeChainSnapshot *branch, bool *acc_has_reachable) {
+    if (!acc || !branch || !acc_has_reachable) return;
+    if (!*acc_has_reachable) {
+        scope_snapshot_free(acc);
+        acc->count = branch->count;
+        if (branch->count > 0 && branch->entries) {
+            acc->entries = (SymbolStateSnap *)ak_calloc(branch->count, sizeof(SymbolStateSnap));
+            memcpy(acc->entries, branch->entries, branch->count * sizeof(SymbolStateSnap));
+        }
+        *acc_has_reachable = true;
+        return;
+    }
+    size_t n = acc->count < branch->count ? acc->count : branch->count;
+    for (size_t i = 0; i < n; i++) {
+        SymbolStateSnap *a = &acc->entries[i];
+        const SymbolStateSnap *b = &branch->entries[i];
+        if (a->scope != b->scope || a->sym_idx != b->sym_idx) continue;
+        a->is_moved = a->is_moved || b->is_moved;
+        a->is_initialized = a->is_initialized && b->is_initialized;
+        a->borrowed_from_local = a->borrowed_from_local || b->borrowed_from_local;
+        if (b->borrow_origin_depth > a->borrow_origin_depth) {
+            a->borrow_origin_depth = b->borrow_origin_depth;
+        }
+    }
+}
+
+void scope_snapshot_free(ScopeChainSnapshot *snap) {
+    if (!snap) return;
+    free(snap->entries);
+    snap->entries = NULL;
+    snap->count = 0;
+}

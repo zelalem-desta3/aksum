@@ -22,6 +22,7 @@ typedef struct {
     bool is_known_null;
     int origin_param;
     int loop_depth_decl;
+    int borrow_origin_depth;
     char *lifetime;
     size_t line;
     bool is_pub;
@@ -61,5 +62,25 @@ Symbol *scope_lookup_closure(Scope *scope, const char *name, bool *crossed_closu
 void scope_add_borrow(Scope *scope, Scope *target_scope, const char *target_name, bool is_mut, bool is_temp);
 void scope_release_borrows(Scope *scope, bool temp_only);
 void scope_promote_temp_borrows(Scope *scope, Scope *dest_scope);
+
+typedef struct {
+    Scope *scope;
+    size_t sym_idx;
+    bool is_moved;
+    bool is_initialized;
+    bool borrowed_from_local;
+    int borrow_origin_depth;
+} SymbolStateSnap;
+
+typedef struct {
+    SymbolStateSnap *entries;
+    size_t count;
+} ScopeChainSnapshot;
+
+int scope_depth(const Scope *scope);
+ScopeChainSnapshot scope_snapshot_take(Scope *cur);
+void scope_snapshot_restore(const ScopeChainSnapshot *snap);
+void scope_snapshot_merge_into(ScopeChainSnapshot *acc, const ScopeChainSnapshot *branch, bool *acc_has_reachable);
+void scope_snapshot_free(ScopeChainSnapshot *snap);
 
 #endif

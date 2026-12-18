@@ -7,6 +7,8 @@ build/
 *.exe
 *.out
 *.s
+!os/src/arch/x86_64/*.s
+!os/userspace/*.s
 *.ir
 *.dSYM
 

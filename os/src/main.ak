@@ -1,23 +1,41 @@
-// AKSUM OS — Higher-Half x86-64 Kernel Entry Point & Interrupt Dispatcher
+// AKSUM NEXUS 0.3.0 — Higher-Half x86-64 Kernel Entry Point, 14-Stage Boot, & Interrupt/Syscall Dispatcher
 
 import "./boot/limine.ak";
 import "./arch/x86_64/asm_bridge.ak";
 import "./arch/x86_64/cpu.ak";
+import "./arch/x86_64/smp.ak";
 import "./drivers/serial.ak";
 import "./drivers/fb.ak";
 import "./drivers/pci.ak";
 import "./drivers/keyboard.ak";
 import "./drivers/virtio.ak";
+import "./drivers/acpi.ak";
+import "./drivers/rtc.ak";
+import "./drivers/ata.ak";
+import "./drivers/devmgr.ak";
 import "./mm/pmm.ak";
 import "./mm/vmm.ak";
 import "./mm/heap.ak";
+import "./mm/vm_adv.ak";
 import "./sched/sched.ak";
+import "./sched/sync.ak";
+import "./sched/proc.ak";
 import "./fs/vfs.ak";
 import "./fs/fat32.ak";
+import "./fs/blk.ak";
+import "./fs/vfs2.ak";
 import "./net/netstack.ak";
+import "./net/net_adv.ak";
 import "./sys/syscall.ak";
+import "./sys/ipc.ak";
 import "./sys/elf_loader.ak";
+import "./sys/security.ak";
+import "./sys/services.ak";
+import "./sys/pkgmgr.ak";
+import "./sys/debug.ak";
+import "./sys/studio_ide.ak";
 import "./gui/desktop.ak";
+import "./gui/wm_adv.ak";
 
 @section(".limine_requests")
 @no_mangle
@@ -82,15 +100,18 @@ var limine_rsdp_req: LimineRequestHeader = LimineRequestHeader {
     response: 0,
 };
 
-// Static BSS state arenas
+// Static BSS state arenas (zero disk footprint in ELF, aligned for C ABI)
 @align(16) @no_mangle var g_gdt_raw: [u8; 64] = [0; 64];
 @align(16) @no_mangle var g_tss_raw: [u8; 128] = [0; 128];
 @align(16) @no_mangle var g_gdtr_raw: [u8; 16] = [0; 16];
 @align(16) @no_mangle var g_idtr_raw: [u8; 16] = [0; 16];
 @align(16) @no_mangle var g_idt_raw: [u8; 4096] = [0; 4096];
 @align(4096) @no_mangle var g_ring0_stack: [u8; 8192] = [0; 8192];
+@align(4096) @no_mangle var g_ist1_stack: [u8; 4096] = [0; 4096];
+@align(4096) @no_mangle var g_ist2_stack: [u8; 4096] = [0; 4096];
 @align(4096) @no_mangle var g_pmm_bitmap: [u8; 32768] = [0; 32768];
 @align(4096) @no_mangle var g_kheap_arena: [u8; 65536] = [0; 65536];
+@align(4096) @no_mangle var g_ramdisk_arena: [u8; 32768] = [0; 32768];
 
 @align(16) @no_mangle var g_pmm_raw: [u8; 64] = [0; 64];
 @align(16) @no_mangle var g_vmm_raw: [u8; 64] = [0; 64];
@@ -104,13 +125,76 @@ var limine_rsdp_req: LimineRequestHeader = LimineRequestHeader {
 @align(16) @no_mangle var g_desktop_raw: [u8; 1024] = [0; 1024];
 @align(16) @no_mangle var g_pci_raw: [u8; 512] = [0; 512];
 
+// NEXUS 0.3.0 Subsystem Arenas
+@align(16) @no_mangle var g_smp_raw: [u8; 4096] = [0; 4096];
+@align(16) @no_mangle var g_ktime_raw: [u8; 4096] = [0; 4096];
+@align(16) @no_mangle var g_crash_raw: [u8; 512] = [0; 512];
+@align(16) @no_mangle var g_acpi_raw: [u8; 2048] = [0; 2048];
+@align(16) @no_mangle var g_devmgr_raw: [u8; 16384] = [0; 16384];
+@align(16) @no_mangle var g_proc_raw: [u8; 32768] = [0; 32768];
+@align(16) @no_mangle var g_blk_raw: [u8; 16384] = [0; 16384];
+@align(16) @no_mangle var g_vfs2_raw: [u8; 163840] = [0; 163840];
+@align(16) @no_mangle var g_net2_raw: [u8; 40960] = [0; 40960];
+@align(16) @no_mangle var g_pipe_raw: [u8; 24576] = [0; 24576];
+@align(16) @no_mangle var g_chan_raw: [u8; 1024] = [0; 1024];
+@align(16) @no_mangle var g_sec_raw: [u8; 2048] = [0; 2048];
+@align(16) @no_mangle var g_svc_raw: [u8; 2048] = [0; 2048];
+@align(16) @no_mangle var g_pkg_raw: [u8; 4096] = [0; 4096];
+@align(16) @no_mangle var g_dbg_raw: [u8; 4096] = [0; 4096];
+@align(16) @no_mangle var g_wm_raw: [u8; 8192] = [0; 8192];
+
+unsafe func nexus_syscall_dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    let st = (&raw mut g_sys_raw as u64) as *mut SyscallState;
+    let dbg = (&raw mut g_dbg_raw as u64) as *mut DebugState;
+    let kt = (&raw mut g_ktime_raw as u64) as *mut KernelTimeAndEvents;
+    let pt = (&raw mut g_proc_raw as u64) as *mut ProcTable;
+    let dm = (&raw mut g_devmgr_raw as u64) as *mut DeviceManager;
+    let svc = (&raw mut g_svc_raw as u64) as *mut ServiceManager;
+    let pkg = (&raw mut g_pkg_raw as u64) as *mut PkgManager;
+    let sec = (&raw mut g_sec_raw as u64) as *mut SecurityFramework;
+    let n2 = (&raw mut g_net2_raw as u64) as *mut Net2Stack;
+
+    var res: i64 = SYSCALL_ERR_NOSYS;
+    if num == SYS_GETPID {
+        let cur = (*pt).current_idx;
+        res = (*pt).procs[cur].pid as i64;
+    } else if num == SYS_CLOCK_GETTIME {
+        res = (*kt).monotonic_ns as i64;
+    } else if num == SYS_SVCCTL {
+        res = svc_ctl(svc, a0, a1);
+    } else if num == SYS_PKGCTL {
+        res = pkg_ctl(pkg, a0, a1);
+    } else if num == SYS_DEVINFO {
+        res = (*dm).dev_count as i64;
+    } else if num == SYS_SEC_AUDIT {
+        res = ((*sec).audit_seq - 1) as i64;
+    } else if num == SYS_SOCKET {
+        res = net2_socket(n2, a0 as u32) as i64;
+    } else if num == SYS_CONNECT {
+        if net2_connect(n2, a0 as i32, a1 as u32, a2 as u16) { res = 0; } else { res = SYSCALL_ERR_INVAL; }
+    } else if num == SYS_SEND {
+        if !validate_user_ptr(a1, a2) { res = SYSCALL_ERR_FAULT; }
+        else { res = net2_send(n2, a0 as i32, a1 as *u8, a2); }
+    } else if num == SYS_RECV {
+        if !validate_user_ptr(a1, a2) { res = SYSCALL_ERR_FAULT; }
+        else { res = net2_recv(n2, a0 as i32, a1 as *mut u8, a2); }
+    } else {
+        res = syscall_dispatch(st, num, a0, a1, a2, a3);
+    }
+    debug_strace_record(dbg, 1, num as u32, a0, a1, res);
+    return res;
+}
+
 @no_mangle
 pub func isr_dispatch(frame_addr: u64) -> u64 {
     let f = frame_addr as *mut InterruptFrame;
     if f == null { return 0; }
     unsafe {
         let vec = (*f).vector;
+        let dbg = (&raw mut g_dbg_raw as u64) as *mut DebugState;
         if vec < 32 {
+            let cr = (&raw mut g_crash_raw as u64) as *mut CrashReport;
+            crash_record(cr, 0, vec, (*f).err_code, (*f).rip, (*f).rsp, (*f).rbp, 0, read_cr3(), "CPU Exception");
             serial_write_cstr(COM1_PORT, "\n[PANIC] CPU Exception vec=");
             serial_write_u64(COM1_PORT, vec);
             serial_write_cstr(COM1_PORT, " err=");
@@ -121,14 +205,21 @@ pub func isr_dispatch(frame_addr: u64) -> u64 {
             halt_forever();
         }
         if vec == 32 {
+            (*dbg).perf.irqs += 1;
+            let kt = (&raw mut g_ktime_raw as u64) as *mut KernelTimeAndEvents;
+            ktime_advance_ns(kt, 10000000); // 100Hz PIT = 10ms tick
+            softirq_raise(kt, 1);
+            softirq_run(kt);
             let sched = (&raw mut g_sched_raw as u64) as *mut Scheduler;
             if sched_tick(sched) {
                 sched_pick_next(sched);
+                (*dbg).perf.ctx_switches += 1;
             }
             pic_send_eoi(0);
             return 0;
         }
         if vec == 33 {
+            (*dbg).perf.irqs += 1;
             let kbd = (&raw mut g_kbd_raw as u64) as *mut KeyboardState;
             let ch = kbd_poll_ps2(kbd);
             if ch != 0 {
@@ -144,8 +235,7 @@ pub func isr_dispatch(frame_addr: u64) -> u64 {
             return 0;
         }
         if vec == 128 {
-            let st = (&raw mut g_sys_raw as u64) as *mut SyscallState;
-            let res = syscall_dispatch(st, (*f).rax, (*f).rdi, (*f).rsi, (*f).rdx, (*f).r10);
+            let res = nexus_syscall_dispatch((*f).rax, (*f).rdi, (*f).rsi, (*f).rdx, (*f).r10);
             (*f).rax = res as u64;
             return 0;
         }
@@ -162,7 +252,10 @@ unsafe func setup_idt() -> void {
         let handler = isr_get_stub(i);
         var attr: u8 = IDT_ATTR_INT_GATE;
         if i == 128 { attr = IDT_ATTR_USER_INT; }
-        idt_encode_gate(gate, handler, KERNEL_CS, 0, attr);
+        var ist: u8 = 0;
+        if i == 8 { ist = 1; }     // #DF on IST1
+        else if i == 2 { ist = 2; } // NMI on IST2
+        idt_encode_gate(gate, handler, KERNEL_CS, ist, attr);
         i += 1;
     }
     (*idtr).limit = 4095;
@@ -173,16 +266,18 @@ unsafe func setup_idt() -> void {
 @no_mangle
 pub func kernel_main() -> never {
     unsafe {
-        // 1. Serial Console
+        // Stage 1: Serial Console
         serial_init(COM1_PORT);
-        serial_write_cstr(COM1_PORT, "[AKSUM OS] Booting x86-64 Higher-Half Kernel...\n");
+        serial_write_cstr(COM1_PORT, "[NEXUS 0.3.0] Booting AKSUM x86-64 Higher-Half Kernel...\n");
 
-        // 2. GDT + TSS + IDT + PIC + PIT
+        // Stage 2: GDT + TSS (with IST1/IST2) + IDT + PIC + PIT
         let gdt = (&raw mut g_gdt_raw as u64) as *mut GdtTable;
         let tss = (&raw mut g_tss_raw as u64) as *mut Tss64;
         let gdtr = (&raw mut g_gdtr_raw as u64) as *mut Gdtr;
         let rsp0 = (&raw mut g_ring0_stack as u64) + 8192;
         gdt_init_table(gdt, tss, rsp0, gdtr);
+        tss_set_ist(tss, 1, (&raw mut g_ist1_stack as u64) + 4096);
+        tss_set_ist(tss, 2, (&raw mut g_ist2_stack as u64) + 4096);
         cpu_load_gdt(gdtr as *Gdtr);
         gdt_reload(KERNEL_CS, KERNEL_DS);
         cpu_load_tss(TSS_SEL);
@@ -192,18 +287,35 @@ pub func kernel_main() -> never {
         pic_mask_all_except_timer_kbd();
         pit_init(100);
 
-        // 3. CPUID Check
+        // Stage 3: CPUID + High-Res Clock & Event Queue
         var vendor_buf: [u8; 16] = [0; 16];
         cpu_read_vendor((&raw mut vendor_buf as u64) as *mut u8);
-        serial_write_cstr(COM1_PORT, "[AKSUM OS] CPU vendor leaf OK\n");
+        let kt = (&raw mut g_ktime_raw as u64) as *mut KernelTimeAndEvents;
+        ktime_init(kt, 1, 2400000, 0);
 
-        // 4. HHDM & PMM & Kernel Heap
+        // Stage 4: Limine HHDM + ACPI + SMP Architecture
         var hhdm_off: u64 = 0xffff800000000000;
         if limine_hhdm_req.response != 0 {
             let hresp = limine_hhdm_req.response as *LimineHhdmResponse;
             hhdm_off = (*hresp).offset;
         }
+        let acpi = (&raw mut g_acpi_raw as u64) as *mut AcpiInfo;
+        acpi_init_info(acpi);
+        if limine_rsdp_req.response != 0 {
+            let rresp = limine_rsdp_req.response as *LimineRsdpResponse;
+            if (*rresp).address != 0 {
+                acpi_parse_rsdp((*rresp).address as *u8, acpi);
+            }
+        }
+        let smp = (&raw mut g_smp_raw as u64) as *mut SmpState;
+        var lapic_virt: u64 = hhdm_off + 0xFEE00000;
+        if (*acpi).lapic_phys_addr != 0 { lapic_virt = hhdm_off + ((*acpi).lapic_phys_addr as u64); }
+        smp_init(smp, lapic_virt, hhdm_off + 0xFEC00000, 0);
+        serial_write_cstr(COM1_PORT, "[NEXUS 0.3.0] SMP + ACPI ready (CPUs online: ");
+        serial_write_u64(COM1_PORT, (*smp).online_count as u64);
+        serial_write_cstr(COM1_PORT, ")\n");
 
+        // Stage 5: PMM & Kernel Heap
         let pmm = (&raw mut g_pmm_raw as u64) as *mut PmmState;
         let bm_addr = &raw mut g_pmm_bitmap as u64;
         if limine_memmap_req.response != 0 {
@@ -213,62 +325,122 @@ pub func kernel_main() -> never {
             pmm_init(pmm, bm_addr, 32768, 64 * 1024 * 1024);
             pmm_mark_free_range(pmm, 0x100000, 63 * 1024 * 1024);
         }
-        serial_write_cstr(COM1_PORT, "[AKSUM OS] PMM free pages: ");
+        serial_write_cstr(COM1_PORT, "[NEXUS 0.3.0] PMM free pages: ");
         serial_write_u64(COM1_PORT, pmm_free_pages(pmm as *PmmState));
         serial_write_cstr(COM1_PORT, "\n");
-
         let heap = (&raw mut g_heap_raw as u64) as *mut HeapState;
         kheap_init(heap, &raw mut g_kheap_arena as u64, 65536);
 
-        // 5. Core Kernel Subsystems
+        // Stage 6: Security Framework & Kernel Debug Symbols
+        let sec = (&raw mut g_sec_raw as u64) as *mut SecurityFramework;
+        security_init(sec, cpu_rdtsc() ^ 0x4E45585553000300);
+        let dbg = (&raw mut g_dbg_raw as u64) as *mut DebugState;
+        debug_init(dbg);
+        debug_register_sym(dbg, 0xffffffff80000000, 4096, 1, "_start" as *u8);
+
+        // Stage 7: Scheduler & Process Management 2.0
         let kbd = (&raw mut g_kbd_raw as u64) as *mut KeyboardState;
         kbd_init(kbd);
-
         let sched = (&raw mut g_sched_raw as u64) as *mut Scheduler;
         sched_init(sched);
         sched_spawn(sched, 0, 0, 0, 1, read_cr3());
+        let pt = (&raw mut g_proc_raw as u64) as *mut ProcTable;
+        proc_table_init(pt);
+        proc_spawn(pt, 0, 0, 0, read_cr3(), 0, 0, "init");
+
+        // Stage 8: Unified Device Manager + PCI Bus Scan
+        let dm = (&raw mut g_devmgr_raw as u64) as *mut DeviceManager;
+        devmgr_init(dm);
+        devmgr_register_driver(dm, 0x1AF4, 0x1000, 0x02, 0x00, "virtio-net");
+        devmgr_register_driver(dm, 0x1AF4, 0x1001, 0x01, 0x00, "virtio-blk");
+        devmgr_register_driver(dm, 0x8086, 0x2922, 0x01, 0x06, "ahci-sata");
+        let pci_devs = (&raw mut g_pci_raw as u64) as *mut PciDevice;
+        let pci_cnt = pci_scan_bus(0, pci_devs, 16);
+        var pi: u64 = 0;
+        while pi < pci_cnt {
+            let pdev = (&raw (*pci_devs)) as u64 + pi * 24;
+            devmgr_add_pci_device(dm, pdev as *PciDevice, 0, 4096, "pci-dev");
+            pi += 1;
+        }
+        devmgr_probe_and_bind_all(dm);
+        serial_write_cstr(COM1_PORT, "[NEXUS 0.3.0] PCI devices scanned: ");
+        serial_write_u64(COM1_PORT, pci_cnt);
+        serial_write_cstr(COM1_PORT, "\n");
+
+        // Stage 9: Block Subsystem + VFS 1.0 + VFS 2.0 Hierarchical FS
+        let blk = (&raw mut g_blk_raw as u64) as *mut BlkSubsystem;
+        blk_init(blk);
+        blk_register_ramdisk(blk, 1, &raw mut g_ramdisk_arena as u64, 64);
 
         let vfs = (&raw mut g_vfs_raw as u64) as *mut VfsState;
         vfs_init(vfs);
         let fd = vfs_open(vfs, "/motd", VFS_O_CREAT | VFS_O_RDWR);
         if fd >= 0 {
-            let banner = "Welcome to AKSUM OS 0.1.0";
-            vfs_write(vfs, fd, banner as *u8, 25);
+            let banner = "Welcome to AKSUM NEXUS 0.3.0";
+            vfs_write(vfs, fd, banner as *u8, 28);
             vfs_close(vfs, fd);
         }
 
+        let vfs2 = (&raw mut g_vfs2_raw as u64) as *mut Vfs2State;
+        vfs2_init(vfs2);
+        vfs2_create(vfs2, "/dev", VFS2_TYPE_DIR, 0, 0, 0x1ED);
+        vfs2_create(vfs2, "/proc", VFS2_TYPE_DIR, 0, 0, 0x1ED);
+        vfs2_create(vfs2, "/etc", VFS2_TYPE_DIR, 0, 0, 0x1ED);
+        vfs2_mount(vfs2, "/dev", 3, 0);
+        vfs2_mount(vfs2, "/proc", 4, 0);
+        let mfd = vfs2_open(vfs2, "/etc/motd", VFS_O_CREAT | VFS_O_RDWR, 0, 0);
+        if mfd >= 0 {
+            let m2 = "AKSUM NEXUS 0.3.0 (ሰላም)\n";
+            vfs2_write(vfs2, mfd, m2 as *u8, 30);
+            vfs2_close(vfs2, mfd);
+        }
+
+        // Stage 10: Network Stacks 1.0 & 2.0
         let net = (&raw mut g_net_raw as u64) as *mut NetStack;
         netstack_init(net, ipv4_u32(10, 0, 2, 15), ipv4_u32(255, 255, 255, 0), ipv4_u32(10, 0, 2, 2), ipv4_u32(10, 0, 2, 3));
+        let net2 = (&raw mut g_net2_raw as u64) as *mut Net2Stack;
+        net2_init(net2);
 
+        // Stage 11: IPC Pipes/Channels & Syscall Table
+        let pipes = (&raw mut g_pipe_raw as u64) as *mut PipeTable;
+        pipe_table_init(pipes);
+        let chans = (&raw mut g_chan_raw as u64) as *mut ChannelTable;
+        chan_table_init(chans);
         let sys = (&raw mut g_sys_raw as u64) as *mut SyscallState;
         syscall_state_init(sys);
 
-        let pci_devs = (&raw mut g_pci_raw as u64) as *mut PciDevice;
-        let pci_cnt = pci_scan_bus(0, pci_devs, 16);
-        serial_write_cstr(COM1_PORT, "[AKSUM OS] PCI bus 0 devices: ");
-        serial_write_u64(COM1_PORT, pci_cnt);
+        // Stage 12: System Services & Package Manager
+        let svc = (&raw mut g_svc_raw as u64) as *mut ServiceManager;
+        svc_init(svc);
+        let svc_up = svc_register_defaults(svc);
+        let pkg = (&raw mut g_pkg_raw as u64) as *mut PkgManager;
+        pkg_init(pkg);
+        serial_write_cstr(COM1_PORT, "[NEXUS 0.3.0] Services active: ");
+        serial_write_u64(COM1_PORT, svc_up as u64);
         serial_write_cstr(COM1_PORT, "\n");
 
-        // 6. Limine Framebuffer & Desktop Compositor
+        // Stage 13: Framebuffer & Multi-Desktop Window Compositor (with graceful headless fallback)
         let fb = (&raw mut g_fb_raw as u64) as *mut Framebuffer;
         let desktop = (&raw mut g_desktop_raw as u64) as *mut DesktopState;
         desktop_init(desktop);
+        let wm = (&raw mut g_wm_raw as u64) as *mut WmDesktop;
+        wm_init(wm);
         if limine_fb_req.response != 0 {
             let fresp = limine_fb_req.response as *LimineFramebufferResponse;
             if (*fresp).framebuffer_count > 0 && (*fresp).framebuffers_ptr != 0 {
                 let fb0 = volatile_read64((*fresp).framebuffers_ptr as *u8) as *LimineFramebuffer;
                 if fb0 != null && (*fb0).address != 0 {
                     fb_init(fb, (*fb0).address, (*fb0).width as u32, (*fb0).height as u32, (*fb0).pitch as u32, (*fb0).bpp);
-                    desktop_create_window(desktop, 48, 48, 560, 320, "AKSUM TERMINAL", 0x001D4ED8, 0x000D1117);
-                    desktop_render(desktop as *DesktopState, fb as *Framebuffer);
-                    (*fb).cursor_col = 5;
-                    (*fb).cursor_row = 5;
-                    fb_console_write(fb, "AKSUM OS X86-64 READY\n");
+                    wm_create_window(wm, 40, 40, 560, 320, "AKSUM NEXUS Terminal");
+                    wm_create_window(wm, 120, 100, 520, 300, "AKSUM Studio IDE");
+                    wm_notify(wm, "ሰላም NEXUS", "0.3.0 Ready", 200);
+                    wm_render(wm as *WmDesktop, fb as *Framebuffer);
                 }
             }
         }
 
-        serial_write_cstr(COM1_PORT, "[AKSUM OS] READY. Enabling interrupts.\n");
+        // Stage 14: Interrupts Enabled & Idle Loop
+        serial_write_cstr(COM1_PORT, "[NEXUS 0.3.0] READY. Enabling interrupts.\n");
         sti();
         while true {
             asm("hlt");

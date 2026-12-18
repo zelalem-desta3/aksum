@@ -150,3 +150,95 @@ pub func elf64_load_user_vmm(
     }
     return true;
 }
+
+pub const AT_NULL: u64   = 0;
+pub const AT_PHDR: u64   = 3;
+pub const AT_PHNUM: u64  = 5;
+pub const AT_PAGESZ: u64 = 6;
+pub const AT_ENTRY: u64  = 9;
+pub const AT_RANDOM: u64 = 25;
+
+// Build initial Ring-3 SysV ABI stack inside a 4KB host-mapped stack page:
+// [argc, argv0..argvN-1, 0, envp0..envpM-1, 0, AT_PAGESZ, 4096, AT_ENTRY, entry, AT_NULL, 0, <string pool>]
+pub func elf64_build_startup_stack(
+    stack_page_host_va: u64,
+    stack_page_user_va: u64,
+    arg0: str,
+    arg1: str,
+    env0: str,
+    entry_rip: u64
+) -> u64 {
+    if stack_page_host_va == 0 || stack_page_user_va == 0 { return 0; }
+    unsafe {
+        var z: u64 = 0;
+        while z < 4096 {
+            volatile_write64((stack_page_host_va + z) as *u8, 0);
+            z += 8;
+        }
+        // Write string pool at top of stack page (offset 3584..4096)
+        var str_off: u64 = 3584;
+        var ptr_arg0: u64 = 0;
+        var ptr_arg1: u64 = 0;
+        var ptr_env0: u64 = 0;
+        var argc: u64 = 0;
+
+        if (arg0 as *u8) != null && volatile_read8(arg0 as *u8) != 0 {
+            ptr_arg0 = stack_page_user_va + str_off;
+            let s = arg0 as *u8;
+            var k: u64 = 0;
+            while str_off < 4080 {
+                let c = volatile_read8((s as u64 + k) as *u8);
+                volatile_write8((stack_page_host_va + str_off) as *u8, c);
+                str_off += 1;
+                k += 1;
+                if c == 0 { break; }
+            }
+            argc += 1;
+        }
+        if (arg1 as *u8) != null && volatile_read8(arg1 as *u8) != 0 {
+            ptr_arg1 = stack_page_user_va + str_off;
+            let s = arg1 as *u8;
+            var k: u64 = 0;
+            while str_off < 4080 {
+                let c = volatile_read8((s as u64 + k) as *u8);
+                volatile_write8((stack_page_host_va + str_off) as *u8, c);
+                str_off += 1;
+                k += 1;
+                if c == 0 { break; }
+            }
+            argc += 1;
+        }
+        if (env0 as *u8) != null && volatile_read8(env0 as *u8) != 0 {
+            ptr_env0 = stack_page_user_va + str_off;
+            let s = env0 as *u8;
+            var k: u64 = 0;
+            while str_off < 4080 {
+                let c = volatile_read8((s as u64 + k) as *u8);
+                volatile_write8((stack_page_host_va + str_off) as *u8, c);
+                str_off += 1;
+                k += 1;
+                if c == 0 { break; }
+            }
+        }
+
+        // Stack frame starts at offset 3328 (16-byte aligned)
+        var sp_off: u64 = 3328;
+        var pos = sp_off;
+        volatile_write64((stack_page_host_va + pos) as *u8, argc); pos += 8;
+        if ptr_arg0 != 0 { volatile_write64((stack_page_host_va + pos) as *u8, ptr_arg0); pos += 8; }
+        if ptr_arg1 != 0 { volatile_write64((stack_page_host_va + pos) as *u8, ptr_arg1); pos += 8; }
+        volatile_write64((stack_page_host_va + pos) as *u8, 0); pos += 8; // argv NULL
+        if ptr_env0 != 0 { volatile_write64((stack_page_host_va + pos) as *u8, ptr_env0); pos += 8; }
+        volatile_write64((stack_page_host_va + pos) as *u8, 0); pos += 8; // envp NULL
+        // Auxv
+        volatile_write64((stack_page_host_va + pos) as *u8, AT_PAGESZ); pos += 8;
+        volatile_write64((stack_page_host_va + pos) as *u8, 4096); pos += 8;
+        volatile_write64((stack_page_host_va + pos) as *u8, AT_ENTRY); pos += 8;
+        volatile_write64((stack_page_host_va + pos) as *u8, entry_rip); pos += 8;
+        volatile_write64((stack_page_host_va + pos) as *u8, AT_NULL); pos += 8;
+        volatile_write64((stack_page_host_va + pos) as *u8, 0);
+
+        return stack_page_user_va + sp_off;
+    }
+}
+

@@ -43,6 +43,7 @@ struct TypeDesc {
     size_t param_count;
     TypeDesc *inner;
     size_t array_len;
+    bool is_fixed_size;
     bool is_mut;
     char *lifetime;
     char **lifetime_args;

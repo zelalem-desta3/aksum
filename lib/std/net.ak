@@ -205,6 +205,24 @@ func _net_write_u32(ptr: int, off: int, val: int): void {
     __ak_mem_write8(ptr, off + 3, (val >> 24) & 255);
 }
 
+func _net_write_u64(ptr: int, off: int, val: int): void {
+    var i = 0;
+    while (i < 8) {
+        __ak_mem_write8(ptr, off + i, (val >> (i * 8)) & 255);
+        i += 1;
+    }
+}
+
+func _net_read_u64(ptr: int, off: int): int {
+    var v = 0;
+    var i = 0;
+    while (i < 8) {
+        v = v | (__ak_mem_read8(ptr, off + i) << (i * 8));
+        i += 1;
+    }
+    return v;
+}
+
 func _net_hex_val(ch: int): int {
     if (ch >= 48 && ch <= 57) { return ch - 48; }
     if (ch >= 97 && ch <= 102) { return 10 + (ch - 97); }
@@ -431,6 +449,49 @@ func net_udp6_socket(): int {
     return __ak_syscall6(41, 10, 2, 0, 0, 0, 0);
 }
 
+/// Bind an IPv6 UDP socket to `ip` and `port` (0 = ephemeral). Returns fd or <0 on error.
+func net_udp6_bind(ip: str, port: int): int {
+    var fd = net_udp6_socket();
+    if (fd < 0) { return fd; }
+    var sa = net_make_sockaddr_in6(ip, port);
+    if (sa == 0) {
+        __ak_syscall6(3, fd, 0, 0, 0, 0, 0);
+        return -1;
+    }
+    var br = __ak_syscall6(49, fd, sa, 28, 0, 0, 0);
+    __ak_free(sa);
+    if (br < 0) {
+        __ak_syscall6(3, fd, 0, 0, 0, 0, 0);
+        return br;
+    }
+    return fd;
+}
+
+/// Send UDP datagram over IPv6 socket `fd` to `(ip, port)`.
+func net_udp6_sendto(fd: int, ip: str, port: int, data: str): int {
+    if (fd < 0) { return -9; }
+    var n = __ak_str_byte_len(data);
+    if (n <= 0) { return 0; }
+    var sa = net_make_sockaddr_in6(ip, port);
+    if (sa == 0) { return -22; }
+    var r = __ak_syscall6(44, fd, __ak_str_ptr(data), n, 0, sa, 28);
+    __ak_free(sa);
+    return r;
+}
+
+/// Receive UDP datagram from IPv6 socket `fd`. Returns "" if empty/error.
+func net_udp6_recvfrom(fd: int, max_bytes: int): str {
+    if (fd < 0 || max_bytes <= 0) { return ""; }
+    var buf = __ak_alloc(max_bytes + 1);
+    var r = __ak_syscall6(45, fd, buf, max_bytes, 0, 0, 0);
+    if (r <= 0) {
+        __ak_free(buf);
+        return "";
+    }
+    __ak_mem_write8(buf, r, 0);
+    return __ak_ptr_to_str(buf);
+}
+
 /// Set or clear O_NONBLOCK (2048) via fcntl(F_GETFL/F_SETFL).
 func net_set_nonblock(fd: int, nonblock: bool): int {
     var flags = __ak_syscall6(72, fd, 3, 0, 0, 0, 0);
@@ -441,6 +502,169 @@ func net_set_nonblock(fd: int, nonblock: bool): int {
         flags = flags - (flags & 2048);
     }
     return __ak_syscall6(72, fd, 4, flags, 0, 0, 0);
+}
+
+/// Check pending SO_ERROR on socket (0 on success, negative/positive errno otherwise).
+func net_socket_so_error(fd: int): int {
+    var val = __ak_alloc(8);
+    var vlen = __ak_alloc(8);
+    __ak_mem_write64(val, 0, 0);
+    __ak_mem_write64(vlen, 0, 4);
+    var r = __ak_syscall6(55, fd, 1, 4, val, vlen, 0); /* getsockopt(SOL_SOCKET=1, SO_ERROR=4) */
+    var err = _net_read_i32(val, 0);
+    __ak_free(val);
+    __ak_free(vlen);
+    if (r < 0) { return r; }
+    return err;
+}
+
+/// Linux epoll primitives (SYS_epoll_create1=291, SYS_epoll_ctl=233, SYS_epoll_wait=232).
+/// Constants: EPOLL_CLOEXEC=0x80000, EPOLL_CTL_ADD=1, DEL=2, MOD=3;
+/// Events: EPOLLIN=1, EPOLLOUT=4, EPOLLERR=8, EPOLLHUP=16, EPOLLRDHUP=0x2000, EPOLLET=0x80000000.
+func net_epoll_create(): int {
+    return __ak_syscall6(291, 0x80000, 0, 0, 0, 0, 0);
+}
+
+func net_epoll_ctl(epfd: int, op: int, fd: int, events: int, user_data: int): int {
+    if (epfd < 0 || fd < 0) { return -9; }
+    if (op == 2) {
+        return __ak_syscall6(233, epfd, 2, fd, 0, 0, 0);
+    }
+    var ev = __ak_alloc(12);
+    _net_write_u32(ev, 0, events);
+    _net_write_u64(ev, 4, user_data);
+    var r = __ak_syscall6(233, epfd, op, fd, ev, 0, 0);
+    __ak_free(ev);
+    return r;
+}
+
+func net_epoll_ev_buf_new(max_events: int): int {
+    var cap = max_events;
+    if (cap < 1) { cap = 1; }
+    return __ak_alloc(cap * 12);
+}
+
+func net_epoll_wait(epfd: int, evs_buf: int, max_events: int, timeout_ms: int): int {
+    if (epfd < 0 || evs_buf == 0 || max_events <= 0) { return -22; }
+    return __ak_syscall6(232, epfd, evs_buf, max_events, timeout_ms, 0, 0);
+}
+
+func net_epoll_ev_events(evs_buf: int, idx: int): int {
+    return _net_read_u32(evs_buf, idx * 12);
+}
+
+func net_epoll_ev_data(evs_buf: int, idx: int): int {
+    return _net_read_u64(evs_buf, idx * 12 + 4);
+}
+
+func net_epoll_close(epfd: int): void {
+    if (epfd >= 0) { __ak_syscall6(3, epfd, 0, 0, 0, 0, 0); }
+}
+
+/// Convenience epoll single-fd readiness wait returning revents (>0), 0 on timeout, <0 on error.
+func net_epoll_wait_fd(fd: int, events: int, timeout_ms: int): int {
+    var epfd = net_epoll_create();
+    if (epfd < 0) { return epfd; }
+    var rc = net_epoll_ctl(epfd, 1, fd, events, fd);
+    if (rc < 0) {
+        net_epoll_close(epfd);
+        return rc;
+    }
+    var evs = net_epoll_ev_buf_new(1);
+    var n = net_epoll_wait(epfd, evs, 1, timeout_ms);
+    var rev = 0;
+    if (n > 0) {
+        rev = net_epoll_ev_events(evs, 0);
+    } else if (n < 0) {
+        rev = n;
+    }
+    __ak_free(evs);
+    net_epoll_ctl(epfd, 2, fd, 0, 0);
+    net_epoll_close(epfd);
+    return rev;
+}
+
+/// Linux timerfd primitives (SYS_timerfd_create=283, SYS_timerfd_settime=286, CLOCK_MONOTONIC=1).
+func net_timerfd_create(): int {
+    return __ak_syscall6(283, 1, 0x800 | 0x80000, 0, 0, 0, 0); /* TFD_NONBLOCK | TFD_CLOEXEC */
+}
+
+func net_timerfd_set_ms(tfd: int, initial_ms: int, interval_ms: int): int {
+    if (tfd < 0) { return -9; }
+    var its = __ak_alloc(32);
+    var isec = interval_ms / 1000;
+    var insec = (interval_ms % 1000) * 1000000;
+    var vsec = initial_ms / 1000;
+    var vnsec = (initial_ms % 1000) * 1000000;
+    if (initial_ms > 0 && vsec == 0 && vnsec == 0) { vnsec = 1; }
+    __ak_mem_write64(its, 0, isec);
+    __ak_mem_write64(its, 8, insec);
+    __ak_mem_write64(its, 16, vsec);
+    __ak_mem_write64(its, 24, vnsec);
+    var r = __ak_syscall6(286, tfd, 0, its, 0, 0, 0);
+    __ak_free(its);
+    return r;
+}
+
+func net_timerfd_read(tfd: int): int {
+    if (tfd < 0) { return 0; }
+    var box = __ak_alloc(8);
+    __ak_mem_write64(box, 0, 0);
+    var r = __ak_syscall6(0, tfd, box, 8, 0, 0, 0);
+    var exp = __ak_mem_read64(box, 0);
+    __ak_free(box);
+    if (r < 0) { return r; }
+    return exp;
+}
+
+func _net_tcp_connect_sa_nonblock(domain: int, sa: int, slen: int, timeout_ms: int): int {
+    var fd = __ak_syscall6(41, domain, 1, 0, 0, 0, 0);
+    if (fd < 0) { return fd; }
+    if (net_set_nonblock(fd, true) < 0) {
+        net_close(fd);
+        return -1;
+    }
+    var cr = __ak_syscall6(42, fd, sa, slen, 0, 0, 0);
+    if (cr == 0) {
+        return fd;
+    }
+    /* EINPROGRESS == -115 */
+    if (cr != -115) {
+        net_close(fd);
+        return cr;
+    }
+    var rev = net_epoll_wait_fd(fd, 4 | 8 | 16, timeout_ms); /* EPOLLOUT | EPOLLERR | EPOLLHUP */
+    if (rev <= 0) {
+        net_close(fd);
+        if (rev == 0) { return -110; } /* -ETIMEDOUT */
+        return rev;
+    }
+    var soe = net_socket_so_error(fd);
+    if (soe != 0) {
+        net_close(fd);
+        return 0 - soe;
+    }
+    return fd;
+}
+
+/// Non-blocking TCP IPv4 connect with epoll EPOLLOUT + SO_ERROR completion check.
+/// Returns non-blocking connected fd or <0 (-ETIMEDOUT / -errno) on failure.
+func net_tcp_connect_nonblock(ip: str, port: int, timeout_ms: int): int {
+    var sa = net_make_sockaddr_in(ip, port);
+    if (sa == 0) { return -22; }
+    var fd = _net_tcp_connect_sa_nonblock(2, sa, 16, timeout_ms);
+    __ak_free(sa);
+    return fd;
+}
+
+/// Non-blocking TCP IPv6 connect with epoll EPOLLOUT + SO_ERROR completion check.
+/// Returns non-blocking connected fd or <0 (-ETIMEDOUT / -errno) on failure.
+func net_tcp6_connect_nonblock(ip: str, port: int, timeout_ms: int): int {
+    var sa = net_make_sockaddr_in6(ip, port);
+    if (sa == 0) { return -22; }
+    var fd = _net_tcp_connect_sa_nonblock(10, sa, 28, timeout_ms);
+    __ak_free(sa);
+    return fd;
 }
 
 /// Poll fd for requested events bitmask (POLLIN=1, POLLOUT=4).
@@ -555,10 +779,6 @@ func _net_read_u64_unaligned(ptr: int, off: int): int {
     return v;
 }
 
-/// Create a Linux epoll instance with EPOLL_CLOEXEC. Returns epfd >= 0 or < 0 on error.
-func net_epoll_create(): int {
-    return __ak_syscall6(291, 524288, 0, 0, 0, 0, 0);
-}
 
 func _net_epoll_ctl(epfd: int, op: int, fd: int, events: int, tag: int): int {
     if (epfd < 0 || fd < 0) { return -9; }
@@ -597,11 +817,6 @@ func net_epoll_events_free(ev_buf: int): void {
     if (ev_buf != 0) { __ak_free(ev_buf); }
 }
 
-/// Wait for up to `max_events` ready fds on `epfd`. Returns ready count, 0 on timeout, or < 0 on error.
-func net_epoll_wait(epfd: int, ev_buf: int, max_events: int, timeout_ms: int): int {
-    if (epfd < 0 || ev_buf == 0 || max_events <= 0) { return -22; }
-    return __ak_syscall6(232, epfd, ev_buf, max_events, timeout_ms, 0, 0);
-}
 
 func net_epoll_event_flags(ev_buf: int, idx: int): int {
     if (ev_buf == 0 || idx < 0) { return 0; }
@@ -613,11 +828,6 @@ func net_epoll_event_tag(ev_buf: int, idx: int): int {
     return _net_read_u64_unaligned(ev_buf, idx * 12 + 4);
 }
 
-func net_epoll_close(epfd: int): void {
-    if (epfd >= 0) {
-        __ak_syscall6(3, epfd, 0, 0, 0, 0, 0);
-    }
-}
 
 func _net_format_sockaddr_ip(family: int, sa: int): str {
     if (sa == 0) { return ""; }
@@ -824,6 +1034,7 @@ func net_tls_server_ctx(cert_pem: str, key_pem: str): int {
 
     var fn_method = _net_dlsym(h_ssl, "TLS_server_method");
     var fn_ctx_new = _net_dlsym(h_ssl, "SSL_CTX_new");
+    var fn_ctx_ctrl = _net_dlsym(h_ssl, "SSL_CTX_ctrl");
     var fn_ctx_free = _net_dlsym(h_ssl, "SSL_CTX_free");
     var fn_use_cert = _net_dlsym(h_ssl, "SSL_CTX_use_certificate_file");
     var fn_use_key = _net_dlsym(h_ssl, "SSL_CTX_use_PrivateKey_file");
@@ -839,6 +1050,10 @@ func net_tls_server_ctx(cert_pem: str, key_pem: str): int {
         _net_dlclose(h_ssl);
         if (h_crypto != 0) { _net_dlclose(h_crypto); }
         return 0;
+    }
+    if (fn_ctx_ctrl != 0) {
+        /* SSL_CTRL_SET_MIN_PROTO_VERSION = 123, TLS1_2_VERSION = 0x0303 */
+        __ak_ccall(fn_ctx_ctrl, ctx, 123, 0x0303, 0, 0, 0);
     }
     var r_cert = _net_sext32(__ak_ccall(fn_use_cert, ctx, __ak_str_ptr(cert_pem), 1, 0, 0, 0));
     var r_key = _net_sext32(__ak_ccall(fn_use_key, ctx, __ak_str_ptr(key_pem), 1, 0, 0, 0));
@@ -915,6 +1130,7 @@ func net_tls_connect_fd(fd: int, hostname: str, ca_file: str, verify_peer: bool)
 
     var fn_method = _net_dlsym(h_ssl, "TLS_client_method");
     var fn_ctx_new = _net_dlsym(h_ssl, "SSL_CTX_new");
+    var fn_ctx_ctrl = _net_dlsym(h_ssl, "SSL_CTX_ctrl");
     var fn_ctx_free = _net_dlsym(h_ssl, "SSL_CTX_free");
     var fn_load_ca = _net_dlsym(h_ssl, "SSL_CTX_load_verify_locations");
     var fn_def_ca = _net_dlsym(h_ssl, "SSL_CTX_set_default_verify_paths");
@@ -936,6 +1152,10 @@ func net_tls_connect_fd(fd: int, hostname: str, ca_file: str, verify_peer: bool)
         _net_dlclose(h_ssl);
         if (h_crypto != 0) { _net_dlclose(h_crypto); }
         return 0;
+    }
+    if (fn_ctx_ctrl != 0) {
+        /* Enforce TLS 1.2+ minimum protocol version */
+        __ak_ccall(fn_ctx_ctrl, ctx, 123, 0x0303, 0, 0, 0);
     }
 
     if (verify_peer) {
@@ -1054,6 +1274,221 @@ func net_tls_recv(tls: int, max_bytes: int): str {
     }
     __ak_mem_write8(buf, r, 0);
     return __ak_ptr_to_str(buf);
+}
+
+func _net_tls_wait_step(h_ssl: int, ssl: int, fd: int, rc: int, timeout_ms: int): int {
+    var fn_err = _net_dlsym(h_ssl, "SSL_get_error");
+    if (fn_err == 0) { return -1; }
+    var serr = _net_sext32(__ak_ccall(fn_err, ssl, rc, 0, 0, 0, 0));
+    /* SSL_ERROR_WANT_READ = 2 -> EPOLLIN (1); SSL_ERROR_WANT_WRITE = 3 -> EPOLLOUT (4) */
+    var want_ev = 0;
+    if (serr == 2) { want_ev = 1; }
+    else if (serr == 3) { want_ev = 4; }
+    else { return -1; }
+    var rev = net_epoll_wait_fd(fd, want_ev | 8 | 16, timeout_ms);
+    if (rev <= 0) { return -1; }
+    return 1;
+}
+
+/// Non-blocking TLS handshake accept driven by epoll + WANT_READ/WANT_WRITE.
+func net_tls_accept_nonblock(server_ctx_wrap: int, client_fd: int, timeout_ms: int): int {
+    if (server_ctx_wrap == 0 || client_fd < 0) { return 0; }
+    net_set_nonblock(client_fd, true);
+    var ctx = __ak_mem_read64(server_ctx_wrap, 0);
+    var h_ssl = __ak_mem_read64(server_ctx_wrap, 8);
+    var fn_ssl_new = _net_dlsym(h_ssl, "SSL_new");
+    var fn_ssl_free = _net_dlsym(h_ssl, "SSL_free");
+    var fn_set_fd = _net_dlsym(h_ssl, "SSL_set_fd");
+    var fn_accept = _net_dlsym(h_ssl, "SSL_accept");
+    if (fn_ssl_new == 0 || fn_set_fd == 0 || fn_accept == 0) { return 0; }
+
+    var ssl = __ak_ccall(fn_ssl_new, ctx, 0, 0, 0, 0, 0);
+    if (ssl == 0) { return 0; }
+    if (_net_sext32(__ak_ccall(fn_set_fd, ssl, client_fd, 0, 0, 0, 0)) != 1) {
+        __ak_ccall(fn_ssl_free, ssl, 0, 0, 0, 0, 0);
+        return 0;
+    }
+
+    var iters = 0;
+    while (iters < 256) {
+        var r = _net_sext32(__ak_ccall(fn_accept, ssl, 0, 0, 0, 0, 0));
+        if (r == 1) {
+            var conn = __ak_alloc(48);
+            __ak_mem_write64(conn, 0, ssl);
+            __ak_mem_write64(conn, 8, ctx);
+            __ak_mem_write64(conn, 16, client_fd);
+            __ak_mem_write64(conn, 24, 0);
+            __ak_mem_write64(conn, 32, h_ssl);
+            __ak_mem_write64(conn, 40, 0);
+            return conn;
+        }
+        if (_net_tls_wait_step(h_ssl, ssl, client_fd, r, timeout_ms) <= 0) {
+            break;
+        }
+        iters += 1;
+    }
+    __ak_ccall(fn_ssl_free, ssl, 0, 0, 0, 0, 0);
+    return 0;
+}
+
+/// Non-blocking TLS client connect over connected non-blocking fd with SNI + CA + SAN host verification.
+func net_tls_connect_nonblock(fd: int, hostname: str, ca_file: str, verify_peer: bool, timeout_ms: int): int {
+    if (fd < 0) { return 0; }
+    net_set_nonblock(fd, true);
+    var box = __ak_alloc(8);
+    var h_ssl = _net_open_ssl_libs(box);
+    var h_crypto = __ak_mem_read64(box, 0);
+    __ak_free(box);
+    if (h_ssl == 0) { return 0; }
+
+    var fn_method = _net_dlsym(h_ssl, "TLS_client_method");
+    var fn_ctx_new = _net_dlsym(h_ssl, "SSL_CTX_new");
+    var fn_ctx_ctrl = _net_dlsym(h_ssl, "SSL_CTX_ctrl");
+    var fn_ctx_free = _net_dlsym(h_ssl, "SSL_CTX_free");
+    var fn_load_ca = _net_dlsym(h_ssl, "SSL_CTX_load_verify_locations");
+    var fn_def_ca = _net_dlsym(h_ssl, "SSL_CTX_set_default_verify_paths");
+    var fn_set_verify = _net_dlsym(h_ssl, "SSL_CTX_set_verify");
+    var fn_ssl_new = _net_dlsym(h_ssl, "SSL_new");
+    var fn_ssl_free = _net_dlsym(h_ssl, "SSL_free");
+    var fn_set_fd = _net_dlsym(h_ssl, "SSL_set_fd");
+    var fn_ctrl = _net_dlsym(h_ssl, "SSL_ctrl");
+    var fn_set1_host = _net_dlsym(h_ssl, "SSL_set1_host");
+    var fn_connect = _net_dlsym(h_ssl, "SSL_connect");
+    if (fn_method == 0 || fn_ctx_new == 0 || fn_ssl_new == 0 || fn_set_fd == 0 || fn_connect == 0) {
+        _net_dlclose(h_ssl);
+        if (h_crypto != 0) { _net_dlclose(h_crypto); }
+        return 0;
+    }
+
+    var ctx = __ak_ccall(fn_ctx_new, __ak_ccall(fn_method, 0, 0, 0, 0, 0, 0), 0, 0, 0, 0, 0);
+    if (ctx == 0) {
+        _net_dlclose(h_ssl);
+        if (h_crypto != 0) { _net_dlclose(h_crypto); }
+        return 0;
+    }
+    if (fn_ctx_ctrl != 0) {
+        __ak_ccall(fn_ctx_ctrl, ctx, 123, 0x0303, 0, 0, 0);
+    }
+
+    if (verify_peer) {
+        if (__ak_str_byte_len(ca_file) > 0) {
+            if (_net_sext32(__ak_ccall(fn_load_ca, ctx, __ak_str_ptr(ca_file), 0, 0, 0, 0)) != 1) {
+                __ak_ccall(fn_ctx_free, ctx, 0, 0, 0, 0, 0);
+                _net_dlclose(h_ssl);
+                if (h_crypto != 0) { _net_dlclose(h_crypto); }
+                return 0;
+            }
+        } else {
+            __ak_ccall(fn_def_ca, ctx, 0, 0, 0, 0, 0);
+        }
+        __ak_ccall(fn_set_verify, ctx, 1, 0, 0, 0, 0);
+    } else {
+        __ak_ccall(fn_set_verify, ctx, 0, 0, 0, 0, 0);
+    }
+
+    var ssl = __ak_ccall(fn_ssl_new, ctx, 0, 0, 0, 0, 0);
+    if (ssl == 0) {
+        __ak_ccall(fn_ctx_free, ctx, 0, 0, 0, 0, 0);
+        _net_dlclose(h_ssl);
+        if (h_crypto != 0) { _net_dlclose(h_crypto); }
+        return 0;
+    }
+    __ak_ccall(fn_set_fd, ssl, fd, 0, 0, 0, 0);
+    if (__ak_str_byte_len(hostname) > 0) {
+        if (fn_ctrl != 0) {
+            __ak_ccall(fn_ctrl, ssl, 55, 0, __ak_str_ptr(hostname), 0, 0);
+        }
+        if (verify_peer && fn_set1_host != 0) {
+            if (_net_sext32(__ak_ccall(fn_set1_host, ssl, __ak_str_ptr(hostname), 0, 0, 0, 0)) != 1) {
+                __ak_ccall(fn_ssl_free, ssl, 0, 0, 0, 0, 0);
+                __ak_ccall(fn_ctx_free, ctx, 0, 0, 0, 0, 0);
+                _net_dlclose(h_ssl);
+                if (h_crypto != 0) { _net_dlclose(h_crypto); }
+                return 0;
+            }
+        }
+    }
+
+    var ok_hs = false;
+    var iters = 0;
+    while (iters < 256) {
+        var cr = _net_sext32(__ak_ccall(fn_connect, ssl, 0, 0, 0, 0, 0));
+        if (cr == 1) {
+            ok_hs = true;
+            break;
+        }
+        if (_net_tls_wait_step(h_ssl, ssl, fd, cr, timeout_ms) <= 0) {
+            break;
+        }
+        iters += 1;
+    }
+    if (!ok_hs) {
+        __ak_ccall(fn_ssl_free, ssl, 0, 0, 0, 0, 0);
+        __ak_ccall(fn_ctx_free, ctx, 0, 0, 0, 0, 0);
+        _net_dlclose(h_ssl);
+        if (h_crypto != 0) { _net_dlclose(h_crypto); }
+        return 0;
+    }
+
+    var conn = __ak_alloc(48);
+    __ak_mem_write64(conn, 0, ssl);
+    __ak_mem_write64(conn, 8, ctx);
+    __ak_mem_write64(conn, 16, fd);
+    __ak_mem_write64(conn, 24, 1);
+    __ak_mem_write64(conn, 32, h_ssl);
+    __ak_mem_write64(conn, 40, h_crypto);
+    return conn;
+}
+
+func net_tls_send_nonblock(tls: int, data: str, timeout_ms: int): int {
+    if (tls == 0) { return -1; }
+    var n = __ak_str_byte_len(data);
+    if (n <= 0) { return 0; }
+    var ssl = __ak_mem_read64(tls, 0);
+    var fd = __ak_mem_read64(tls, 16);
+    var h_ssl = __ak_mem_read64(tls, 32);
+    var fn_write = _net_dlsym(h_ssl, "SSL_write");
+    if (fn_write == 0) { return -1; }
+    var p = __ak_str_ptr(data);
+    var sent = 0;
+    var iters = 0;
+    while (sent < n && iters < 512) {
+        var w = _net_sext32(__ak_ccall(fn_write, ssl, p + sent, n - sent, 0, 0, 0));
+        if (w > 0) {
+            sent += w;
+        } else {
+            if (_net_tls_wait_step(h_ssl, ssl, fd, w, timeout_ms) <= 0) {
+                if (sent == 0) { return -1; }
+                break;
+            }
+        }
+        iters += 1;
+    }
+    return sent;
+}
+
+func net_tls_recv_nonblock(tls: int, max_bytes: int, timeout_ms: int): str {
+    if (tls == 0 || max_bytes <= 0) { return ""; }
+    var ssl = __ak_mem_read64(tls, 0);
+    var fd = __ak_mem_read64(tls, 16);
+    var h_ssl = __ak_mem_read64(tls, 32);
+    var fn_read = _net_dlsym(h_ssl, "SSL_read");
+    if (fn_read == 0) { return ""; }
+    var buf = __ak_alloc(max_bytes + 1);
+    var iters = 0;
+    while (iters < 256) {
+        var r = _net_sext32(__ak_ccall(fn_read, ssl, buf, max_bytes, 0, 0, 0));
+        if (r > 0) {
+            __ak_mem_write8(buf, r, 0);
+            return __ak_ptr_to_str(buf);
+        }
+        if (_net_tls_wait_step(h_ssl, ssl, fd, r, timeout_ms) <= 0) {
+            break;
+        }
+        iters += 1;
+    }
+    __ak_free(buf);
+    return "";
 }
 
 func net_tls_close(tls: int): void {

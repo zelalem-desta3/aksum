@@ -226,6 +226,7 @@ typedef struct {
     size_t extern_fn_count;
     int opt_level;
     bool opt_size;
+    int size_opt_level;
 } IRModule;
 
 IRModule *ir_lower(const ASTNode *program, const SemanticContext *ctx, DiagList *diags);

@@ -641,11 +641,38 @@ static void fold_constants_and_copies_in_fn(IRFunction *fn, bool algebraic_and_c
             /* Fold constant conditional branch */
             if (algebraic_and_copies && ins->opcode == IR_BR && ins->src1.kind == OP_IMM_I64) {
                 size_t taken = (ins->src1.as.imm_i64 != 0) ? ins->target_bb : ins->false_bb;
+                size_t untaken = (ins->src1.as.imm_i64 != 0) ? ins->false_bb : ins->target_bb;
                 ins->opcode = IR_JMP;
                 ins->src1.kind = OP_NONE;
                 ins->target_bb = taken;
                 ins->false_bb = 0;
                 cfg_changed = true;
+                if (fn->in_ssa && untaken < fn->block_count) {
+                    for (size_t pk = 0; pk < fn->blocks[untaken].inst_count && fn->blocks[untaken].insts[pk].opcode == IR_PHI; pk++) {
+                        IRInst *phi = &fn->blocks[untaken].insts[pk];
+                        bool removed = false;
+                        size_t pw = 0;
+                        for (size_t pi = 0; pi < phi->phi_count; pi++) {
+                            if (!removed && phi->phi_args[pi].pred_bb == b) {
+                                removed = true;
+                                free_operand_var(&phi->phi_args[pi].value);
+                            } else {
+                                phi->phi_args[pw++] = phi->phi_args[pi];
+                            }
+                        }
+                        phi->phi_count = pw;
+                        if (pw == 1) {
+                            IROperand v = phi->phi_args[0].value;
+                            phi->phi_args[0].value.kind = OP_NONE;
+                            free(phi->phi_args);
+                            phi->phi_args = NULL;
+                            phi->phi_count = 0;
+                            phi->opcode = IR_MOV;
+                            phi->src1 = v;
+                            phi->src2.kind = OP_NONE;
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -2620,11 +2647,38 @@ static void sccp_ssa_in_fn(IRFunction *fn) {
 
             if (ins->opcode == IR_BR && ins->src1.kind == OP_IMM_I64) {
                 size_t taken = (ins->src1.as.imm_i64 != 0) ? ins->target_bb : ins->false_bb;
+                size_t untaken = (ins->src1.as.imm_i64 != 0) ? ins->false_bb : ins->target_bb;
                 ins->opcode = IR_JMP;
                 ins->src1.kind = OP_NONE;
                 ins->target_bb = taken;
                 ins->false_bb = 0;
                 cfg_changed = true;
+                if (fn->in_ssa && untaken < fn->block_count) {
+                    for (size_t pk = 0; pk < fn->blocks[untaken].inst_count && fn->blocks[untaken].insts[pk].opcode == IR_PHI; pk++) {
+                        IRInst *phi = &fn->blocks[untaken].insts[pk];
+                        bool removed = false;
+                        size_t pw = 0;
+                        for (size_t pi = 0; pi < phi->phi_count; pi++) {
+                            if (!removed && phi->phi_args[pi].pred_bb == b) {
+                                removed = true;
+                                free_operand_var(&phi->phi_args[pi].value);
+                            } else {
+                                phi->phi_args[pw++] = phi->phi_args[pi];
+                            }
+                        }
+                        phi->phi_count = pw;
+                        if (pw == 1) {
+                            IROperand v = phi->phi_args[0].value;
+                            phi->phi_args[0].value.kind = OP_NONE;
+                            free(phi->phi_args);
+                            phi->phi_args = NULL;
+                            phi->phi_count = 0;
+                            phi->opcode = IR_MOV;
+                            phi->src1 = v;
+                            phi->src2.kind = OP_NONE;
+                        }
+                    }
+                }
             } else if (inst_writes_dest_op(ins) && ins->dest.kind == OP_TEMP &&
                        ins->opcode != IR_MOV && ins->dest.as.temp_id >= 0 && ins->dest.as.temp_id < tc) {
                 int dt = ins->dest.as.temp_id;
@@ -3139,7 +3193,7 @@ void ir_optimize_ssa(IRModule *mod, int opt_level, bool opt_size, bool keep_ssa)
     opt_verify_guard(mod, "ir_opt_prune");
 
     if (!any_ssa) {
-        size_t inline_thresh = opt_size ? 4 : (opt_level >= 3 ? 28 : 14);
+        size_t inline_thresh = opt_size ? (mod->size_opt_level >= 2 ? 0 : 4) : (opt_level >= 3 ? 28 : 14);
         inline_small_functions(mod, inline_thresh);
         opt_verify_guard(mod, "ir_opt_inline");
 

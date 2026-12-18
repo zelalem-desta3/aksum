@@ -260,3 +260,44 @@ pub unsafe func cpu_read_vendor(out_13: *mut u8) -> u32 {
     }
     return max_leaf;
 }
+
+pub unsafe func lapic_read(lapic_virt_base: u64, reg: u32) -> u32 {
+    if lapic_virt_base == 0 { return 0; }
+    return volatile_read32((lapic_virt_base + (reg as u64)) as *u8);
+}
+
+pub unsafe func lapic_write(lapic_virt_base: u64, reg: u32, val: u32) -> void {
+    if lapic_virt_base == 0 { return; }
+    volatile_write32((lapic_virt_base + (reg as u64)) as *u8, val);
+}
+
+pub unsafe func ioapic_read(ioapic_virt_base: u64, reg: u32) -> u32 {
+    if ioapic_virt_base == 0 { return 0; }
+    volatile_write32(ioapic_virt_base as *u8, reg);
+    return volatile_read32((ioapic_virt_base + 0x10) as *u8);
+}
+
+pub unsafe func ioapic_write(ioapic_virt_base: u64, reg: u32, val: u32) -> void {
+    if ioapic_virt_base == 0 { return; }
+    volatile_write32(ioapic_virt_base as *u8, reg);
+    volatile_write32((ioapic_virt_base + 0x10) as *u8, val);
+}
+
+pub func tss_set_ist(tss: *mut Tss64, ist_idx: u8, stack_top: u64) -> bool {
+    if tss == null || ist_idx == 0 || ist_idx > 7 { return false; }
+    unsafe {
+        if ist_idx == 1 { (*tss).ist1 = stack_top; }
+        else if ist_idx == 2 { (*tss).ist2 = stack_top; }
+        else if ist_idx == 3 { (*tss).ist3 = stack_top; }
+        else if ist_idx == 4 { (*tss).ist4 = stack_top; }
+        else if ist_idx == 5 { (*tss).ist5 = stack_top; }
+        else if ist_idx == 6 { (*tss).ist6 = stack_top; }
+        else if ist_idx == 7 { (*tss).ist7 = stack_top; }
+    }
+    return true;
+}
+
+pub unsafe func cpu_rdtsc() -> u64 {
+    return rdmsr(0x10);
+}
+

@@ -284,6 +284,16 @@ char *aksum_format_ast(const ASTNode *program) {
     StrBuf sb = {ak_calloc(1, 256), 0, 256};
     if (!program || program->kind != AST_PROGRAM) return sb.buf;
 
+    for (size_t i = 0; i < program->as.program.import_count; i++) {
+        sb_appendf(&sb, "import \"%s\";\n", program->as.program.imports[i]);
+    }
+    if (program->as.program.import_count > 0) sb_appendf(&sb, "\n");
+
+    for (size_t i = 0; i < program->as.program.stmt_count; i++) {
+        fmt_node(&sb, program->as.program.statements[i], 0);
+    }
+    if (program->as.program.stmt_count > 0) sb_appendf(&sb, "\n");
+
     for (size_t i = 0; i < program->as.program.struct_count; i++) {
         const ASTNode *st = program->as.program.structs[i];
         if (st->as.struct_decl.is_repr_c) sb_appendf(&sb, "@repr(C)\n");

@@ -2192,8 +2192,28 @@ static IROperand lower_expr(Lowerer *l, const ASTNode *n) {
                 }
                 if (opnd && opnd->kind == AST_INDEX_EXPR) {
                     const TypeDesc *obj_td = opnd->as.index_expr.object->inferred_type_desc;
+                    bool is_c_layout_arr = false;
+                    if (!raw_stack_mode(l) && td_is_fixed_array(obj_td) &&
+                        opnd->as.index_expr.object->kind == AST_MEMBER_EXPR) {
+                        const ASTNode *mbase = opnd->as.index_expr.object->as.member_expr.object;
+                        const TypeDesc *mtd = mbase ? mbase->inferred_type_desc : NULL;
+                        while (mtd && (mtd->kind == TYPE_REF || mtd->kind == TYPE_PTR)) {
+                            if (mtd->kind == TYPE_PTR && find_c_struct_for_td(l, mtd->inner) != NULL) {
+                                mtd = mtd->inner;
+                                break;
+                            }
+                            mtd = mtd->inner;
+                        }
+                        if (mtd && find_c_struct_for_td(l, mtd) != NULL) {
+                            is_c_layout_arr = true;
+                        } else {
+                            const char *msname = infer_struct_name(l, mbase);
+                            const ASTNode *mst = semantic_find_struct(l->ctx, msname);
+                            if (mst && semantic_struct_is_c_layout(mst)) is_c_layout_arr = true;
+                        }
+                    }
                     if (obj_td && (obj_td->kind == TYPE_PTR ||
-                                   (td_is_fixed_array(obj_td) && raw_stack_mode(l)))) {
+                                   (td_is_fixed_array(obj_td) && (raw_stack_mode(l) || is_c_layout_arr)))) {
                         IROperand base = lower_expr(l, opnd->as.index_expr.object);
                         IROperand idx = lower_expr(l, opnd->as.index_expr.index);
                         size_t esz = 1, eal = 1;

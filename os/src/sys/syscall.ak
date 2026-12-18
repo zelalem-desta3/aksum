@@ -1,23 +1,49 @@
 // AKSUM OS Syscall ABI, Canonical User-Pointer Validation, and IPC Channel
 
-pub const SYS_EXIT: u64     = 0;
-pub const SYS_READ: u64     = 1;
-pub const SYS_WRITE: u64    = 2;
-pub const SYS_OPEN: u64     = 3;
-pub const SYS_CLOSE: u64    = 4;
-pub const SYS_MMAP: u64     = 5;
-pub const SYS_SPAWN: u64    = 6;
-pub const SYS_YIELD: u64    = 7;
-pub const SYS_IPC_SEND: u64 = 8;
-pub const SYS_IPC_RECV: u64 = 9;
-pub const SYS_UNAME: u64    = 10;
+pub const SYS_EXIT: u64          = 0;
+pub const SYS_READ: u64          = 1;
+pub const SYS_WRITE: u64         = 2;
+pub const SYS_OPEN: u64          = 3;
+pub const SYS_CLOSE: u64         = 4;
+pub const SYS_MMAP: u64          = 5;
+pub const SYS_SPAWN: u64         = 6;
+pub const SYS_YIELD: u64         = 7;
+pub const SYS_IPC_SEND: u64      = 8;
+pub const SYS_IPC_RECV: u64      = 9;
+pub const SYS_UNAME: u64         = 10;
+pub const SYS_STAT: u64          = 11;
+pub const SYS_LSEEK: u64         = 12;
+pub const SYS_DUP2: u64          = 13;
+pub const SYS_PIPE: u64          = 14;
+pub const SYS_FORK: u64          = 15;
+pub const SYS_EXECVE: u64        = 16;
+pub const SYS_WAITPID: u64       = 17;
+pub const SYS_GETPID: u64        = 18;
+pub const SYS_KILL: u64          = 19;
+pub const SYS_MKDIR: u64         = 20;
+pub const SYS_UNLINK: u64        = 21;
+pub const SYS_READDIR: u64       = 22;
+pub const SYS_MUNMAP: u64        = 23;
+pub const SYS_MPROTECT: u64      = 24;
+pub const SYS_SOCKET: u64        = 25;
+pub const SYS_CONNECT: u64       = 26;
+pub const SYS_SEND: u64          = 27;
+pub const SYS_RECV: u64          = 28;
+pub const SYS_CLOCK_GETTIME: u64 = 29;
+pub const SYS_SVCCTL: u64        = 30;
+pub const SYS_PKGCTL: u64        = 31;
+pub const SYS_DEVINFO: u64       = 32;
+pub const SYS_SEC_AUDIT: u64     = 33;
 
 pub const USER_ADDR_MAX: u64 = 0x00007FFFFFFFFFFF;
 
-pub const SYSCALL_ERR_INVAL: i64  = -22;
-pub const SYSCALL_ERR_FAULT: i64  = -14;
-pub const SYSCALL_ERR_NOSYS: i64  = -38;
+pub const SYSCALL_ERR_PERM: i64   = -1;
+pub const SYSCALL_ERR_NOENT: i64  = -2;
 pub const SYSCALL_ERR_AGAIN: i64  = -11;
+pub const SYSCALL_ERR_NOMEM: i64  = -12;
+pub const SYSCALL_ERR_FAULT: i64  = -14;
+pub const SYSCALL_ERR_INVAL: i64  = -22;
+pub const SYSCALL_ERR_NOSYS: i64  = -38;
 
 pub func validate_user_ptr(addr: u64, len: u64) -> bool {
     if addr == 0 || len == 0 { return false; }

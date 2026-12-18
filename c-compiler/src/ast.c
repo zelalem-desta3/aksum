@@ -79,6 +79,7 @@ TypeDesc *typedesc_clone(const TypeDesc *t) {
     c->kind = t->kind;
     c->name = t->name ? ak_strdup(t->name) : NULL;
     c->array_len = t->array_len;
+    c->is_fixed_size = t->is_fixed_size;
     c->is_mut = t->is_mut;
     c->lifetime = t->lifetime ? ak_strdup(t->lifetime) : NULL;
     c->lifetime_arg_count = t->lifetime_arg_count;

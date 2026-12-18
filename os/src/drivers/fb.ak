@@ -126,12 +126,14 @@ pub func glyph_5x7(ch: u8) -> u64 {
     if c == 71 { return (0x3E << 0) | (0x41 << 7) | (0x49 << 14) | (0x49 << 21) | (0x7A << 28); } // G
     if c == 72 { return (0x7F << 0) | (0x08 << 7) | (0x08 << 14) | (0x08 << 21) | (0x7F << 28); } // H
     if c == 73 { return (0x00 << 0) | (0x41 << 7) | (0x7F << 14) | (0x41 << 21) | (0x00 << 28); } // I
+    if c == 74 { return (0x20 << 0) | (0x40 << 7) | (0x41 << 14) | (0x3F << 21) | (0x01 << 28); } // J
     if c == 75 { return (0x7F << 0) | (0x08 << 7) | (0x14 << 14) | (0x22 << 21) | (0x41 << 28); } // K
     if c == 76 { return (0x7F << 0) | (0x40 << 7) | (0x40 << 14) | (0x40 << 21) | (0x40 << 28); } // L
     if c == 77 { return (0x7F << 0) | (0x02 << 7) | (0x0C << 14) | (0x02 << 21) | (0x7F << 28); } // M
     if c == 78 { return (0x7F << 0) | (0x04 << 7) | (0x08 << 14) | (0x10 << 21) | (0x7F << 28); } // N
     if c == 79 { return (0x3E << 0) | (0x41 << 7) | (0x41 << 14) | (0x41 << 21) | (0x3E << 28); } // O
     if c == 80 { return (0x7F << 0) | (0x09 << 7) | (0x09 << 14) | (0x09 << 21) | (0x06 << 28); } // P
+    if c == 81 { return (0x3E << 0) | (0x41 << 7) | (0x51 << 14) | (0x21 << 21) | (0x5E << 28); } // Q
     if c == 82 { return (0x7F << 0) | (0x09 << 7) | (0x19 << 14) | (0x29 << 21) | (0x46 << 28); } // R
     if c == 83 { return (0x46 << 0) | (0x49 << 7) | (0x49 << 14) | (0x49 << 21) | (0x31 << 28); } // S
     if c == 84 { return (0x01 << 0) | (0x01 << 7) | (0x7F << 14) | (0x01 << 21) | (0x01 << 28); } // T
@@ -141,6 +143,13 @@ pub func glyph_5x7(ch: u8) -> u64 {
     if c == 88 { return (0x63 << 0) | (0x14 << 7) | (0x08 << 14) | (0x14 << 21) | (0x63 << 28); } // X
     if c == 89 { return (0x07 << 0) | (0x08 << 7) | (0x70 << 14) | (0x08 << 21) | (0x07 << 28); } // Y
     if c == 90 { return (0x61 << 0) | (0x51 << 7) | (0x49 << 14) | (0x45 << 21) | (0x43 << 28); } // Z
+    // Punctuation
+    if ch == 33 { return (0x5F << 14); } // !
+    if ch == 43 { return (0x08 << 0) | (0x08 << 7) | (0x3E << 14) | (0x08 << 21) | (0x08 << 28); } // +
+    if ch == 61 { return (0x14 << 7) | (0x14 << 14) | (0x14 << 21); } // =
+    if ch == 95 { return (0x40 << 0) | (0x40 << 7) | (0x40 << 14) | (0x40 << 21) | (0x40 << 28); } // _
+    if ch == 91 { return (0x7F << 7) | (0x41 << 14); } // [
+    if ch == 93 { return (0x41 << 7) | (0x7F << 14); } // ]
     // Fallback box glyph
     return (0x7F << 0) | (0x41 << 7) | (0x41 << 14) | (0x41 << 21) | (0x7F << 28);
 }
@@ -209,3 +218,134 @@ pub func fb_console_write(fb: *mut Framebuffer, s: str) -> void {
         }
     }
 }
+
+// UTF-8 decoder: returns codepoint and advances *bytes_read (1..4)
+pub func utf8_next_cp(p: *u8, bytes_read: *mut u64) -> u32 {
+    if p == null {
+        if bytes_read != null { unsafe { *bytes_read = 0; } }
+        return 0;
+    }
+    unsafe {
+        let b0 = volatile_read8(p) as u32;
+        if b0 == 0 {
+            if bytes_read != null { *bytes_read = 0; }
+            return 0;
+        }
+        if b0 < 0x80 {
+            if bytes_read != null { *bytes_read = 1; }
+            return b0;
+        }
+        if (b0 & 0xE0) == 0xC0 {
+            let b1 = volatile_read8((p as u64 + 1) as *u8) as u32;
+            if bytes_read != null { *bytes_read = 2; }
+            return ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+        }
+        if (b0 & 0xF0) == 0xE0 {
+            let b1 = volatile_read8((p as u64 + 1) as *u8) as u32;
+            let b2 = volatile_read8((p as u64 + 2) as *u8) as u32;
+            if bytes_read != null { *bytes_read = 3; }
+            return ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+        }
+        let b1 = volatile_read8((p as u64 + 1) as *u8) as u32;
+        let b2 = volatile_read8((p as u64 + 2) as *u8) as u32;
+        let b3 = volatile_read8((p as u64 + 3) as *u8) as u32;
+        if bytes_read != null { *bytes_read = 4; }
+        return ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+    }
+}
+
+// 8x8 Ethiopic Ge'ez Fidel bitmap glyph (row-packed u64: row r in bits [r*8 .. r*8+7])
+// Covers core Ge'ez syllable families (U+1200..U+137F) + vowel-order diacritic strokes
+pub func ethiopic_glyph_8x8(cp: u32) -> u64 {
+    if cp < 0x1200 || cp > 0x137F { return 0; }
+    if cp == 0x1362 { // Ethiopic Full Stop '።' (4 dots)
+        return (0x24 as u64) << 16 | (0x24 as u64) << 40;
+    }
+    if cp == 0x1363 { // Ethiopic Comma '፣'
+        return (0x24 as u64) << 16 | (0x24 as u64) << 32 | (0x08 as u64) << 40;
+    }
+    let rel = cp - 0x1200;
+    let fam = rel / 8;
+    let order = rel % 8; // 0=Ge'ez, 1=Ka'ib, 2=Salis, 3=Rabi, 4=Hamis, 5=Sadis, 6=Sabi
+    // Base family shapes (8x8) for key Ge'ez families (ሀ, ለ, ሐ, መ, ሠ, ረ, ሰ, ቀ, በ, ተ, ኀ, ነ, አ, ከ, ወ, ዘ, የ, ደ, ገ, ጠ, ጸ, ፈ, ፐ)
+    var base: u64 = 0x7E4242424242427E;
+    if fam == 0 { base = 0x004242427E424242; }       // ሀ (Ha)
+    else if fam == 1 { base = 0x007E424242424222; }  // ለ (La)
+    else if fam == 2 { base = 0x005A5A5A7E181818; }  // ሐ (Hha)
+    else if fam == 3 { base = 0x0042427E5A5A4242; }  // መ (Ma)
+    else if fam == 4 { base = 0x007E427E42424242; }  // ሠ (Sza)
+    else if fam == 5 { base = 0x000202027E404040; }  // ረ (Ra)
+    else if fam == 6 { base = 0x0042427E4242427E; }  // ሰ (Sa)
+    else if fam == 10 { base = 0x003C427E42423C00; } // ቀ (Qa)
+    else if fam == 12 { base = 0x0042424242427E00; } // በ (Ba)
+    else if fam == 14 { base = 0x0010107C10101000; } // ተ (Ta)
+    else if fam == 18 { base = 0x004262524A464200; } // ነ (Na)
+    else if fam == 20 { base = 0x0042427E18181800; } // አ (Glottal A)
+    else if fam == 22 { base = 0x0042447844424200; } // ከ (Ka)
+    else if fam == 26 { base = 0x003C42425A423C00; } // ወ (Wa)
+    else if fam == 32 { base = 0x0042241818244200; } // የ (Ya)
+    else if fam == 34 { base = 0x004242427E3C0000; } // ደ (Da)
+    else if fam == 38 { base = 0x007E020202423C00; } // ገ (Ga)
+    else if fam == 48 { base = 0x003C427E42424200; } // ፈ (Fa)
+    else {
+        // Deterministic unique 8x8 silhouette for remaining families
+        base = ((0x3C | ((fam & 3) as u64)) << 8) | (0x42 << 16) | (0x7E << 24) | (0x42 << 32) | ((0x42 | ((fam & 4) as u64)) << 40);
+    }
+    // Apply Ge'ez vowel-order diacritic marker (orders 1..6)
+    if order == 1 { base = base | ((0x0C as u64) << 24); }
+    else if order == 2 { base = base | ((0x0C as u64) << 48); }
+    else if order == 3 { base = base | ((0x04 as u64) << 56); }
+    else if order == 4 { base = base | ((0x18 as u64) << 56); }
+    else if order == 5 { base = base | ((0x30 as u64) << 8); }
+    else if order == 6 { base = base | ((0x06 as u64) << 8); }
+    return base;
+}
+
+pub func fb_draw_utf8_text(fb: *Framebuffer, start_x: u32, start_y: u32, text: *u8, fg: u32, bg: u32, scale: u32) -> u32 {
+    if fb == null || text == null { return 0; }
+    var sc: u32 = scale;
+    if sc == 0 { sc = 1; }
+    var cx = start_x;
+    var cy = start_y;
+    var pos: u64 = 0;
+    var count: u32 = 0;
+    unsafe {
+        while true {
+            var adv: u64 = 0;
+            let cp = utf8_next_cp((text as u64 + pos) as *u8, &raw mut adv);
+            if cp == 0 || adv == 0 { break; }
+            pos += adv;
+            if cp == 10 {
+                cx = start_x;
+                cy += 9 * sc;
+                continue;
+            }
+            if cp < 128 {
+                fb_draw_char(fb, cx, cy, cp as u8, fg, bg, sc);
+                cx += 6 * sc;
+            } else if cp >= 0x1200 && cp <= 0x137F {
+                let g = ethiopic_glyph_8x8(cp);
+                var row: u32 = 0;
+                while row < 8 {
+                    let rbits = ((g >> ((row * 8) as u64)) & 0xFF) as u32;
+                    var col: u32 = 0;
+                    while col < 8 {
+                        let on = ((rbits >> (7 - col)) & 1) != 0;
+                        var c = bg;
+                        if on { c = fg; }
+                        fb_fill_rect(fb, cx + col * sc, cy + row * sc, sc, sc, c);
+                        col += 1;
+                    }
+                    row += 1;
+                }
+                cx += 9 * sc;
+            } else {
+                fb_draw_char(fb, cx, cy, 63, fg, bg, sc);
+                cx += 6 * sc;
+            }
+            count += 1;
+        }
+    }
+    return count;
+}
+

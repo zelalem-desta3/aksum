@@ -6,7 +6,24 @@ US_DIR="${ROOT_DIR}/os/userspace"
 OUT_DIR="${US_DIR}/build"
 mkdir -p "${OUT_DIR}"
 
-APPS=(hello_ring3 sysmon files editor calc netdiag ps_cmd sh_selfhost_probe)
+APPS=(
+    hello_ring3
+    sysmon
+    files
+    editor
+    calc
+    netdiag
+    ps_cmd
+    sh_selfhost_probe
+    terminal
+    pkgmgr
+    svcctl
+    studio
+    settings
+    sysinfo
+    secmon
+)
+
 for app in "${APPS[@]}"; do
     "${AKSUM}" build "${US_DIR}/${app}.ak" "${US_DIR}/crt0.s" \
         --target x86_64-none-elf --freestanding --no-stdlib \

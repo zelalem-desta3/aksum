@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "runtime.h"
 #include <inttypes.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,11 +19,100 @@ typedef struct AksumAllocHeader {
 } AksumAllocHeader;
 
 static AksumAllocHeader *g_alloc_head = NULL;
+static void **g_freed_set = NULL;
+static size_t g_freed_cap = 0;
+static size_t g_freed_count = 0;
 static int64_t g_live_bytes = 0;
 static int64_t g_peak_bytes = 0;
 static int64_t g_alloc_count = 0;
 static int64_t g_free_count = 0;
 static volatile int g_alloc_lock = 0;
+
+static inline size_t ptr_hash(const void *p) {
+    uintptr_t x = (uintptr_t)p;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (size_t)x;
+}
+
+static bool freed_set_contains_locked(const void *p) {
+    if (!g_freed_set || g_freed_cap == 0 || !p) return false;
+    size_t mask = g_freed_cap - 1;
+    size_t idx = ptr_hash(p) & mask;
+    for (size_t step = 0; step < g_freed_cap; step++) {
+        void *cur = g_freed_set[(idx + step) & mask];
+        if (!cur) return false;
+        if (cur == p) return true;
+    }
+    return false;
+}
+
+static void freed_set_insert_locked(void *p) {
+    if (!p) return;
+    if (g_freed_cap == 0 || (g_freed_count + 1) * 2 >= g_freed_cap) {
+        size_t new_cap = g_freed_cap == 0 ? 128 : g_freed_cap * 2;
+        void **nt = (void **)calloc(new_cap, sizeof(void *));
+        if (!nt) return;
+        size_t nmask = new_cap - 1;
+        for (size_t i = 0; i < g_freed_cap; i++) {
+            void *k = g_freed_set[i];
+            if (k && k != (void *)(uintptr_t)1) {
+                size_t j = ptr_hash(k) & nmask;
+                while (nt[j]) j = (j + 1) & nmask;
+                nt[j] = k;
+            }
+        }
+        free(g_freed_set);
+        g_freed_set = nt;
+        g_freed_cap = new_cap;
+        /* Recompute count without tombstones */
+        size_t rc = 0;
+        for (size_t i = 0; i < new_cap; i++) {
+            if (nt[i]) rc++;
+        }
+        g_freed_count = rc;
+    }
+    size_t mask = g_freed_cap - 1;
+    size_t idx = ptr_hash(p) & mask;
+    size_t first_tomb = SIZE_MAX;
+    for (size_t step = 0; step < g_freed_cap; step++) {
+        size_t pos = (idx + step) & mask;
+        void *cur = g_freed_set[pos];
+        if (cur == p) return;
+        if (cur == (void *)(uintptr_t)1 && first_tomb == SIZE_MAX) {
+            first_tomb = pos;
+        } else if (!cur) {
+            size_t dst = first_tomb != SIZE_MAX ? first_tomb : pos;
+            g_freed_set[dst] = p;
+            g_freed_count++;
+            return;
+        }
+    }
+}
+
+static void freed_set_remove_locked(const void *p) {
+    if (!g_freed_set || g_freed_cap == 0 || !p) return;
+    size_t mask = g_freed_cap - 1;
+    size_t idx = ptr_hash(p) & mask;
+    for (size_t step = 0; step < g_freed_cap; step++) {
+        size_t pos = (idx + step) & mask;
+        void *cur = g_freed_set[pos];
+        if (!cur) return;
+        if (cur == p) {
+            g_freed_set[pos] = (void *)(uintptr_t)1;
+            return;
+        }
+    }
+}
+
+static bool live_list_contains_locked(const void *p) {
+    if (!p) return false;
+    for (AksumAllocHeader *cur = g_alloc_head; cur != NULL; cur = cur->next) {
+        if ((const void *)(cur + 1) == p) return true;
+    }
+    return false;
+}
 
 static void rt_alloc_lock(void) {
     while (__atomic_exchange_n(&g_alloc_lock, 1, __ATOMIC_ACQUIRE) != 0) {}
@@ -71,6 +161,10 @@ void aksum_rt_shutdown(void) {
         cur = next;
     }
     g_alloc_head = NULL;
+    free(g_freed_set);
+    g_freed_set = NULL;
+    g_freed_cap = 0;
+    g_freed_count = 0;
     g_live_bytes = 0;
     rt_alloc_unlock();
 }
@@ -93,7 +187,9 @@ void *aksum_alloc(size_t size) {
     hdr->size = actual;
     hdr->magic = AK_ALLOC_MAGIC;
     hdr->prev = NULL;
+    void *user_ptr = (void *)(hdr + 1);
     rt_alloc_lock();
+    freed_set_remove_locked(user_ptr);
     hdr->next = g_alloc_head;
     if (g_alloc_head) {
         g_alloc_head->prev = hdr;
@@ -105,20 +201,24 @@ void *aksum_alloc(size_t size) {
         g_peak_bytes = g_live_bytes;
     }
     rt_alloc_unlock();
-    return (void *)(hdr + 1);
+    return user_ptr;
 }
 
 void aksum_free(void *ptr) {
     if (!ptr) return;
-    AksumAllocHeader *hdr = ((AksumAllocHeader *)ptr) - 1;
     rt_alloc_lock();
-    if (hdr->magic == AK_FREED_MAGIC) {
+    if (freed_set_contains_locked(ptr)) {
         rt_alloc_unlock();
         fprintf(stderr, "aksum runtime error: double free detected at %p\n", ptr);
         aksum_rt_print_backtrace();
         aksum_rt_shutdown();
         exit(1);
     }
+    if (!live_list_contains_locked(ptr)) {
+        rt_alloc_unlock();
+        return;
+    }
+    AksumAllocHeader *hdr = ((AksumAllocHeader *)ptr) - 1;
     if (hdr->magic != AK_ALLOC_MAGIC) {
         rt_alloc_unlock();
         return;
@@ -130,8 +230,22 @@ void aksum_free(void *ptr) {
     g_live_bytes -= (int64_t)hdr->size;
     if (g_live_bytes < 0) g_live_bytes = 0;
     hdr->magic = AK_FREED_MAGIC;
+    freed_set_insert_locked(ptr);
     rt_alloc_unlock();
     free(hdr);
+}
+
+static void check_not_uaf(const void *ptr, const char *kind) {
+    if (!ptr) return;
+    rt_alloc_lock();
+    bool is_freed = freed_set_contains_locked(ptr);
+    rt_alloc_unlock();
+    if (is_freed) {
+        fprintf(stderr, "aksum runtime error: use after free detected on %s at %p\n", kind, ptr);
+        aksum_rt_print_backtrace();
+        aksum_rt_shutdown();
+        exit(1);
+    }
 }
 
 int64_t aksum_rt_mem_live_bytes(void) {
@@ -359,6 +473,7 @@ AksumArray *aksum_rt_array_new(int64_t initial_cap, int64_t elem_kind) {
 }
 
 void aksum_rt_array_push(AksumArray *arr, int64_t val) {
+    check_not_uaf(arr, "array");
     if (!arr) rt_panic("የድርድር ስህተት: null array");
     if (arr->len >= arr->cap) {
         if (arr->cap > (int64_t)(SIZE_MAX / (2u * sizeof(int64_t)))) {
@@ -377,6 +492,7 @@ void aksum_rt_array_push(AksumArray *arr, int64_t val) {
 }
 
 int64_t aksum_rt_array_get(const AksumArray *arr, int64_t idx, int64_t line, int64_t col) {
+    check_not_uaf(arr, "array");
     if (!arr || idx < 0 || idx >= arr->len) {
         fprintf(stderr, "[%" PRId64 ":%" PRId64 "] የድርድር ወሰን ስህተት: index %" PRId64 " out of bounds (length %" PRId64 ")\n",
                 line, col, idx, arr ? arr->len : 0);
@@ -387,6 +503,7 @@ int64_t aksum_rt_array_get(const AksumArray *arr, int64_t idx, int64_t line, int
 }
 
 void aksum_rt_array_set(AksumArray *arr, int64_t idx, int64_t val, int64_t line, int64_t col) {
+    check_not_uaf(arr, "array");
     if (!arr || idx < 0 || idx >= arr->len) {
         fprintf(stderr, "[%" PRId64 ":%" PRId64 "] የድርድር ወሰን ስህተት: index %" PRId64 " out of bounds (length %" PRId64 ")\n",
                 line, col, idx, arr ? arr->len : 0);
@@ -397,6 +514,7 @@ void aksum_rt_array_set(AksumArray *arr, int64_t idx, int64_t val, int64_t line,
 }
 
 int64_t aksum_rt_array_len(const AksumArray *arr) {
+    check_not_uaf(arr, "array");
     return arr ? arr->len : 0;
 }
 
@@ -412,6 +530,7 @@ AksumStruct *aksum_rt_struct_new(int64_t field_count) {
 }
 
 int64_t aksum_rt_struct_get(const AksumStruct *st, int64_t field_idx) {
+    check_not_uaf(st, "struct");
     if (!st || field_idx < 0 || field_idx >= st->field_count) {
         rt_panic("የመዋቅር መስክ ወሰን ስህተት (Struct field out of bounds)");
     }
@@ -419,6 +538,7 @@ int64_t aksum_rt_struct_get(const AksumStruct *st, int64_t field_idx) {
 }
 
 void aksum_rt_struct_set(AksumStruct *st, int64_t field_idx, int64_t val) {
+    check_not_uaf(st, "struct");
     if (!st || field_idx < 0 || field_idx >= st->field_count) {
         rt_panic("የመዋቅር መስክ ወሰን ስህተት (Struct field out of bounds)");
     }

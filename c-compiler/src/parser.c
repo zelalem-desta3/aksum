@@ -161,6 +161,7 @@ static TypeDesc *parse_type_desc(Parser *p) {
                 if (match_tok(p, TOKEN_INTEGER)) {
                     int64_t n = previous(p)->int_value;
                     td->array_len = n > 0 ? (size_t)n : 0;
+                    td->is_fixed_size = true;
                 } else {
                     const Token *t = peek(p);
                     diag_add(p->diags, DIAG_ERROR, STAGE_PARSER, t->line, t->column,
