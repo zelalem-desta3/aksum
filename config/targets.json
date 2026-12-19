@@ -1,0 +1,54 @@
+{
+  "version": "3.0.1",
+  "targets": [
+    {
+      "triple": "x86_64-linux-gnu",
+      "aliases": ["x86_64-linux"],
+      "tier": "verified",
+      "runtime": "static-builtin-syscall (dynamic libc/libm/openssl/freetype only when std/net TLS, std/gui, or extern C FFI is used)",
+      "notes": "Self-contained native Linux x86-64 ELF64 compiler, assembler, and linker."
+    },
+    {
+      "triple": "x86_64-none-elf",
+      "aliases": ["freestanding"],
+      "tier": "verified",
+      "runtime": "freestanding (no OS runtime, linker script & _start support)",
+      "notes": "Bare-metal kernel & ISO9660 Limine image generation."
+    },
+    {
+      "triple": "wasm32-wasi",
+      "aliases": ["wasi"],
+      "tier": "verified",
+      "runtime": "external WASI preview1 host runtime (wasmtime, wasmer, or Node.js node:wasi)",
+      "notes": "Emits portable .wasm binaries; execution requires host WASI runtime."
+    },
+    {
+      "triple": "wasm32",
+      "aliases": ["wasm"],
+      "tier": "verified",
+      "runtime": "browser or JS WebAssembly host module",
+      "notes": "Zero-import standalone WebAssembly module emitter."
+    },
+    {
+      "triple": "aarch64-linux-gnu",
+      "aliases": ["aarch64-linux"],
+      "tier": "cross-emit-only",
+      "runtime": "ARM64 Linux host or qemu-aarch64-static",
+      "notes": "Emits valid AArch64 ET_EXEC and ET_REL ELF64; execution is not verified on x86_64 hosts without ARM64 hardware or QEMU."
+    },
+    {
+      "triple": "x86_64-pc-windows-gnu",
+      "aliases": ["windows-x64"],
+      "tier": "ci-installer-only",
+      "runtime": "Windows MinGW/MSVC CRT",
+      "notes": "Inno Setup installer and PowerShell tooling live in packaging/windows/ and run on windows-latest CI; full Win64 PE codegen is not enabled inside Linux x86-64 builds."
+    },
+    {
+      "triple": "aarch64-apple-darwin",
+      "aliases": ["macos-arm64", "x86_64-apple-darwin"],
+      "tier": "packaging-only",
+      "runtime": "macOS system dyld",
+      "notes": "macOS .pkg/.dmg packaging scripts and signing docs live in packaging/macos/ for macos-latest CI; Mach-O codegen is not implemented on Linux hosts."
+    }
+  ]
+}

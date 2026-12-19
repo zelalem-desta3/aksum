@@ -1,0 +1,17 @@
+import "std/io";
+import "std/gui";
+
+func render_banner(): str {
+    var c = gui_canvas_new(40, 7);
+    gui_draw_box(c, 0, 0, 40, 7, "AKSUM GUI App");
+    gui_draw_text(c, 2, 2, "Status: Ready");
+    gui_draw_progress(c, 2, 4, 36, 100);
+    var s = gui_render_str(c);
+    gui_canvas_free(c);
+    return s;
+}
+
+func main(): int {
+    io_print(render_banner());
+    return 0;
+}

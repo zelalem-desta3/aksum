@@ -1,0 +1,8 @@
+import "std/test";
+import "../src/lib.ኣክ";
+
+func main(): int {
+    test_suite_begin("lib_unit");
+    test_eq_i("lib_add", lib_add(20, 22), 42);
+    return 0;
+}

@@ -1,0 +1,14 @@
+import "std/test";
+import "std/gui";
+import "std/str";
+
+func main(): int {
+    test_suite_begin("gui_unit");
+    var c = gui_canvas_new(32, 6);
+    gui_draw_box(c, 0, 0, 32, 6, "Panel");
+    gui_draw_text(c, 2, 2, "Hello");
+    var out = gui_render_str(c);
+    gui_canvas_free(c);
+    test_check("canvas_contains_text", str_contains(out, "Hello"));
+    return 0;
+}

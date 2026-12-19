@@ -1,5 +1,7 @@
 CC ?= gcc
 AR ?= ar
+UNAME_S := $(shell uname -s)
+AR_FLAGS := $(if $(filter Darwin,$(UNAME_S)),rcs,rcsD)
 CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -Iinclude -ffile-prefix-map=$(CURDIR)/..=.
 SAN_FLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude -ffile-prefix-map=$(CURDIR)/..=.
 LDFLAGS := -ldl
@@ -42,7 +44,8 @@ LIB_SRCS := \
 	src/debugger.c \
 	src/dap.c \
 	src/lsp.c \
-	src/os_cmd.c
+	src/os_cmd.c \
+	src/dist_pkg.c
 
 LIB_OBJS := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(LIB_SRCS))
 SAN_LIB_OBJS := $(patsubst src/%.c,$(SAN_OBJ_DIR)/%.o,$(LIB_SRCS))
@@ -77,7 +80,7 @@ $(SAN_RT_OBJ): $(RT_SRC) include/runtime.h | $(SAN_OBJ_DIR)
 	$(CC) $(SAN_FLAGS) -c $(RT_SRC) -o $(SAN_RT_OBJ)
 
 $(RT_LIB): $(RT_OBJ) | $(BUILD_DIR)
-	$(AR) rcsD $@ $^
+	$(AR) $(AR_FLAGS) $@ $^
 
 $(CLI_BIN): $(LIB_OBJS) $(OBJ_DIR)/main.o $(RT_LIB)
 	$(CC) $(CFLAGS) $(LIB_OBJS) $(OBJ_DIR)/main.o -o $@ $(LDFLAGS)

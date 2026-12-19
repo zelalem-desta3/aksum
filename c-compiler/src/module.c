@@ -89,15 +89,28 @@ bool module_find_std_dir(const ModuleSearchConfig *cfg, char *out, size_t out_sz
             return true;
         }
     }
+    const char *env_home = getenv("AKSUM_HOME");
+    if (env_home && env_home[0] != '\0') {
+        const char *hrels[] = {"std", "lib/std"};
+        for (size_t i = 0; i < 2; i++) {
+            char cand[4200];
+            snprintf(cand, sizeof(cand), "%s/%s", env_home, hrels[i]);
+            struct stat st;
+            if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+                canonicalize_path(cand, out, out_sz);
+                return true;
+            }
+        }
+    }
     char exe_buf[4096];
     ssize_t rl = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
     if (rl > 0) {
         exe_buf[rl] = '\0';
         char *dcopy = ak_strdup(exe_buf);
         char *dir = dirname(dcopy);
-        const char *rels[] = {"../lib/std", "../../lib/std", "lib/std"};
-        for (size_t i = 0; i < 3; i++) {
-            char cand[4096];
+        const char *rels[] = {"../std", "../lib/std", "../lib/aksum/std", "../../lib/std", "lib/std", "std"};
+        for (size_t i = 0; i < sizeof(rels) / sizeof(rels[0]); i++) {
+            char cand[4200];
             snprintf(cand, sizeof(cand), "%s/%s", dir, rels[i]);
             struct stat st;
             if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
@@ -108,8 +121,16 @@ bool module_find_std_dir(const ModuleSearchConfig *cfg, char *out, size_t out_sz
         }
         free(dcopy);
     }
-    const char *fallbacks[] = {"lib/std", "./lib/std", "../lib/std", "/usr/local/lib/aksum/std"};
-    for (size_t i = 0; i < 4; i++) {
+    const char *fallbacks[] = {
+        "lib/std",
+        "./lib/std",
+        "../lib/std",
+        "/usr/lib/aksum/std",
+        "/usr/local/lib/aksum/std",
+        "/usr/local/lib/std",
+        "/opt/aksum/std"
+    };
+    for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
         struct stat st;
         if (stat(fallbacks[i], &st) == 0 && S_ISDIR(st.st_mode)) {
             canonicalize_path(fallbacks[i], out, out_sz);

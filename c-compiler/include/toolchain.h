@@ -5,6 +5,7 @@
 #include <stdbool.h>
 
 bool toolchain_find_exe(const char *name, char *out_buf, size_t out_sz);
+bool toolchain_get_self_exe(const char *argv0, char *out_buf, size_t out_sz);
 bool toolchain_find_runtime_lib(const char *argv0, char *out_buf, size_t out_sz);
 
 bool toolchain_assemble_and_link(const char *asm_path,

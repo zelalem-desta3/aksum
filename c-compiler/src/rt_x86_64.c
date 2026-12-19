@@ -179,6 +179,7 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
 
     rt->lbl_memcpy = x64_new_label(b);
     uint32_t lbl_panic_oom = x64_new_label(b);
+    uint32_t lbl_evict_freed = x64_new_label(b);
 
     /* Static read-only strings */
     uint32_t ro_true = rodata_add_cstr(ro, "true");
@@ -443,6 +444,7 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_mov_mem_store(b, X64_RCX, 0, X64_RAX);
         x64_add_ri32(b, X64_RAX, 32);
         x64_mov_rbp_store(b, -24, X64_RAX);
+        x64_call_lbl(b, lbl_evict_freed);
 
         /* Update memory stats for large alloc */
         x64_lea_data(b, X64_RCX, BSS_ALLOC_COUNT);
@@ -523,6 +525,7 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         /* Zero-initialize allocated bytes and update memory stats */
         x64_bind_label(b, l_zero_ret);
         x64_mov_rbp_store(b, -24, X64_RAX);
+        x64_call_lbl(b, lbl_evict_freed);
         x64_mov_rbp_load(b, X64_RCX, -8);
         x64_xor_rr32(b, X64_RDX, X64_RDX);
         uint32_t l_zloop = x64_new_label(b);
@@ -565,6 +568,40 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_jmp_lbl(b, lbl_panic_oom);
     }
 
+    /* Internal helper: evict RAX from BSS_FREED_RING (replace with tombstone 1). Preserves RAX. */
+    {
+        x64_bind_label(b, lbl_evict_freed);
+        x64_mov_rr(b, X64_R9, X64_RAX);
+        x64_mov_imm32(b, X64_RCX, 4);
+        x64_shr_cl(b, X64_R9);
+        x64_lea_data(b, X64_R10, BSS_FREED_RING);
+        x64_xor_rr32(b, X64_R11, X64_R11);
+        uint32_t l_eloop = x64_new_label(b);
+        uint32_t l_edone = x64_new_label(b);
+        uint32_t l_enext = x64_new_label(b);
+        x64_bind_label(b, l_eloop);
+        x64_cmp_ri32(b, X64_R11, 8);
+        x64_jcc_lbl(b, X64_CC_GE, l_edone);
+        x64_mov_rr(b, X64_RDX, X64_R9);
+        x64_add_rr(b, X64_RDX, X64_R11);
+        x64_and_ri32(b, X64_RDX, (int32_t)(BSS_FREED_SLOTS - 1));
+        x64_mov_imm32(b, X64_RCX, 3);
+        x64_shl_cl(b, X64_RDX);
+        x64_add_rr(b, X64_RDX, X64_R10);
+        x64_mov_mem_load(b, X64_RSI, X64_RDX, 0);
+        x64_cmp_ri32(b, X64_RSI, 0);
+        x64_jcc_lbl(b, X64_CC_E, l_edone);
+        x64_cmp_rr(b, X64_RSI, X64_RAX);
+        x64_jcc_lbl(b, X64_CC_NE, l_enext);
+        x64_mov_imm32(b, X64_RSI, 1);
+        x64_mov_mem_store(b, X64_RDX, 0, X64_RSI);
+        x64_bind_label(b, l_enext);
+        x64_add_ri32(b, X64_R11, 1);
+        x64_jmp_lbl(b, l_eloop);
+        x64_bind_label(b, l_edone);
+        x64_ret(b);
+    }
+
     /* Internal UAF check helper: checks RDI against BSS_FREED_RING (preserves RDI/RSI/RDX/R8) */
     uint32_t lbl_check_uaf = x64_new_label(b);
     {
@@ -572,8 +609,8 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         uint32_t l_ok = x64_new_label(b);
         uint32_t l_uaf = x64_new_label(b);
         uint32_t l_ploop = x64_new_label(b);
-        x64_cmp_ri32(b, X64_RDI, 0);
-        x64_jcc_lbl(b, X64_CC_E, l_ok);
+        x64_cmp_ri32(b, X64_RDI, 1);
+        x64_jcc_lbl(b, X64_CC_BE, l_ok);
         /* Slot index = (rdi >> 4) & 511 */
         x64_mov_rr(b, X64_R9, X64_RDI);
         x64_mov_imm32(b, X64_RCX, 4);
@@ -617,8 +654,8 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         uint32_t l_dbl_free = x64_new_label(b);
         uint32_t l_chk_large = x64_new_label(b);
         uint32_t l_record_freed = x64_new_label(b);
-        x64_cmp_ri32(b, X64_RDI, 0);
-        x64_jcc_lbl(b, X64_CC_E, l_ret_fast);
+        x64_cmp_ri32(b, X64_RDI, 1);
+        x64_jcc_lbl(b, X64_CC_BE, l_ret_fast);
         x64_push(b, X64_RBP);
         x64_mov_rr(b, X64_RBP, X64_RSP);
         x64_sub_ri32(b, X64_RSP, 32);
@@ -766,9 +803,9 @@ void rt_x86_64_emit_ex(X64Buf *b, RodataBuf *ro, RTLabels *rt, uint32_t entry_fn
         x64_shl_cl(b, X64_RAX);
         x64_add_rr(b, X64_RAX, X64_R10);
         x64_mov_mem_load(b, X64_RDX, X64_RAX, 0);
-        x64_cmp_ri32(b, X64_RDX, 0);
+        x64_cmp_ri32(b, X64_RDX, 1);
         uint32_t l_rnext = x64_new_label(b);
-        x64_jcc_lbl(b, X64_CC_NE, l_rnext);
+        x64_jcc_lbl(b, X64_CC_A, l_rnext);
         x64_mov_mem_store(b, X64_RAX, 0, X64_RDI);
         x64_jmp_lbl(b, l_ret_unlock);
         x64_bind_label(b, l_rnext);

@@ -4,6 +4,7 @@
 #include "codegen_elf64.h"
 #include "codegen_x86_64.h"
 #include "diag.h"
+#include "dist_pkg.h"
 #include "elf_obj.h"
 #include "ir.h"
 #include "lexer.h"
@@ -44,12 +45,18 @@ static void print_usage(void) {
     printf("  aksum fmt <file.ኣክ> [-w]        Format AKSUM source code\n");
     printf("  aksum target <list|show|info> [triple] Inspect supported native & LLVM targets\n");
     printf("  aksum pkg <subcmd> ...           Package manager (.akpkg); aliases: install, update, package, publish, add, remove\n");
+    printf("  aksum package [--app]            Build .akpkg library OR self-contained app bundle (--app)\n");
+    printf("  aksum install [--bundle f]       Install project dependencies OR verified app bundle\n");
+    printf("  aksum publish [--bundle f]       Publish package OR signed app bundle release\n");
     printf("  aksum doc [path] [-o dir]        Generate Markdown + HTML API docs\n");
     printf("  aksum debug <exe> [-- args]      Interactive ptrace native debugger\n");
     printf("  aksum dap                        Start Debug Adapter Protocol (DAP) server\n");
     printf("  aksum prof <exe|file.ኣክ>        Statistical PC + rusage native profiler\n");
     printf("  aksum lsp                        Start JSON-RPC 2.0 Language Server\n");
-    printf("  aksum doctor                     Verify standalone toolchain health\n");
+    printf("  aksum doctor [--json]            Inspect compiler, runtime, stdlib, PATH, permissions, & deps\n");
+    printf("  aksum setup [--add-path]         Initialize user AKSUM config & shell environment\n");
+    printf("  aksum update [--self|--check]    Update dependencies or verify AKSUM installation upgrades\n");
+    printf("  aksum uninstall [--yes]          Cleanly remove installed AKSUM files\n");
     printf("  aksum version                    Show compiler version\n");
     printf("\nBuild & Link Options:\n");
     printf("  -o <output>                      Output binary/object/library path\n");
@@ -1467,7 +1474,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "doctor") == 0) {
-        return toolchain_doctor(argv[0]);
+        return dist_cmd_doctor(argv[0], argc, argv);
+    }
+    if (strcmp(cmd, "setup") == 0) {
+        return dist_cmd_setup(argv[0], argc, argv);
+    }
+    if (strcmp(cmd, "uninstall") == 0) {
+        return dist_cmd_uninstall(argv[0], argc, argv);
     }
     if (strcmp(cmd, "new") == 0) {
         const char *proj_name = NULL;
@@ -1516,7 +1529,18 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "pkg") == 0) {
         return pkg_cmd_dispatch(argc, argv);
     }
-    if (strcmp(cmd, "package") == 0) {
+    if (strcmp(cmd, "package") == 0 || strcmp(cmd, "bundle") == 0) {
+        bool app_bundle = (strcmp(cmd, "bundle") == 0);
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--app") == 0 || strcmp(argv[i], "--bundle") == 0 ||
+                strcmp(argv[i], "app") == 0 || strcmp(argv[i], "bundle") == 0) {
+                app_bundle = true;
+                break;
+            }
+        }
+        if (app_bundle) {
+            return dist_cmd_package_app(argv[0], argc, argv);
+        }
         if (argc >= 3) {
             const char *sub = argv[2];
             if (strcmp(sub, "init") == 0 || strcmp(sub, "build") == 0 || strcmp(sub, "pack") == 0 ||
@@ -1546,8 +1570,44 @@ int main(int argc, char **argv) {
         free(pargv);
         return rc;
     }
-    if (strcmp(cmd, "install") == 0 || strcmp(cmd, "update") == 0 ||
-        strcmp(cmd, "publish") == 0 || strcmp(cmd, "add") == 0 || strcmp(cmd, "remove") == 0) {
+    if (strcmp(cmd, "update") == 0) {
+        return dist_cmd_update(argv[0], argc, argv);
+    }
+    if (strcmp(cmd, "install") == 0) {
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--app") == 0 || strcmp(argv[i], "--bundle") == 0 ||
+                has_ext(argv[i], ".akbundle")) {
+                return dist_cmd_install_app(argv[0], argc, argv);
+            }
+        }
+        char **pargv = (char **)ak_malloc((size_t)(argc + 2) * sizeof(char *));
+        pargv[0] = argv[0];
+        pargv[1] = "pkg";
+        pargv[2] = "install";
+        for (int i = 2; i < argc; i++) pargv[i + 1] = argv[i];
+        pargv[argc + 1] = NULL;
+        int rc = pkg_cmd_dispatch(argc + 1, pargv);
+        free(pargv);
+        return rc;
+    }
+    if (strcmp(cmd, "publish") == 0) {
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--app") == 0 || strcmp(argv[i], "--bundle") == 0 ||
+                has_ext(argv[i], ".akbundle")) {
+                return dist_cmd_publish_app(argv[0], argc, argv);
+            }
+        }
+        char **pargv = (char **)ak_malloc((size_t)(argc + 2) * sizeof(char *));
+        pargv[0] = argv[0];
+        pargv[1] = "pkg";
+        pargv[2] = "publish";
+        for (int i = 2; i < argc; i++) pargv[i + 1] = argv[i];
+        pargv[argc + 1] = NULL;
+        int rc = pkg_cmd_dispatch(argc + 1, pargv);
+        free(pargv);
+        return rc;
+    }
+    if (strcmp(cmd, "add") == 0 || strcmp(cmd, "remove") == 0) {
         char **pargv = (char **)ak_malloc((size_t)(argc + 2) * sizeof(char *));
         pargv[0] = argv[0];
         pargv[1] = "pkg";

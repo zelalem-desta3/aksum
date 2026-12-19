@@ -1,0 +1,10 @@
+import "std/io";
+
+func greet(who: str): str {
+    return "ሰላም " + who + "!";
+}
+
+func main(): int {
+    io_println(greet("AKSUM"));
+    return 0;
+}

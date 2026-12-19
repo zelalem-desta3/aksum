@@ -1,0 +1,27 @@
+import "std/io";
+import "std/net";
+import "std/async";
+import "std/time";
+
+func main(): int {
+    var lp = async_loop_new();
+    var lst = async_listen(lp, "127.0.0.1", 0, 16);
+    var port = async_listener_port(lst);
+    var cli = async_connect(lp, "127.0.0.1", port);
+    var srv = 0;
+    var dl = time_monotonic_ms() + 1000;
+    while (srv == 0 && time_monotonic_ms() < dl) {
+        async_loop_poll(lp, 5);
+        srv = async_accept(lst);
+    }
+    async_conn_write(cli, "HELLO_ASYNC");
+    var msg = "";
+    dl = time_monotonic_ms() + 1000;
+    while (msg == "" && time_monotonic_ms() < dl) {
+        async_loop_poll(lp, 5);
+        msg = async_conn_try_read(srv, 64);
+    }
+    io_println("Echoed: " + msg);
+    async_loop_free(lp);
+    return 0;
+}

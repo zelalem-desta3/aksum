@@ -1,0 +1,7 @@
+import "std/io";
+import "./lib.ኣክ";
+
+func main(): int {
+    println("ak_exported_sum(19, 23) =", ak_exported_sum(19, 23));
+    return 0;
+}

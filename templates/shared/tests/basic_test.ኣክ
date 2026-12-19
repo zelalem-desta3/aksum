@@ -1,0 +1,8 @@
+import "std/test";
+import "../src/lib.ኣክ";
+
+func main(): int {
+    test_suite_begin("shared_unit");
+    test_eq_i("exported_sum", ak_exported_sum(19, 23), 42);
+    return 0;
+}

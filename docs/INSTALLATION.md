@@ -1,28 +1,35 @@
-# AKSUM Installation Guide
+# AKSUM 3.0.1 Installation Guide
 
-## Option 1: Distributable Bundle (`dist/AKSUM/`)
+AKSUM provides native installers, portable bundles, and source builds for Linux, Windows, and macOS.
 
-Build or extract `dist/aksum-2.1.0-linux-x86_64.tar.gz` (includes `SHA256SUMS`, `MANIFEST.json`, and `SBOM.spdx.json`), verify checksums, and install to any prefix (no root required when using `--prefix`):
+## Documentation Index
+
+1. [Getting Started](GETTING_STARTED.md)
+2. [Linux Installation (`.deb`, RPM, Tarball)](LINUX_INSTALLATION.md)
+3. [Windows Installation (`AKSUM-Setup-x64.exe`, ZIP)](WINDOWS_INSTALLATION.md)
+4. [macOS Installation (`.pkg`, `.dmg`)](MACOS_INSTALLATION.md)
+5. [Your First AKSUM Program](FIRST_AKSUM_PROGRAM.md)
+6. [Building and Running Projects](BUILDING_AND_RUNNING.md)
+7. [Application Distribution & Bundles](APPLICATION_DISTRIBUTION.md)
+8. [Troubleshooting](TROUBLESHOOTING.md)
+9. [Uninstalling AKSUM](UNINSTALLING.md)
+
+## Quick Install (Linux Tarball)
 
 ```sh
-cd dist/AKSUM
+tar -xzf aksum-3.0.1-linux-x86_64.tar.gz
+cd AKSUM
 sha256sum -c SHA256SUMS
-./install.sh --prefix "$HOME/.local"
-export PATH="$HOME/.local/bin:$PATH"
+./install.sh --prefix "$HOME/.local" --add-path
+aksum setup
 aksum doctor
 ```
 
-When `aksum` runs from `<prefix>/bin/aksum`, it automatically locates its 23-module standard library at `<prefix>/lib/std` relative to `/proc/self/exe` (with `AKSUM_STD_DIR` or `--std-dir` available as overrides).
+When `aksum` runs from `<prefix>/bin/aksum` or `/usr/bin/aksum`, it automatically locates its 24-module standard library at `<prefix>/std`, `<prefix>/lib/std`, or `/usr/lib/aksum/std` (with `AKSUM_STD_DIR` or `--std-dir` available as overrides).
 
-To uninstall:
+## Build from Source
 
-```sh
-./dist/AKSUM/uninstall.sh --prefix "$HOME/.local"
-```
-
-## Option 2: Build from Source (`c-compiler/`)
-
-Requires a C11 compiler (`gcc` or `clang`) and `make` ONLY to bootstrap the `aksum` binary itself. Once built, `aksum` compiles, links, and executes pure AKSUM programs without external tools.
+Requires a C11 compiler (`gcc` or `clang`) and `make` only to build `aksum`:
 
 ```sh
 make -C c-compiler

@@ -1,0 +1,11 @@
+import "std/test";
+
+func sys_checksum(n: i64): i64 {
+    return n * 3 + 7;
+}
+
+func main(): int {
+    test_suite_begin("sys_unit");
+    test_eq_i("checksum", sys_checksum(5), 22);
+    return 0;
+}

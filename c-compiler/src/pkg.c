@@ -60,6 +60,14 @@ static bool pkg_crypto_init(void) {
     g_pkg_crypto.initialized = true;
     void *h = dlopen("libcrypto.so.3", RTLD_LAZY);
     if (!h) h = dlopen("libcrypto.so", RTLD_LAZY);
+#if defined(__APPLE__)
+    if (!h) h = dlopen("libcrypto.3.dylib", RTLD_LAZY);
+    if (!h) h = dlopen("libcrypto.dylib", RTLD_LAZY);
+    if (!h) h = dlopen("/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib", RTLD_LAZY);
+#elif defined(__CYGWIN__) || defined(__MSYS__)
+    if (!h) h = dlopen("msys-crypto-3.dll", RTLD_LAZY);
+    if (!h) h = dlopen("cygcrypto-3.dll", RTLD_LAZY);
+#endif
     if (!h) return false;
     bool ok =
         load_crypto_sym(h, "EVP_PKEY_CTX_new_from_name", &g_pkg_crypto.EVP_PKEY_CTX_new_from_name) &&

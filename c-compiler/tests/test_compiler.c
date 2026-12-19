@@ -6501,6 +6501,187 @@ static void test_v303_os_cli_and_iso(void) {
     diag_list_free(&diags);
 }
 
+static void test_v304_distribution_cli_and_app_bundles(void) {
+    DiagList diags;
+    diag_list_init(&diags);
+    char tmp_dir[256] = {0};
+    assert(toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags));
+
+    const char *ak_bin = test_aksum_cli_bin();
+    char orig_cwd[4096], abs_ak[4352], abs_std[4352];
+    assert(getcwd(orig_cwd, sizeof(orig_cwd)) != NULL);
+    snprintf(abs_ak, sizeof(abs_ak), "%.3800s/%.512s", orig_cwd, ak_bin);
+    snprintf(abs_std, sizeof(abs_std), "%.3800s/../lib/std", orig_cwd);
+
+    const char *prev_home = getenv("HOME");
+    char *saved_home = prev_home ? ak_strdup(prev_home) : NULL;
+    char fake_home[512];
+    snprintf(fake_home, sizeof(fake_home), "%s/home", tmp_dir);
+    assert(project_mkdir_p(fake_home));
+    assert(setenv("HOME", fake_home, 1) == 0);
+    assert(setenv("AKSUM_STD_DIR", abs_std, 1) == 0);
+
+    /* 1. aksum --version & aksum doctor --json */
+    {
+        char cmd[16384], doc_json[512];
+        snprintf(doc_json, sizeof(doc_json), "%s/doctor.json", tmp_dir);
+        snprintf(cmd, sizeof(cmd), "%s --version > %s/ver.txt && %s doctor --json > %s",
+                 abs_ak, tmp_dir, abs_ak, doc_json);
+        int rc = system(cmd);
+        assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 0);
+
+        char ver_txt[512], vbuf[256];
+        snprintf(ver_txt, sizeof(ver_txt), "%s/ver.txt", tmp_dir);
+        read_file_all_str(ver_txt, vbuf, sizeof(vbuf));
+        assert(strstr(vbuf, "3.0.1") != NULL);
+
+        char jbuf[16384];
+        read_file_all_str(doc_json, jbuf, sizeof(jbuf));
+        assert(strstr(jbuf, "\"version\"") != NULL);
+        assert(strstr(jbuf, "\"compiler\"") != NULL);
+        assert(strstr(jbuf, "\"stdlib\"") != NULL);
+        assert(strstr(jbuf, "\"host\"") != NULL);
+        assert(strstr(jbuf, "\"runtime\"") != NULL);
+        assert(strstr(jbuf, "\"targets\"") != NULL);
+    }
+
+    /* 2. aksum setup --quiet creates ~/.aksum/{config.toml,env.sh} */
+    {
+        char *sargs[] = {"setup", "--quiet", NULL};
+        int sec = -1;
+        assert(toolchain_run_binary_args(abs_ak, 2, sargs, &sec, &diags) && sec == 0);
+
+        char cfg_p[768], env_p[768];
+        snprintf(cfg_p, sizeof(cfg_p), "%s/.aksum/config.toml", fake_home);
+        snprintf(env_p, sizeof(env_p), "%s/.aksum/env.sh", fake_home);
+        struct stat st;
+        assert(stat(cfg_p, &st) == 0);
+        assert(stat(env_p, &st) == 0);
+    }
+
+    /* 3. aksum new hello + aksum run + aksum test + aksum package/install/publish/uninstall */
+    assert(chdir(tmp_dir) == 0);
+    {
+        char *nargs[] = {"new", "hello", NULL};
+        int nec = -1;
+        assert(toolchain_run_binary_args(abs_ak, 2, nargs, &nec, &diags) && nec == 0);
+
+        struct stat st;
+        assert(stat("hello/aksum.toml", &st) == 0);
+        assert(stat("hello/src/main.ኣክ", &st) == 0);
+        assert(stat("hello/tests/basic_test.ኣክ", &st) == 0);
+        assert(stat("hello/README.md", &st) == 0);
+
+        assert(chdir("hello") == 0);
+        char cmd[16384];
+        snprintf(cmd, sizeof(cmd), "%s run --std-dir %s > %s/hello.out", abs_ak, abs_std, tmp_dir);
+        int rc = system(cmd);
+        assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 0);
+        char obuf[512], out_f[512];
+        snprintf(out_f, sizeof(out_f), "%s/hello.out", tmp_dir);
+        read_file_all_str(out_f, obuf, sizeof(obuf));
+        assert(strstr(obuf, "AKSUM") != NULL);
+
+        char *targs[] = {"test", "--std-dir", abs_std, NULL};
+        int tec = -1;
+        assert(toolchain_run_binary_args(abs_ak, 3, targs, &tec, &diags) && tec == 0);
+
+        /* Package hello as standalone app bundle */
+        char *pargs[] = {"package", "--app", "--std-dir", abs_std, NULL};
+        int pec = -1;
+        assert(toolchain_run_binary_args(abs_ak, 4, pargs, &pec, &diags) && pec == 0);
+
+        char man_buf[16384];
+        read_file_all_str("target/bundle/hello-0.1.0-x86_64-linux-gnu/bundle-manifest.json", man_buf, sizeof(man_buf));
+        assert(strstr(man_buf, "\"applicationName\"") != NULL);
+        assert(strstr(man_buf, "\"version\"") != NULL);
+        assert(strstr(man_buf, "\"targetArchitecture\"") != NULL);
+        assert(strstr(man_buf, "\"operatingSystem\"") != NULL);
+        assert(strstr(man_buf, "\"runtimeRequirements\"") != NULL);
+        assert(strstr(man_buf, "\"includedLibraries\"") != NULL);
+        assert(strstr(man_buf, "\"entryPoint\"") != NULL);
+        assert(strstr(man_buf, "\"filePermissions\"") != NULL);
+        assert(strstr(man_buf, "\"packageChecksum\"") != NULL);
+        assert(stat("target/hello-0.1.0-x86_64-linux-gnu.akbundle", &st) == 0);
+        assert(stat("target/hello-0.1.0-x86_64-linux-gnu.akbundle.sha256", &st) == 0);
+
+        /* Install bundle into isolated temp prefix & run installed executable */
+        char inst_pfx[512];
+        snprintf(inst_pfx, sizeof(inst_pfx), "%s/inst", tmp_dir);
+        char *iargs[] = {"install", "--bundle", "target/hello-0.1.0-x86_64-linux-gnu.akbundle",
+                         "--prefix", inst_pfx, NULL};
+        int iec = -1;
+        assert(toolchain_run_binary_args(abs_ak, 5, iargs, &iec, &diags) && iec == 0);
+
+        char inst_bin[768];
+        snprintf(inst_bin, sizeof(inst_bin), "%s/bin/hello", inst_pfx);
+        assert(stat(inst_bin, &st) == 0);
+        snprintf(cmd, sizeof(cmd), "%s > %s/inst_hello.out", inst_bin, tmp_dir);
+        rc = system(cmd);
+        assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 0);
+
+        /* Reject tampered checksum */
+        char *bad_iargs[] = {"install", "--bundle", "target/hello-0.1.0-x86_64-linux-gnu.akbundle",
+                             "--prefix", inst_pfx,
+                             "--sha256", "0000000000000000000000000000000000000000000000000000000000000000", NULL};
+        int biec = 0;
+        assert(toolchain_run_binary_args(abs_ak, 7, bad_iargs, &biec, &diags) && biec != 0);
+
+        /* Publish bundle locally + reject HTTP registry */
+        char repo_dir[512];
+        snprintf(repo_dir, sizeof(repo_dir), "%s/app_repo", tmp_dir);
+        char *pub_args[] = {"publish", "--bundle", "target/hello-0.1.0-x86_64-linux-gnu.akbundle",
+                            "--repo", repo_dir, NULL};
+        int pubec = -1;
+        assert(toolchain_run_binary_args(abs_ak, 5, pub_args, &pubec, &diags) && pubec == 0);
+        char pub_b[768];
+        snprintf(pub_b, sizeof(pub_b), "%s/hello-0.1.0-x86_64-linux-gnu.akbundle", repo_dir);
+        assert(stat(pub_b, &st) == 0);
+
+        char *bad_pub[] = {"publish", "--bundle", "target/hello-0.1.0-x86_64-linux-gnu.akbundle",
+                           "--registry", "http://insecure.example.com", NULL};
+        int bpub = 0;
+        assert(toolchain_run_binary_args(abs_ak, 5, bad_pub, &bpub, &diags) && bpub != 0);
+
+        /* Safe update manifest check: reject HTTP, accept local manifest */
+        char *bad_upd[] = {"update", "--self", "--manifest", "http://insecure.example.com/rel.json", NULL};
+        int bupd = 0;
+        assert(toolchain_run_binary_args(abs_ak, 4, bad_upd, &bupd, &diags) && bupd != 0);
+
+        char rel_json[512];
+        snprintf(rel_json, sizeof(rel_json), "%s/rel.json", tmp_dir);
+        write_text_file(rel_json, "{\"version\":\"3.0.1\",\"sha256\":\"abcd\"}");
+        char *ok_upd[] = {"update", "--self", "--manifest", rel_json, NULL};
+        int okupd = -1;
+        assert(toolchain_run_binary_args(abs_ak, 4, ok_upd, &okupd, &diags) && okupd == 0);
+
+        /* Safe uninstall: reject /usr and clean inst_pfx */
+        char *bad_un[] = {"uninstall", "--prefix", "/usr", "--yes", NULL};
+        int bun = 0;
+        assert(toolchain_run_binary_args(abs_ak, 4, bad_un, &bun, &diags) && bun != 0);
+
+        char *app_un[] = {"uninstall", "--app", "hello", "--prefix", inst_pfx, "--yes", NULL};
+        int aun = -1;
+        assert(toolchain_run_binary_args(abs_ak, 6, app_un, &aun, &diags) && aun == 0);
+        assert(stat(inst_bin, &st) != 0);
+
+        char *ok_un[] = {"uninstall", "--prefix", inst_pfx, "--yes", NULL};
+        int oun = -1;
+        assert(toolchain_run_binary_args(abs_ak, 4, ok_un, &oun, &diags) && oun == 0);
+    }
+
+    assert(chdir(orig_cwd) == 0);
+    unsetenv("AKSUM_STD_DIR");
+    if (saved_home) {
+        setenv("HOME", saved_home, 1);
+        free(saved_home);
+    } else {
+        unsetenv("HOME");
+    }
+    assert(project_rm_rf(tmp_dir));
+    diag_list_free(&diags);
+}
+
 int main(void) {
     printf("Running AKSUM C Compiler Test Suite:\n");
     RUN_TEST(test_utf8_and_normalization);
@@ -6549,6 +6730,7 @@ int main(void) {
     RUN_TEST(test_v303_baremetal_and_freestanding);
     RUN_TEST(test_v303_lowlevel_systems_features);
     RUN_TEST(test_v303_os_cli_and_iso);
+    RUN_TEST(test_v304_distribution_cli_and_app_bundles);
     printf("All %d/%d C compiler tests passed.\n", g_tests_passed, g_tests_run);
     return 0;
 }

@@ -1,0 +1,8 @@
+import "std/io";
+import "./lib.ኣክ";
+
+func main(): int {
+    io_println(lib_greet("Library"));
+    println("lib_add(20, 22) =", lib_add(20, 22));
+    return 0;
+}

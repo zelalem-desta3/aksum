@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#if defined(__linux__)
 #include <sys/ptrace.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -18,6 +19,7 @@
 #include <sys/user.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
 
 typedef struct {
     uint32_t sh_name;
@@ -1992,3 +1994,11 @@ int dap_cmd(int argc, char **argv) {
     dap_dbg_free(&dbg);
     return 0;
 }
+#else
+int dap_cmd(int argc, char **argv) {
+    (void)argc; (void)argv;
+    fprintf(stderr, "aksum dap error: ptrace debug adapter requires Linux x86-64 host\n");
+    return 1;
+}
+#endif
+

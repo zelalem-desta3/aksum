@@ -22,7 +22,7 @@ jobs:
       - name: Install host toolchain dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential binutils python3 openssl
+          sudo apt-get install -y build-essential binutils python3 openssl dpkg fonts-noto-core
 
       - name: Install Studio dependencies
         run: npm ci
@@ -30,15 +30,162 @@ jobs:
       - name: Run full AKSUM 3.0.1 verification gate
         run: bash scripts/ci_verify.sh
 
-      - name: Upload verification bundle metadata
+      - name: Build and verify Debian (.deb) install, usage, upgrade, and clean removal
+        run: |
+          bash packaging/linux/build_deb.sh
+          sha256sum -c dist/aksum_3.0.1-1_amd64.deb.sha256
+          sudo dpkg -i dist/aksum_3.0.1-1_amd64.deb
+          which aksum
+          aksum --version | grep -q "3.0.1"
+          aksum doctor
+          TMPW="$(mktemp -d)"
+          (
+            cd "$TMPW"
+            aksum new hello
+            cd hello
+            aksum run | grep -q "AKSUM"
+            aksum test
+            aksum package --app
+          )
+          rm -rf "$TMPW"
+          # Upgrade verification
+          sudo dpkg -i dist/aksum_3.0.1-1_amd64.deb
+          aksum --version | grep -q "3.0.1"
+          # Clean removal verification
+          sudo dpkg -r aksum
+          test ! -e /usr/bin/aksum
+          test ! -d /usr/lib/aksum
+
+      - name: Upload Linux packages and verification metadata
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: aksum-3.0.1-ci-metadata
+          name: aksum-3.0.1-linux-x86_64-ci
           path: |
+            dist/aksum-3.0.1-linux-x86_64.tar.gz*
+            dist/aksum_3.0.1-1_amd64.deb*
             dist/AKSUM/MANIFEST.json
             dist/AKSUM/BUILD_METADATA.json
             dist/AKSUM/SUPPORTED_TARGETS.json
             dist/AKSUM/SBOM.spdx.json
             dist/AKSUM/SHA256SUMS
+          if-no-files-found: ignore
+
+  verify-windows-installer:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Inno Setup 6
+        run: choco install innosetup -y
+
+      - name: Setup MSYS2 toolchain for compiler CLI binary
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          install: gcc make binutils
+
+      - name: Build AKSUM compiler binary (MSYS2)
+        shell: msys2 {0}
+        run: |
+          make -C c-compiler clean
+          make -C c-compiler all
+          ./c-compiler/build/aksum.exe doc lib/std -o docs/api
+
+      - name: Build Windows Inno Setup installer and portable ZIP
+        run: |
+          powershell -ExecutionPolicy Bypass -File packaging\windows\build_windows_installer.ps1 `
+            -Version 3.0.1 `
+            -CompilerExe "$PWD\c-compiler\build\aksum.exe" `
+            -ExtraDllsDir "C:\msys64\usr\bin"
+
+      - name: Test silent install, PATH, aksum new hello, upgrade, and clean uninstall
+        run: |
+          $setup = (Resolve-Path "dist\AKSUM-Setup-x64.exe").Path
+          $pfx = Join-Path $env:LOCALAPPDATA "Programs\AKSUM"
+          $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=$pfx","/TASKS=modifypath,associateak" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode)" }
+
+          $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+          $binDir = Join-Path $pfx "bin"
+          if (($userPath -split ';') -notcontains $binDir) { throw "PATH missing $binDir" }
+          $env:PATH = "$binDir;$env:PATH"
+
+          aksum.exe --version | Select-String "3.0.1"
+          aksum.exe doctor --json
+          $tmp = Join-Path $env:RUNNER_TEMP "ak_win_test"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Push-Location $tmp
+          aksum.exe new hello
+          Set-Location hello
+          aksum.exe build --target wasm32-wasi "src\main.ኣክ" -o "target\hello.wasm"
+          if (!(Test-Path "target\hello.wasm")) { throw "Missing hello.wasm" }
+          Pop-Location
+
+          # Upgrade test over existing install
+          $p2 = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=$pfx","/TASKS=modifypath,associateak" -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "Upgrade install failed: $($p2.ExitCode)" }
+
+          # Clean uninstall verification
+          $unins = Join-Path $pfx "unins000.exe"
+          $pu = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($pu.ExitCode -ne 0) { throw "Uninstaller failed: $($pu.ExitCode)" }
+          Start-Sleep -Seconds 2
+          if (Test-Path (Join-Path $pfx "bin\aksum.exe")) { throw "aksum.exe remained after uninstall" }
+
+      - name: Upload Windows installer artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aksum-3.0.1-windows-x64-ci
+          path: |
+            dist/AKSUM-Setup-x64.exe*
+            dist/aksum-3.0.1-windows-x64.zip*
+          if-no-files-found: ignore
+
+  verify-macos-package:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build macOS .pkg and .dmg
+        run: bash packaging/macos/build_macos_pkg.sh
+
+      - name: Install, verify PATH/version/doctor/new, upgrade, and cleanly uninstall
+        run: |
+          PKG="$(ls dist/aksum-3.0.1-macos-*.pkg | head -n 1)"
+          sudo installer -pkg "$PKG" -target /
+          export PATH="/usr/local/bin:$PATH"
+          aksum --version | grep -q "3.0.1"
+          aksum doctor --json
+          TMPM="$(mktemp -d)"
+          (
+            cd "$TMPM"
+            aksum new hello
+            cd hello
+            aksum build --target wasm32-wasi src/main.ኣክ -o target/hello.wasm
+            test -f target/hello.wasm
+          )
+          rm -rf "$TMPM"
+          # Upgrade verification
+          sudo installer -pkg "$PKG" -target /
+          aksum --version | grep -q "3.0.1"
+          # Clean uninstall verification
+          sudo bash packaging/macos/uninstall_macos.sh
+          test ! -e /usr/local/bin/aksum
+          test ! -d /usr/local/aksum
+
+      - name: Upload macOS package artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aksum-3.0.1-macos-ci
+          path: |
+            dist/aksum-3.0.1-macos-*.pkg*
+            dist/aksum-3.0.1-macos-*.dmg*
           if-no-files-found: ignore

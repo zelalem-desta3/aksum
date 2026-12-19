@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/time.h>
@@ -17,6 +18,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
 
 typedef struct {
     uint16_t e_shentsize;
@@ -1021,3 +1023,17 @@ int prof_cmd(int argc, char **argv) {
     dbg_info_free(&dbg);
     return exit_code;
 }
+#else
+int debug_cmd(int argc, char **argv) {
+    (void)argc; (void)argv;
+    fprintf(stderr, "aksum debug error: interactive ptrace debugger requires Linux x86-64 host\n");
+    return 1;
+}
+
+int prof_cmd(int argc, char **argv) {
+    (void)argc; (void)argv;
+    fprintf(stderr, "aksum prof error: ptrace sampling profiler requires Linux x86-64 host\n");
+    return 1;
+}
+#endif
+

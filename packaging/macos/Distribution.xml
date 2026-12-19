@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>AKSUM 3.0.1 Toolchain</title>
+  <organization>org.aksumlang</organization>
+  <domains enable_localSystem="true"/>
+  <options customize="never" require-scripts="true" hostArchitectures="arm64,x86_64"/>
+  <license file="LICENSE"/>
+  <choices-outline>
+    <line choice="default">
+      <line choice="org.aksumlang.pkg.toolchain"/>
+    </line>
+  </choices-outline>
+  <choice id="default"/>
+  <choice id="org.aksumlang.pkg.toolchain" visible="false">
+    <pkg-ref id="org.aksumlang.pkg.toolchain"/>
+  </choice>
+  <pkg-ref id="org.aksumlang.pkg.toolchain" version="3.0.1" onConclusion="none">aksum-component.pkg</pkg-ref>
+</installer-gui-script>

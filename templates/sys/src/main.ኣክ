@@ -1,0 +1,14 @@
+/// Freestanding Linux x86-64 binary (aksum build --freestanding)
+
+func fs_checksum(n: i64): i64 {
+    return n * 3 + 7;
+}
+
+func _start(): void {
+    unsafe {
+        var msg = "AKSUM sys template OK\n";
+        __ak_syscall6(1, 1, (msg as *u8) as i64, 22, 0, 0, 0);
+        var code = fs_checksum(1) - 10;
+        __ak_syscall6(60, code, 0, 0, 0, 0, 0);
+    }
+}

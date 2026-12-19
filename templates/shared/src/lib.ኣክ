@@ -1,0 +1,12 @@
+/// Shared library exports (`aksum build --shared src/lib.ኣክ --emit-header target/api.h`)
+
+@repr(C)
+struct AkPair {
+    a: i64,
+    b: i64,
+}
+
+@export
+func ak_exported_sum(a: i64, b: i64): i64 {
+    return a + b;
+}

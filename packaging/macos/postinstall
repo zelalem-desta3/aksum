@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+mkdir -p /usr/local/bin /etc/paths.d
+ln -sf /usr/local/aksum/bin/aksum /usr/local/bin/aksum
+echo "/usr/local/aksum/bin" > /etc/paths.d/aksum
+chmod 644 /etc/paths.d/aksum
+
+if [ -x /usr/local/aksum/bin/aksum ]; then
+    /usr/local/aksum/bin/aksum --version >/dev/null || true
+fi
+exit 0

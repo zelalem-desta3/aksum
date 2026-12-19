@@ -83,8 +83,9 @@ bash benchmarks/run_benchmarks.sh
 echo "[8/9] Reproducible distribution tarball, SBOM, & clean-prefix install/uninstall..."
 bash scripts/verify_reproducibility.sh
 
-echo "[9/9] Tooling, LSP E2E, Studio API E2E, WebAssembly E2E, & TypeScript checks..."
+echo "[9/9] Tooling, Distribution E2E, LSP E2E, Studio API E2E, WebAssembly E2E, & TypeScript checks..."
 bash tests/test_tooling_v2.sh
+bash tests/test_distribution_e2e.sh
 node --test tests/lsp_e2e.test.mjs
 node --test tests/wasm_e2e.test.mjs
 node --test tests/test_studio_e2e.mjs

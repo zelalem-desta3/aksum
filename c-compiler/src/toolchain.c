@@ -10,6 +10,9 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 static bool is_executable_file(const char *path) {
     struct stat st;
@@ -51,44 +54,65 @@ bool toolchain_find_exe(const char *name, char *out_buf, size_t out_sz) {
     return false;
 }
 
-bool toolchain_find_runtime_lib(const char *argv0, char *out_buf, size_t out_sz) {
-    char exe_buf[4096];
-    ssize_t rl = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+bool toolchain_get_self_exe(const char *argv0, char *out_buf, size_t out_sz) {
+    if (!out_buf || out_sz == 0) return false;
+    out_buf[0] = '\0';
+#if defined(_WIN32)
+    if (argv0 && argv0[0]) {
+        snprintf(out_buf, out_sz, "%s", argv0);
+        return true;
+    }
+#elif defined(__linux__)
+    ssize_t rl = readlink("/proc/self/exe", out_buf, out_sz - 1);
     if (rl > 0) {
-        exe_buf[rl] = '\0';
-        char *dir_copy = ak_strdup(exe_buf);
-        char *dir = dirname(dir_copy);
-        char cand1[4096];
-        snprintf(cand1, sizeof(cand1), "%s/libaksum_rt.a", dir);
-        if (is_regular_file(cand1)) {
-            snprintf(out_buf, out_sz, "%s", cand1);
-            free(dir_copy);
+        out_buf[rl] = '\0';
+        return true;
+    }
+#elif defined(__APPLE__)
+    uint32_t sz = (uint32_t)out_sz;
+    if (_NSGetExecutablePath(out_buf, &sz) == 0 && out_buf[0] != '\0') {
+        return true;
+    }
+#endif
+    if (argv0 && argv0[0]) {
+        if (strchr(argv0, '/') != NULL) {
+            snprintf(out_buf, out_sz, "%s", argv0);
             return true;
         }
-        char cand2[4096];
-        snprintf(cand2, sizeof(cand2), "%s/../lib/libaksum_rt.a", dir);
-        if (is_regular_file(cand2)) {
-            snprintf(out_buf, out_sz, "%s", cand2);
-            free(dir_copy);
+        if (toolchain_find_exe(argv0, out_buf, out_sz)) {
             return true;
+        }
+    }
+    return false;
+}
+
+bool toolchain_find_runtime_lib(const char *argv0, char *out_buf, size_t out_sz) {
+    char exe_buf[4096];
+    if (toolchain_get_self_exe(argv0, exe_buf, sizeof(exe_buf))) {
+        char *dir_copy = ak_strdup(exe_buf);
+        char *dir = dirname(dir_copy);
+        const char *rels[] = {
+            "libaksum_rt.a",
+            "../lib/libaksum_rt.a",
+            "../lib/aksum/libaksum_rt.a",
+            "../runtime/libaksum_rt.a"
+        };
+        for (size_t i = 0; i < sizeof(rels) / sizeof(rels[0]); i++) {
+            char cand[4200];
+            snprintf(cand, sizeof(cand), "%s/%s", dir, rels[i]);
+            if (is_regular_file(cand)) {
+                snprintf(out_buf, out_sz, "%s", cand);
+                free(dir_copy);
+                return true;
+            }
         }
         free(dir_copy);
     }
 
-    if (argv0 && strchr(argv0, '/')) {
-        char *a_copy = ak_strdup(argv0);
-        char *dir = dirname(a_copy);
-        char cand[4096];
-        snprintf(cand, sizeof(cand), "%s/libaksum_rt.a", dir);
-        if (is_regular_file(cand)) {
-            snprintf(out_buf, out_sz, "%s", cand);
-            free(a_copy);
-            return true;
-        }
-        free(a_copy);
-    }
-
     const char *fallbacks[] = {
+        "/usr/lib/aksum/libaksum_rt.a",
+        "/usr/local/lib/aksum/libaksum_rt.a",
+        "/usr/local/lib/libaksum_rt.a",
         "c-compiler/build/libaksum_rt.a",
         "build/libaksum_rt.a",
         "./libaksum_rt.a"

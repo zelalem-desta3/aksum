@@ -1,0 +1,27 @@
+import "std/test";
+import "std/async";
+import "std/time";
+
+func main(): int {
+    test_suite_begin("net_unit");
+    var lp = async_loop_new();
+    test_check("loop_ok", lp != 0);
+    var lst = async_listen(lp, "127.0.0.1", 0, 8);
+    test_check("listen_ok", lst != 0);
+    var cli = async_connect(lp, "127.0.0.1", async_listener_port(lst));
+    var srv = 0;
+    var dl = time_monotonic_ms() + 1000;
+    while (srv == 0 && time_monotonic_ms() < dl) {
+        async_loop_poll(lp, 5);
+        srv = async_accept(lst);
+    }
+    test_check("accept_ok", srv != 0);
+    async_conn_write(cli, "PING");
+    dl = time_monotonic_ms() + 1000;
+    while (async_conn_available(srv) == 0 && time_monotonic_ms() < dl) {
+        async_loop_poll(lp, 5);
+    }
+    test_eq_s("roundtrip", async_conn_try_read(srv, 16), "PING");
+    async_loop_free(lp);
+    return 0;
+}

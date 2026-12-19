@@ -1,0 +1,17 @@
+[package]
+name = "sys"
+version = "0.1.0"
+entry = "src/main.ኣክ"
+lib = "src/lib.ኣክ"
+description = "AKSUM Native project"
+license = "MIT"
+
+[build]
+opt_level = 2
+target = "x86_64-linux"
+freestanding = true
+
+[test]
+dir = "tests"
+
+[dependencies]

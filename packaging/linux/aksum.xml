@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="text/x-aksum">
+    <comment>AKSUM source code</comment>
+    <comment xml:lang="am">የአክሱም ምንጭ ኮድ</comment>
+    <sub-class-of type="text/plain"/>
+    <glob pattern="*.ኣክ"/>
+    <glob pattern="*.ak"/>
+    <glob pattern="*.aks"/>
+    <glob pattern="*.aksum"/>
+  </mime-type>
+</mime-info>

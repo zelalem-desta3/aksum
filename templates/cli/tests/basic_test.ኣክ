@@ -1,0 +1,7 @@
+import "std/test";
+
+func main(): int {
+    test_suite_begin("basic");
+    test_eq_i("arithmetic", 2 + 2, 4);
+    return 0;
+}
