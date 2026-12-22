@@ -90,6 +90,35 @@ pub struct LimineRsdpResponse {
     pub address: u64,
 }
 
+@repr(C)
+pub struct LimineSmpRequestHeader {
+    pub id0: u64,
+    pub id1: u64,
+    pub id2: u64,
+    pub id3: u64,
+    pub revision: u64,
+    pub response: u64,
+    pub flags: u64,
+}
+
+@repr(C)
+pub struct LimineSmpInfo {
+    pub processor_id: u32,
+    pub lapic_id: u32,
+    pub reserved: u64,
+    pub goto_address: u64,
+    pub extra_argument: u64,
+}
+
+@repr(C)
+pub struct LimineSmpResponse {
+    pub revision: u64,
+    pub flags: u32,
+    pub bsp_lapic_id: u32,
+    pub cpu_count: u64,
+    pub cpus_ptr: u64,
+}
+
 pub func limine_revision_supported(rev: *LimineBaseRevision) -> bool {
     if rev == null { return false; }
     unsafe {

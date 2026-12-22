@@ -1,0 +1,29 @@
+// AKSUM OS 0.3 — System Info Ring-3 Application (canonical .ኣክ format)
+ጨምር "./user_rt.ak";
+
+@no_mangle
+pub ተግባር main() -> i32 {
+    rt_print("=== AKSUM OS 0.3 System Info (.ኣክ) ===\n");
+    ለውጥ buf: [u8; 64] = [0; 64];
+    unsafe {
+        ለውጥ n = rt_uname((&raw mut buf[0] as u64) as *mut u8, 64);
+        ከሆነ n > 0 {
+            rt_print("OS: ");
+            rt_write(1, (&raw buf[0] as u64) as *u8, n as u64);
+            rt_print("\n");
+        }
+        ለውጥ pid = rt_getpid();
+        ለውጥ pbuf: [u8; 24] = [0; 24];
+        ለውጥ pn = rt_fmt_u64(pid as u64, (&raw mut pbuf[0] as u64) as *mut u8, 24);
+        rt_print("PID: ");
+        rt_write(1, (&raw pbuf[0] as u64) as *u8, pn);
+        rt_print("\n");
+        ለውጥ devs = aksum_syscall0(USYS_DEVINFO);
+        ለውጥ dn = rt_fmt_u64(devs as u64, (&raw mut pbuf[0] as u64) as *mut u8, 24);
+        rt_print("Devices: ");
+        rt_write(1, (&raw pbuf[0] as u64) as *u8, dn);
+        rt_print("\n");
+    }
+    rt_exit(0);
+    ተመለስ 0;
+}

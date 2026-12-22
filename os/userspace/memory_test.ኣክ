@@ -1,0 +1,30 @@
+// AKSUM OS 0.3 — Memory Test Ring-3 Application (canonical .ኣክ format)
+ጨምር "./user_rt.ak";
+
+@no_mangle
+pub ተግባር main() -> i32 {
+    rt_print("=== AKSUM OS 0.3 Memory Test (.ኣክ) ===\n");
+    ለውጥ p1 = rt_alloc(128) as *mut u8;
+    ለውጥ p2 = rt_alloc(256) as *mut u8;
+    ከሆነ p1 == null || p2 == null {
+        rt_print("[FAIL] rt_alloc returned null\n");
+        rt_exit(1);
+    }
+    rt_memset(p1, 0x5A, 128);
+    rt_memset(p2, 0xA5, 256);
+    unsafe {
+        ከሆነ volatile_read8(p1 as *u8) != 0x5A || volatile_read8((p2 as u64 + 255) as *u8) != 0xA5 {
+            rt_print("[FAIL] memory integrity check failed\n");
+            rt_exit(2);
+        }
+        // Verify W^X guard rejects RWX mmap request (PROT_WRITE|PROT_EXEC = 6)
+        ለውጥ bad_wx = aksum_syscall3(USYS_MMAP, 0, 4096, 6);
+        ከሆነ bad_wx >= 0 {
+            rt_print("[FAIL] W^X mmap was not rejected\n");
+            rt_exit(3);
+        }
+    }
+    rt_print("[PASS] Ring-3 allocation, R/W integrity, and W^X enforcement OK\n");
+    rt_exit(0);
+    ተመለስ 0;
+}

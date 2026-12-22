@@ -334,5 +334,5 @@ pub unsafe func cpu_detect_features() -> u32 {
 }
 
 pub unsafe func cpu_rdtsc() -> u64 {
-    return rdmsr(0x10);
+    return rdtsc();
 }

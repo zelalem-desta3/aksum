@@ -312,3 +312,78 @@ pub func vfs_unlink(v: *mut VfsState, path: str) -> bool {
     }
     return true;
 }
+
+pub func vfs_is_valid_path(path: *u8) -> bool {
+    if path == null { return false; }
+    unsafe {
+        var i: u64 = 0;
+        while i < 64 {
+            let c = volatile_read8((path as u64 + i) as *u8);
+            if c == 0 { return i > 0; }
+            if c == 46 && volatile_read8((path as u64 + i + 1) as *u8) == 46 {
+                return false; // reject ".." traversal
+            }
+            i += 1;
+        }
+    }
+    return false;
+}
+
+pub func vfs_mkdir_cstr(v: *mut VfsState, path: *u8) -> i32 {
+    if v == null || !vfs_is_valid_path(path) { return -1; }
+    var clean = path;
+    unsafe {
+        while volatile_read8(clean) == 47 { clean = (clean as u64 + 1) as *u8; }
+        if volatile_read8(clean) == 0 { return 0; }
+        var i: u64 = 1;
+        while i < VFS_MAX_NODES {
+            if (*v).nodes[i].in_use != 0 {
+                let nm = ((v as u64) + i * 1080 + 24) as *u8;
+                if vfs_cstr_eq(nm, clean, VFS_MAX_NAME) {
+                    return i as i32;
+                }
+            }
+            i += 1;
+        }
+        i = 1;
+        while i < VFS_MAX_NODES {
+            if (*v).nodes[i].in_use == 0 {
+                (*v).nodes[i].in_use = 1;
+                (*v).nodes[i].kind = VFS_TYPE_DIR;
+                (*v).nodes[i].parent_ino = 0;
+                (*v).nodes[i].size = 0;
+                (*v).nodes[i].mode = 0x1ED;
+                let dst = ((v as u64) + i * 1080 + 24) as *mut u8;
+                vfs_copy_name(dst, clean, VFS_MAX_NAME);
+                (*v).node_count += 1;
+                return i as i32;
+            }
+            i += 1;
+        }
+    }
+    return -1;
+}
+
+pub func vfs_unlink_cstr(v: *mut VfsState, path: *u8) -> bool {
+    if v == null || !vfs_is_valid_path(path) { return false; }
+    var clean = path;
+    unsafe {
+        while volatile_read8(clean) == 47 { clean = (clean as u64 + 1) as *u8; }
+        if volatile_read8(clean) == 0 { return false; } // cannot unlink root '/'
+        var i: u64 = 1;
+        while i < VFS_MAX_NODES {
+            if (*v).nodes[i].in_use != 0 {
+                let nm = ((v as u64) + i * 1080 + 24) as *u8;
+                if vfs_cstr_eq(nm, clean, VFS_MAX_NAME) {
+                    (*v).nodes[i].in_use = 0;
+                    (*v).nodes[i].size = 0;
+                    if (*v).node_count > 1 { (*v).node_count -= 1; }
+                    return true;
+                }
+            }
+            i += 1;
+        }
+    }
+    return false;
+}
+

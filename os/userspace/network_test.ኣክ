@@ -1,0 +1,27 @@
+// AKSUM OS 0.3 — Network Test Ring-3 Application (canonical .ኣክ format)
+ጨምር "./user_rt.ak";
+
+@no_mangle
+pub ተግባር main() -> i32 {
+    rt_print("=== AKSUM OS 0.3 Network Test (.ኣክ) ===\n");
+    ለውጥ sock = rt_socket(2); // SOCK_DGRAM (UDP)
+    ከሆነ sock < 0 {
+        rt_print("[FAIL] rt_socket(UDP) failed\n");
+        rt_exit(1);
+    }
+    // 10.0.2.2 = 0x0A000202, port 9999
+    ለውጥ cr = rt_connect(sock, 0x0A000202, 9999);
+    ከሆነ cr != 0 {
+        rt_print("[FAIL] rt_connect failed\n");
+        rt_exit(2);
+    }
+    ለውጥ msg = "AKSUM-NET-03" as *u8;
+    ለውጥ sn = rt_send(sock, msg, 12);
+    ከሆነ sn != 12 {
+        rt_print("[FAIL] rt_send failed\n");
+        rt_exit(3);
+    }
+    rt_print("[PASS] Ring-3 UDP socket connect/send OK\n");
+    rt_exit(0);
+    ተመለስ 0;
+}

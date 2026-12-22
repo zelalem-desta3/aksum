@@ -32,10 +32,21 @@ for app in "${APPS[@]}"; do
     echo "[USERSPACE] Built ${OUT_DIR}/${app}.elf ($(wc -c < "${OUT_DIR}/${app}.elf") bytes)"
 done
 
-# Build canonical .ኣክ native Ge'ez Ring-3 application
-"${AKSUM}" build "${US_DIR}/selam_demo.ኣክ" "${US_DIR}/crt0.s" \
-    --target x86_64-none-elf --freestanding --no-stdlib \
-    -T "${US_DIR}/user.ld" -e _start \
-    -o "${OUT_DIR}/selam_demo.elf"
-echo "[USERSPACE] Built ${OUT_DIR}/selam_demo.elf ($(wc -c < "${OUT_DIR}/selam_demo.elf") bytes)"
+# Build all 6 canonical .ኣክ native Ge'ez Ring-3 applications
+GEEZ_APPS=(
+    selam_demo
+    system_info
+    memory_test
+    process_test
+    file_test
+    network_test
+)
+
+for app in "${GEEZ_APPS[@]}"; do
+    "${AKSUM}" build "${US_DIR}/${app}.ኣክ" "${US_DIR}/crt0.s" \
+        --target x86_64-none-elf --freestanding --no-stdlib \
+        -T "${US_DIR}/user.ld" -e _start \
+        -o "${OUT_DIR}/${app}.elf"
+    echo "[USERSPACE] Built ${OUT_DIR}/${app}.elf ($(wc -c < "${OUT_DIR}/${app}.elf") bytes)"
+done
 

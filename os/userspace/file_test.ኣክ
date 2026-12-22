@@ -1,0 +1,31 @@
+// AKSUM OS 0.3 — Filesystem Test Ring-3 Application (canonical .ኣክ format)
+ጨምር "./user_rt.ak";
+
+@no_mangle
+pub ተግባር main() -> i32 {
+    rt_print("=== AKSUM OS 0.3 File Test (.ኣክ) ===\n");
+    // VFS_O_CREAT | VFS_O_RDWR = 0x42
+    ለውጥ fd = rt_open("/u_test.txt", 0x42);
+    ከሆነ fd < 0 {
+        rt_print("[FAIL] rt_open failed\n");
+        rt_exit(1);
+    }
+    ለውጥ msg = "AKSUM-VFS-03" as *u8;
+    ለውጥ wn = rt_write(fd, msg, 12);
+    rt_close(fd);
+    ከሆነ wn != 12 {
+        rt_print("[FAIL] rt_write failed\n");
+        rt_exit(2);
+    }
+    // Verify kernel rejects invalid user pointer on write
+    unsafe {
+        ለውጥ bad = aksum_syscall3(USYS_WRITE, 1, 0xffffffff80000000, 8);
+        ከሆነ bad >= 0 {
+            rt_print("[FAIL] kernel pointer write was not rejected\n");
+            rt_exit(3);
+        }
+    }
+    rt_print("[PASS] VFS open/write/close and invalid pointer rejection OK\n");
+    rt_exit(0);
+    ተመለስ 0;
+}

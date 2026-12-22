@@ -1,0 +1,28 @@
+// AKSUM OS 0.3 — Process & Scheduling Test Ring-3 Application (canonical .ኣክ format)
+ጨምር "./user_rt.ak";
+
+@no_mangle
+pub ተግባር main() -> i32 {
+    rt_print("=== AKSUM OS 0.3 Process Test (.ኣክ) ===\n");
+    ለውጥ pid = rt_getpid();
+    ለውጥ sum: u64 = 0;
+    ለውጥ i: u64 = 1;
+    እስከ i <= 10 {
+        sum += i;
+        rt_yield();
+        i += 1;
+    }
+    ከሆነ sum != 55 {
+        rt_print("[FAIL] yield loop invariant broken\n");
+        rt_exit(1);
+    }
+    ለውጥ buf: [u8; 24] = [0; 24];
+    unsafe {
+        ለውጥ n = rt_fmt_u64(pid as u64, (&raw mut buf[0] as u64) as *mut u8, 24);
+        rt_print("[PASS] PID=");
+        rt_write(1, (&raw buf[0] as u64) as *u8, n);
+        rt_print(" completed 10 cooperative yields (sum=55)\n");
+    }
+    rt_exit(0);
+    ተመለስ 0;
+}

@@ -9,6 +9,18 @@ pub const CAP_SYS_ADMIN: u64    = 1 << 2;
 pub const CAP_SETUID: u64       = 1 << 3;
 pub const CAP_SYS_MODULE: u64   = 1 << 4;
 pub const CAP_AUDIT_WRITE: u64  = 1 << 5;
+pub const CAP_DEV_DISK: u64     = 1 << 6;
+pub const CAP_DEV_NET: u64      = 1 << 7;
+pub const CAP_NET_BIND_LOW: u64 = 1 << 8;
+pub const CAP_PROC_MIGRATE: u64 = 1 << 9;
+
+@repr(C)
+pub struct ProcLimits {
+    pub max_mem_pages: u64,
+    pub max_open_fds: u32,
+    pub max_sockets: u32,
+    pub max_cpu_ticks: u64,
+}
 
 pub const MAX_AUDIT_RECS: u64   = 32;
 

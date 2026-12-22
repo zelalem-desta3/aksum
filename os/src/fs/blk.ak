@@ -4,6 +4,8 @@
 pub const BLK_DEV_RAMDISK: u32 = 1;
 pub const BLK_DEV_ATA: u32     = 2;
 pub const BLK_DEV_VIRTIO: u32  = 3;
+pub const BLK_DEV_AHCI: u32    = 4;
+pub const BLK_DEV_NVME: u32    = 5;
 
 pub const MAX_BLK_DEVS: u64     = 4;
 pub const MAX_GPT_PARTS: u64    = 8;

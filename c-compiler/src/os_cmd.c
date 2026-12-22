@@ -26,6 +26,7 @@ static void print_os_usage(void) {
     printf("  aksum os run [--dir <path>] [--machine=qemu] [--dry-run] Launch or inspect QEMU run\n");
     printf("  aksum os debug [--dir <path>] [--dry-run]               Launch QEMU + GDB stub session\n");
     printf("  aksum os test [--dir <path>]                            Validate kernel ELF, ISO, and OS tests\n");
+    printf("  aksum os validate-boot [--dir <path>] [--iso <path>]    Validate Limine config, paths, BIOS/UEFI files\n");
     printf("  aksum os clean [--dir <path>]                           Clean OS build artifacts\n");
     printf("  aksum os info [--dir <path>]                            Show OS manifest and host tool status\n");
 }
@@ -114,10 +115,13 @@ static bool find_ovmf_firmware(char *out_buf, size_t out_sz) {
 
 static bool find_limine_cd_files(char *bios_cd, size_t bsz, char *uefi_cd, size_t usz,
                                  char *bootx64, size_t xsz) {
+    const char *env_dir = getenv("LIMINE_DIR");
     const char *dirs[] = {
+        env_dir,
         "/usr/share/limine",
         "/usr/local/share/limine",
         "/opt/limine",
+        "/tmp/limine",
         "limine",
         "boot/limine",
         NULL
@@ -125,7 +129,8 @@ static bool find_limine_cd_files(char *bios_cd, size_t bsz, char *uefi_cd, size_
     bios_cd[0] = '\0';
     uefi_cd[0] = '\0';
     bootx64[0] = '\0';
-    for (int i = 0; dirs[i]; i++) {
+    for (int i = 0; i < 7; i++) {
+        if (!dirs[i] || !dirs[i][0]) continue;
         char p1[1024], p2[1024], p3[1024];
         snprintf(p1, sizeof(p1), "%s/limine-bios-cd.bin", dirs[i]);
         snprintf(p2, sizeof(p2), "%s/limine-uefi-cd.bin", dirs[i]);
@@ -138,6 +143,370 @@ static bool find_limine_cd_files(char *bios_cd, size_t bsz, char *uefi_cd, size_
         }
     }
     return false;
+}
+
+static bool find_limine_bios_sys(char *out_buf, size_t osz) {
+    const char *env_dir = getenv("LIMINE_DIR");
+    const char *dirs[] = {
+        env_dir,
+        "/usr/share/limine",
+        "/usr/local/share/limine",
+        "/opt/limine",
+        "/tmp/limine",
+        "limine",
+        "boot/limine",
+        NULL
+    };
+    out_buf[0] = '\0';
+    for (int i = 0; i < 7; i++) {
+        if (!dirs[i] || !dirs[i][0]) continue;
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/limine-bios.sys", dirs[i]);
+        if (os_file_exists(p)) {
+            snprintf(out_buf, osz, "%s", p);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool iso_entry_name_match(const uint8_t *rec, size_t rec_len, const char *want) {
+    uint8_t nlen = rec[32];
+    size_t wlen = strlen(want);
+    /* Check Rock Ridge NM entry first */
+    size_t su = 33u + nlen + ((nlen & 1u) ? 0u : 1u);
+    char rr[128];
+    size_t rpos = 0;
+    while (su + 4 <= rec_len) {
+        uint8_t slen = rec[su + 2];
+        if (slen < 4 || su + slen > rec_len) break;
+        if (rec[su] == 'N' && rec[su + 1] == 'M' && slen > 5) {
+            size_t nb = (size_t)(slen - 5);
+            for (size_t k = 0; k < nb && rpos + 1 < sizeof(rr); k++) {
+                rr[rpos++] = (char)rec[su + 5 + k];
+            }
+        }
+        su += slen;
+    }
+    if (rpos > 0) {
+        rr[rpos] = '\0';
+        if (rpos == wlen) {
+            bool eq = true;
+            for (size_t i = 0; i < wlen; i++) {
+                if (tolower((unsigned char)rr[i]) != tolower((unsigned char)want[i])) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq) return true;
+        }
+    }
+    /* Standard ECMA-119 fallback (strip ';1' and normalize '_' vs '-') */
+    char base[128];
+    size_t blen = 0;
+    for (size_t i = 0; i < nlen && blen + 1 < sizeof(base); i++) {
+        char c = (char)rec[33 + i];
+        if (c == ';') break;
+        base[blen++] = c;
+    }
+    base[blen] = '\0';
+    if (blen != wlen) return false;
+    for (size_t i = 0; i < wlen; i++) {
+        char a = (char)tolower((unsigned char)base[i]);
+        char b = (char)tolower((unsigned char)want[i]);
+        if (a == '_') a = '-';
+        if (b == '_') b = '-';
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static bool iso_find_child(FILE *f, uint32_t dir_lba, uint32_t dir_len, const char *name,
+                           uint32_t *out_lba, uint32_t *out_len, bool *out_is_dir) {
+    uint32_t secs = (dir_len + 2047u) / 2048u;
+    if (secs == 0) secs = 1u;
+    if (secs > 16u) secs = 16u;
+    uint8_t sec[2048];
+    for (uint32_t s = 0; s < secs; s++) {
+        if (fseek(f, (long)(dir_lba + s) * 2048L, SEEK_SET) != 0) return false;
+        if (fread(sec, 1, 2048, f) != 2048) return false;
+        size_t off = 0;
+        while (off + 33 < 2048 && sec[off] > 0) {
+            uint8_t rlen = sec[off];
+            if (off + rlen > 2048) break;
+            if (iso_entry_name_match(sec + off, rlen, name)) {
+                if (out_lba) *out_lba = rd_le32(sec + off + 2);
+                if (out_len) *out_len = rd_le32(sec + off + 10);
+                if (out_is_dir) *out_is_dir = (sec[off + 25] & 0x02) != 0;
+                return true;
+            }
+            off += rlen;
+        }
+    }
+    return false;
+}
+
+static bool iso_resolve_path(FILE *f, uint32_t root_lba, uint32_t root_len, const char *path,
+                             uint32_t *out_lba, uint32_t *out_len, bool *out_is_dir) {
+    uint32_t cur_lba = root_lba, cur_len = root_len;
+    bool cur_dir = true;
+    const char *p = path;
+    while (*p == '/') p++;
+    if (!*p) {
+        if (out_lba) *out_lba = cur_lba;
+        if (out_len) *out_len = cur_len;
+        if (out_is_dir) *out_is_dir = true;
+        return true;
+    }
+    while (*p) {
+        char comp[128];
+        size_t cl = 0;
+        while (*p && *p != '/' && cl + 1 < sizeof(comp)) comp[cl++] = *p++;
+        comp[cl] = '\0';
+        while (*p == '/') p++;
+        if (strcmp(comp, "..") == 0) return false;
+        if (!cur_dir) return false;
+        if (!iso_find_child(f, cur_lba, cur_len, comp, &cur_lba, &cur_len, &cur_dir)) return false;
+    }
+    if (out_lba) *out_lba = cur_lba;
+    if (out_len) *out_len = cur_len;
+    if (out_is_dir) *out_is_dir = cur_dir;
+    return true;
+}
+
+static bool validate_limine_config_text(const char *txt, char *out_kpath, size_t kpsz, DiagList *diags) {
+    out_kpath[0] = '\0';
+    bool has_protocol_limine = false;
+    bool has_path = false;
+    const char *p = txt;
+    while (*p) {
+        char line[512];
+        size_t n = 0;
+        while (*p && *p != '\n' && *p != '\r' && n + 1 < sizeof(line)) line[n++] = *p++;
+        line[n] = '\0';
+        while (*p == '\n' || *p == '\r') p++;
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s || *s == '#') continue;
+
+        if (strncmp(s, "protocol:", 9) == 0) {
+            char *v = s + 9;
+            while (*v == ' ' || *v == '\t') v++;
+            if (strcmp(v, "limine") == 0) {
+                has_protocol_limine = true;
+            } else {
+                if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                    "Unsupported Limine boot protocol '%s' (expected 'limine')", v);
+                return false;
+            }
+        } else if (strncmp(s, "path:", 5) == 0 || strncmp(s, "kernel_path:", 12) == 0) {
+            char *v = strchr(s, ':') + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            if (strncmp(v, "boot():/", 8) == 0) {
+                v += 7; /* keep leading '/' */
+            } else if (v[0] == '/') {
+                /* OK */
+            } else {
+                if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                    "Invalid Limine kernel path '%s' (must start with 'boot():/' or '/')", v);
+                return false;
+            }
+            if (strstr(v, "..") != NULL) {
+                if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                    "Invalid Limine kernel path '%s': parent traversal '..' forbidden", v);
+                return false;
+            }
+            if (strlen(v) < 2) {
+                if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                    "Empty Limine kernel path");
+                return false;
+            }
+            snprintf(out_kpath, kpsz, "%s", v);
+            has_path = true;
+        }
+    }
+    if (!has_protocol_limine) {
+        if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                            "limine.conf missing 'protocol: limine' directive");
+        return false;
+    }
+    if (!has_path) {
+        if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                            "limine.conf missing 'path:' / 'kernel_path:' directive");
+        return false;
+    }
+    return true;
+}
+
+static bool os_validate_limine_boot(const char *dir, const char *iso_path, DiagList *diags) {
+    char conf_path[1024], elf_path[1024];
+    if (dir && dir[0]) {
+        snprintf(conf_path, sizeof(conf_path), "%s/limine.conf", dir);
+        snprintf(elf_path, sizeof(elf_path), "%s/target/aksum-kernel.elf", dir);
+    } else {
+        snprintf(conf_path, sizeof(conf_path), "limine.conf");
+        snprintf(elf_path, sizeof(elf_path), "target/aksum-kernel.elf");
+    }
+
+    bool ok = true;
+    char kpath_in_cfg[256] = "";
+    /* 1. Validate limine.conf */
+    if (!os_file_exists(conf_path)) {
+        if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                            "Missing Limine boot configuration: %s", conf_path);
+        ok = false;
+    } else {
+        FILE *fc = fopen(conf_path, "rb");
+        if (!fc) {
+            if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                "Cannot open Limine config: %s", conf_path);
+            ok = false;
+        } else {
+            fseek(fc, 0, SEEK_END);
+            long sz = ftell(fc);
+            fseek(fc, 0, SEEK_SET);
+            if (sz <= 0 || sz > 65536) {
+                if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                    "Limine config '%s' is empty or oversized (%ld B)", conf_path, sz);
+                ok = false;
+            } else {
+                char *txt = (char *)ak_malloc((size_t)sz + 1);
+                if (fread(txt, 1, (size_t)sz, fc) != (size_t)sz) {
+                    ok = false;
+                } else {
+                    txt[sz] = '\0';
+                    if (!validate_limine_config_text(txt, kpath_in_cfg, sizeof(kpath_in_cfg), diags)) {
+                        ok = false;
+                    }
+                }
+                free(txt);
+            }
+            fclose(fc);
+        }
+    }
+
+    /* 2. Validate kernel ELF */
+    if (!os_file_exists(elf_path)) {
+        if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                            "Missing kernel image: %s", elf_path);
+        ok = false;
+    } else {
+        OsKernelElfInfo kinfo;
+        if (!os_verify_kernel_elf(elf_path, &kinfo, diags)) {
+            ok = false;
+        } else if (!kinfo.higher_half_entry || !kinfo.has_limine_section) {
+            if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                "Kernel ELF '%s' missing higher-half entry or .limine_requests section", elf_path);
+            ok = false;
+        }
+    }
+
+    /* 3. Validate BIOS & UEFI Limine boot files */
+    char bios_cd[1024], uefi_cd[1024], bootx64[1024], bios_sys[1024];
+    bool has_cd = find_limine_cd_files(bios_cd, sizeof(bios_cd), uefi_cd, sizeof(uefi_cd), bootx64, sizeof(bootx64));
+    bool has_sys = find_limine_bios_sys(bios_sys, sizeof(bios_sys));
+    if (!has_cd) {
+        if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                            "Missing Limine BIOS/UEFI CD images (limine-bios-cd.bin / limine-uefi-cd.bin); set LIMINE_DIR");
+        ok = false;
+    }
+    if (!has_sys) {
+        if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                            "Missing Limine BIOS stage file (limine-bios.sys)");
+        ok = false;
+    }
+    if (has_cd && !bootx64[0]) {
+        if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                            "Missing Limine UEFI bootloader binary (BOOTX64.EFI)");
+        ok = false;
+    }
+
+    /* 4. Validate ISO image contents (BIOS + UEFI + config path resolution) if provided */
+    if (iso_path && iso_path[0]) {
+        FILE *fi = fopen(iso_path, "rb");
+        if (!fi) {
+            if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                "Missing ISO image: %s", iso_path);
+            ok = false;
+        } else {
+            fseek(fi, 0, SEEK_END);
+            long isz = ftell(fi);
+            fseek(fi, 0, SEEK_SET);
+            if (isz < 20L * 2048L) {
+                if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                    "ISO image '%s' is truncated (%ld B)", iso_path, isz);
+                ok = false;
+            } else {
+                uint8_t pvd[2048];
+                fseek(fi, 16L * 2048L, SEEK_SET);
+                if (fread(pvd, 1, 2048, fi) != 2048 || pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5) != 0) {
+                    if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                        "ISO image '%s' has invalid ECMA-119 PVD", iso_path);
+                    ok = false;
+                } else {
+                    uint32_t root_lba = rd_le32(pvd + 156 + 2);
+                    uint32_t root_len = rd_le32(pvd + 156 + 10);
+                    uint32_t flba = 0, flen = 0;
+                    bool fdir = false;
+                    const char *kcheck = kpath_in_cfg[0] ? kpath_in_cfg : "/boot/aksum-kernel.elf";
+                    if (!iso_resolve_path(fi, root_lba, root_len, kcheck, &flba, &flen, &fdir) || fdir || flen < 64) {
+                        if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                            "ISO missing configured kernel path '%s'", kcheck);
+                        ok = false;
+                    }
+                    if (!iso_resolve_path(fi, root_lba, root_len, "/boot/limine/limine.conf", &flba, &flen, &fdir) || fdir) {
+                        if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                            "ISO missing /boot/limine/limine.conf");
+                        ok = false;
+                    }
+                    if (!iso_resolve_path(fi, root_lba, root_len, "/boot/limine/limine-bios.sys", &flba, &flen, &fdir) || fdir) {
+                        if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                            "ISO missing BIOS file /boot/limine/limine-bios.sys");
+                        ok = false;
+                    }
+                    if (!iso_resolve_path(fi, root_lba, root_len, "/EFI/BOOT/BOOTX64.EFI", &flba, &flen, &fdir) || fdir) {
+                        if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                            "ISO missing UEFI bootloader /EFI/BOOT/BOOTX64.EFI");
+                        ok = false;
+                    }
+                    /* Check El-Torito Boot Record Volume Descriptor (sector 17) */
+                    uint8_t br[2048];
+                    fseek(fi, 17L * 2048L, SEEK_SET);
+                    if (fread(br, 1, 2048, fi) != 2048 || br[0] != 0 || memcmp(br + 1, "CD001", 5) != 0 ||
+                        memcmp(br + 7, "EL TORITO SPECIFICATION", 23) != 0) {
+                        if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
+                                            "ISO missing El-Torito BIOS/UEFI boot record (sector 17)");
+                        ok = false;
+                    }
+                }
+            }
+            fclose(fi);
+        }
+    }
+    return ok;
+}
+
+static int os_cmd_validate_boot(const char *dir, const char *iso_path) {
+    DiagList diags;
+    diag_list_init(&diags);
+    bool ok = os_validate_limine_boot(dir, iso_path, &diags);
+    if (!ok) {
+        diag_print_all(&diags, dir ? dir : "limine.conf");
+        diag_list_free(&diags);
+        fprintf(stderr, "Limine boot validation: FAIL\n");
+        return 1;
+    }
+    char bios_cd[1024], uefi_cd[1024], bootx64[1024], bios_sys[1024];
+    find_limine_cd_files(bios_cd, sizeof(bios_cd), uefi_cd, sizeof(uefi_cd), bootx64, sizeof(bootx64));
+    find_limine_bios_sys(bios_sys, sizeof(bios_sys));
+    printf("Limine boot validation: PASS\n");
+    printf("  BIOS cd  : %s\n", bios_cd);
+    printf("  BIOS sys : %s\n", bios_sys);
+    printf("  UEFI cd  : %s\n", uefi_cd);
+    printf("  BOOTX64  : %s\n", bootx64);
+    if (iso_path && iso_path[0]) printf("  ISO      : %s (PVD + El-Torito + BIOS/UEFI + kernel verified)\n", iso_path);
+    diag_list_free(&diags);
+    return 0;
 }
 
 bool os_verify_kernel_elf(const char *elf_path, OsKernelElfInfo *out_info, DiagList *diags) {
@@ -501,12 +870,23 @@ bool os_verify_iso9660(const char *iso_path, DiagList *diags) {
                             "ISO '%s' too small (%ld bytes)", iso_path, sz);
         return false;
     }
-    uint8_t pvd[2048], term[2048];
+    uint8_t pvd[2048] = {0};
+    bool has_pvd = false;
+    bool has_term = false;
     fseek(f, 16L * 2048L, SEEK_SET);
-    if (fread(pvd, 1, 2048, f) != 2048) { fclose(f); return false; }
-    if (fread(term, 1, 2048, f) != 2048) { fclose(f); return false; }
-    if (pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5) != 0 ||
-        term[0] != 0xFF || memcmp(term + 1, "CD001", 5) != 0) {
+    for (int s = 16; s < 32; s++) {
+        uint8_t vd[2048];
+        if (fread(vd, 1, 2048, f) != 2048) { fclose(f); return false; }
+        if (memcmp(vd + 1, "CD001", 5) != 0) break;
+        if (vd[0] == 1 && !has_pvd) {
+            memcpy(pvd, vd, 2048);
+            has_pvd = true;
+        } else if (vd[0] == 0xFF) {
+            has_term = true;
+            break;
+        }
+    }
+    if (!has_pvd || !has_term) {
         fclose(f);
         if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
                             "ISO '%s' missing valid ECMA-119 PVD/Terminator", iso_path);
@@ -521,56 +901,27 @@ bool os_verify_iso9660(const char *iso_path, DiagList *diags) {
         return false;
     }
     uint32_t root_lba = rd_le32(pvd + 156 + 2);
-    uint8_t dir_sec[2048];
-    fseek(f, (long)root_lba * 2048L, SEEK_SET);
-    if (fread(dir_sec, 1, 2048, f) != 2048) { fclose(f); return false; }
-
-    uint32_t boot_lba = 0;
-    size_t pos = 0;
-    while (pos + 33 < 2048 && dir_sec[pos] > 0) {
-        uint8_t rlen = dir_sec[pos];
-        uint8_t nlen = dir_sec[pos + 32];
-        if (pos + rlen > 2048) break;
-        if (nlen == 4 && memcmp(dir_sec + pos + 33, "BOOT", 4) == 0) {
-            boot_lba = rd_le32(dir_sec + pos + 2);
-            break;
-        }
-        pos += rlen;
+    uint32_t root_len = rd_le32(pvd + 156 + 10);
+    uint32_t klba = 0, klen = 0;
+    bool kdir = false;
+    bool found_path = iso_resolve_path(f, root_lba, root_len, "/boot/aksum-kernel.elf", &klba, &klen, &kdir);
+    if (!found_path) {
+        found_path = iso_resolve_path(f, root_lba, root_len, "/BOOT/AKSUM_KERNEL.ELF", &klba, &klen, &kdir);
     }
-    if (boot_lba == 0) {
-        fclose(f);
-        if (diags) diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
-                            "ISO '%s' missing /BOOT directory", iso_path);
-        return false;
-    }
-
-    fseek(f, (long)boot_lba * 2048L, SEEK_SET);
-    if (fread(dir_sec, 1, 2048, f) != 2048) { fclose(f); return false; }
     bool found_kernel = false;
-    pos = 0;
-    while (pos + 33 < 2048 && dir_sec[pos] > 0) {
-        uint8_t rlen = dir_sec[pos];
-        uint8_t nlen = dir_sec[pos + 32];
-        if (pos + rlen > 2048) break;
-        if (nlen >= 16 && memcmp(dir_sec + pos + 33, "AKSUM_KERNEL.ELF", 16) == 0) {
-            uint32_t klba = rd_le32(dir_sec + pos + 2);
-            uint32_t klen = rd_le32(dir_sec + pos + 10);
-            if (klba > 0 && klen >= 64 && (uint64_t)(klba) * 2048ULL + klen <= (uint64_t)sz) {
-                uint8_t eh[4] = {0};
-                fseek(f, (long)klba * 2048L, SEEK_SET);
-                if (fread(eh, 1, 4, f) == 4 &&
-                    eh[0] == 0x7F && eh[1] == 'E' && eh[2] == 'L' && eh[3] == 'F') {
-                    found_kernel = true;
-                }
-            }
-            break;
+    if (found_path && !kdir && klba > 0 && klen >= 64 &&
+        (uint64_t)klba * 2048ULL + klen <= (uint64_t)sz) {
+        uint8_t eh[4] = {0};
+        fseek(f, (long)klba * 2048L, SEEK_SET);
+        if (fread(eh, 1, 4, f) == 4 &&
+            eh[0] == 0x7F && eh[1] == 'E' && eh[2] == 'L' && eh[3] == 'F') {
+            found_kernel = true;
         }
-        pos += rlen;
     }
     fclose(f);
     if (!found_kernel && diags) {
         diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
-                 "ISO '%s' missing valid /BOOT/AKSUM_KERNEL.ELF", iso_path);
+                 "ISO '%s' missing valid /boot/aksum-kernel.elf", iso_path);
     }
     return found_kernel;
 }
@@ -860,6 +1211,9 @@ static int os_cmd_build(const char *argv0, const char *dir, const char *out_elf,
     if (force) bargs[n++] = "--force";
     bargs[n++] = "-o";
     bargs[n++] = (char *)eff_out;
+    if (os_file_exists("target/aksum_mbedtls_bundle.o")) {
+        bargs[n++] = "target/aksum_mbedtls_bundle.o";
+    }
     bargs[n] = NULL;
 
     int ec = -1;
@@ -950,6 +1304,10 @@ static int os_cmd_image(const char *argv0, const char *dir, const char *out_iso)
         }
         copy_file_bytes(bios_cd, "target/iso_root/boot/limine/limine-bios-cd.bin");
         copy_file_bytes(uefi_cd, "target/iso_root/boot/limine/limine-uefi-cd.bin");
+        char bios_sys[1024];
+        if (find_limine_bios_sys(bios_sys, sizeof(bios_sys))) {
+            copy_file_bytes(bios_sys, "target/iso_root/boot/limine/limine-bios.sys");
+        }
         if (bootx64[0]) {
             copy_file_bytes(bootx64, "target/iso_root/EFI/BOOT/BOOTX64.EFI");
         }
@@ -1257,6 +1615,9 @@ int os_cmd_dispatch(int argc, char **argv) {
     }
     if (strcmp(sub, "test") == 0) {
         return os_cmd_test(argv[0], dir ? dir : init_name);
+    }
+    if (strcmp(sub, "validate-boot") == 0) {
+        return os_cmd_validate_boot(dir ? dir : init_name, out_path);
     }
     if (strcmp(sub, "clean") == 0) {
         return os_cmd_clean(dir ? dir : init_name);

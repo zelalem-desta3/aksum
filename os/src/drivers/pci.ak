@@ -72,21 +72,43 @@ pub unsafe func pci_read32(bus: u8, dev: u8, fn_num: u8, offset: u8) -> u32 {
     return inl(PCI_CONFIG_DATA_PORT);
 }
 
+pub unsafe func pci_write32(bus: u8, dev: u8, fn_num: u8, offset: u8, val: u32) -> void {
+    outl(PCI_CONFIG_ADDR_PORT, pci_cfg_addr(bus, dev, fn_num, offset));
+    outl(PCI_CONFIG_DATA_PORT, val);
+}
+
+pub unsafe func pci_enable_bus_master(bus: u8, dev: u8, fn_num: u8) -> u32 {
+    let cmd = pci_read32(bus, dev, fn_num, 0x04);
+    let updated = cmd | 0x07; // I/O + Memory Space + Bus Master Enable
+    pci_write32(bus, dev, fn_num, 0x04, updated);
+    return updated;
+}
+
 pub unsafe func pci_scan_bus(bus: u8, out_arr: *mut PciDevice, cap: u64) -> u64 {
     if out_arr == null || cap == 0 { return 0; }
     var count: u64 = 0;
     var dev: u8 = 0;
     while dev < 32 && count < cap {
-        let r0 = pci_read32(bus, dev, 0, 0x00);
-        if (r0 & 0xFFFF) != 0xFFFF {
-            let r2 = pci_read32(bus, dev, 0, 0x08);
-            let r3 = pci_read32(bus, dev, 0, 0x0C);
-            let b0 = pci_read32(bus, dev, 0, 0x10);
-            let b1 = pci_read32(bus, dev, 0, 0x14);
-            let r3c = pci_read32(bus, dev, 0, 0x3C);
-            let slot = (out_arr as u64 + count * 20) as *mut PciDevice;
-            if pci_decode_header(bus, dev, 0, r0, r2, r3, b0, b1, r3c, slot) {
-                count += 1;
+        let r0_0 = pci_read32(bus, dev, 0, 0x00);
+        if (r0_0 & 0xFFFF) != 0xFFFF {
+            let r3_0 = pci_read32(bus, dev, 0, 0x0C);
+            var max_fn: u8 = 1;
+            if ((r3_0 >> 16) & 0x80) != 0 { max_fn = 8; }
+            var fn_i: u8 = 0;
+            while fn_i < max_fn && count < cap {
+                let r0 = pci_read32(bus, dev, fn_i, 0x00);
+                if (r0 & 0xFFFF) != 0xFFFF {
+                    let r2 = pci_read32(bus, dev, fn_i, 0x08);
+                    let r3 = pci_read32(bus, dev, fn_i, 0x0C);
+                    let b0 = pci_read32(bus, dev, fn_i, 0x10);
+                    let b1 = pci_read32(bus, dev, fn_i, 0x14);
+                    let r3c = pci_read32(bus, dev, fn_i, 0x3C);
+                    let slot = (out_arr as u64 + count * 20) as *mut PciDevice;
+                    if pci_decode_header(bus, dev, fn_i, r0, r2, r3, b0, b1, r3c, slot) {
+                        count += 1;
+                    }
+                }
+                fn_i += 1;
             }
         }
         dev += 1;

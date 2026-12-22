@@ -160,3 +160,189 @@ pub func condvar_broadcast(cv: *mut CondVar) -> u64 {
     }
     return woken;
 }
+
+// ---------- OS 0.5: Atomic Fetch-Add, Spinlock, IRQ-Safe Lock, KMutex, Lock Ordering & SMP Barrier ----------
+
+pub unsafe func atomic_add64(ptr: *u8, delta: u64) -> u64 {
+    while true {
+        let cur = atomic_load64(ptr);
+        if atomic_cas64(ptr, cur, cur + delta) == cur {
+            return cur;
+        }
+        asm("pause");
+    }
+    return 0;
+}
+
+pub unsafe func irq_save_disable() -> u64 {
+    let rf = rflags_read();
+    cli();
+    return rf;
+}
+
+pub unsafe func irq_restore(saved_rflags: u64) -> void {
+    if (saved_rflags & (1 << 9)) != 0 {
+        sti();
+    }
+}
+
+@repr(C)
+pub struct Spinlock {
+    pub locked: u64,
+    pub owner_cpu: u64,
+    pub rank: u64,
+    pub contentions: u64,
+}
+
+pub func spinlock_init(lk: *mut Spinlock, rank: u64) -> void {
+    if lk == null { return; }
+    unsafe {
+        atomic_store64(lk as *u8, 0);
+        (*lk).owner_cpu = 0xFFFFFFFFFFFFFFFF;
+        (*lk).rank = rank;
+        (*lk).contentions = 0;
+    }
+}
+
+pub unsafe func spinlock_lock(lk: *mut Spinlock, cpu_id: u64) -> void {
+    if lk == null { return; }
+    while atomic_cas64(lk as *u8, 0, 1) != 0 {
+        atomic_add64(((lk as u64) + 24) as *u8, 1);
+        while atomic_load64(lk as *u8) != 0 {
+            asm("pause");
+        }
+    }
+    (*lk).owner_cpu = cpu_id;
+}
+
+pub unsafe func spinlock_unlock(lk: *mut Spinlock) -> void {
+    if lk == null { return; }
+    (*lk).owner_cpu = 0xFFFFFFFFFFFFFFFF;
+    mfence();
+    atomic_store64(lk as *u8, 0);
+}
+
+pub unsafe func spinlock_lock_irqsave(lk: *mut Spinlock, cpu_id: u64) -> u64 {
+    let rf = irq_save_disable();
+    spinlock_lock(lk, cpu_id);
+    return rf;
+}
+
+pub unsafe func spinlock_unlock_irqrestore(lk: *mut Spinlock, saved_rf: u64) -> void {
+    spinlock_unlock(lk);
+    irq_restore(saved_rf);
+}
+
+@repr(C)
+pub struct KMutex {
+    pub locked: u64,
+    pub owner_tid: u64,
+    pub rank: u64,
+    pub acquisitions: u64,
+}
+
+pub func kmutex_init(m: *mut KMutex, rank: u64) -> void {
+    if m == null { return; }
+    unsafe {
+        atomic_store64(m as *u8, 0);
+        (*m).owner_tid = 0;
+        (*m).rank = rank;
+        (*m).acquisitions = 0;
+    }
+}
+
+pub unsafe func kmutex_lock(m: *mut KMutex, tid: u64) -> bool {
+    if m == null { return false; }
+    if (*m).owner_tid == tid && atomic_load64(m as *u8) != 0 { return false; } // recursive deadlock guard
+    while atomic_cas64(m as *u8, 0, 1) != 0 {
+        asm("pause");
+    }
+    (*m).owner_tid = tid;
+    atomic_add64(((m as u64) + 24) as *u8, 1);
+    return true;
+}
+
+pub unsafe func kmutex_unlock(m: *mut KMutex, tid: u64) -> bool {
+    if m == null || (*m).owner_tid != tid { return false; }
+    (*m).owner_tid = 0;
+    mfence();
+    atomic_store64(m as *u8, 0);
+    return true;
+}
+
+// Per-CPU lock-order rank validator (detects lock inversion deadlocks)
+@repr(C)
+pub struct LockOrderTracker {
+    pub held_mask: [u64; 16],
+    pub violations: u64,
+}
+
+pub func lock_tracker_init(tr: *mut LockOrderTracker) -> void {
+    if tr == null { return; }
+    unsafe {
+        var i: u64 = 0;
+        while i < 16 { (*tr).held_mask[i] = 0; i += 1; }
+        (*tr).violations = 0;
+    }
+}
+
+pub func lock_tracker_acquire(tr: *mut LockOrderTracker, cpu_id: u64, rank: u64) -> bool {
+    if tr == null || cpu_id >= 16 || rank >= 64 { return false; }
+    unsafe {
+        let mask = (*tr).held_mask[cpu_id];
+        // Any currently held lock with rank >= new rank is a lock-order violation (potential deadlock)
+        var r: u64 = rank;
+        while r < 64 {
+            if (mask & ((1 as u64) << r)) != 0 {
+                atomic_add64(((tr as u64) + 128) as *u8, 1);
+                return false;
+            }
+            r += 1;
+        }
+        (*tr).held_mask[cpu_id] = mask | ((1 as u64) << rank);
+        return true;
+    }
+}
+
+pub func lock_tracker_release(tr: *mut LockOrderTracker, cpu_id: u64, rank: u64) -> void {
+    if tr == null || cpu_id >= 16 || rank >= 64 { return; }
+    unsafe {
+        (*tr).held_mask[cpu_id] = (*tr).held_mask[cpu_id] & (((1 as u64) << rank) ^ 0xFFFFFFFFFFFFFFFF);
+    }
+}
+
+// Generation-counted SMP Barrier (synchronizes N online CPUs simultaneously)
+@repr(C)
+pub struct SmpBarrier {
+    pub count: u64,
+    pub gen: u64,
+    pub target: u64,
+}
+
+pub func smp_barrier_init(b: *mut SmpBarrier, target: u64) -> void {
+    if b == null { return; }
+    unsafe {
+        atomic_store64((b as u64) as *u8, 0);
+        atomic_store64(((b as u64) + 8) as *u8, 0);
+        atomic_store64(((b as u64) + 16) as *u8, target);
+    }
+}
+
+pub unsafe func smp_barrier_wait(b: *mut SmpBarrier) -> void {
+    if b == null { return; }
+    let tgt = atomic_load64(((b as u64) + 16) as *u8);
+    if tgt <= 1 { return; }
+    let my_gen = atomic_load64(((b as u64) + 8) as *u8);
+    let arrived = atomic_add64((b as u64) as *u8, 1) + 1;
+    if arrived >= tgt {
+        atomic_store64((b as u64) as *u8, 0);
+        mfence();
+        atomic_add64(((b as u64) + 8) as *u8, 1);
+        return;
+    }
+    var spins: u64 = 0;
+    while atomic_load64(((b as u64) + 8) as *u8) == my_gen && spins < 50000000 {
+        asm("pause");
+        spins += 1;
+    }
+}
