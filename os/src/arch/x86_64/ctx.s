@@ -4,6 +4,7 @@
 .global ctx_switch
 .global enter_usermode_iret
 .global halt_forever
+.global kernel_idle_addr
 
 # void gdt_reload(u16 code_sel, u16 data_sel)
 gdt_reload:
@@ -63,3 +64,12 @@ halt_forever:
     cli
     hlt
     jmp 1b
+
+# u64 kernel_idle_addr() — returns interrupt-enabled Ring-0 idle loop RIP
+kernel_idle_addr:
+    lea kernel_idle_entry(%rip), %rax
+    ret
+kernel_idle_entry:
+    sti
+    hlt
+    jmp kernel_idle_entry

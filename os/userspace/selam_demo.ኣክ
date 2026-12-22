@@ -1,0 +1,29 @@
+// AKSUM OS 0.2 — Real Ring-3 Userspace Application written in canonical .ኣክ source format
+// Uses canonical Ge'ez keywords (ጨምር, ተግባር, ለውጥ, ከሆነ, ተመለስ) and standalone Ring-3 syscalls via user_rt.ak.
+
+ጨምር "./user_rt.ak";
+
+@no_mangle
+pub ተግባር main() -> i32 {
+    ለውጥ pid = rt_getpid();
+    rt_print("ሰላም! AKSUM OS 0.2 Ring-3 .ኣክ መተግበሪያ (pid=");
+    ለውጥ buf: [u8; 24] = [0; 24];
+    unsafe {
+        ለውጥ n = rt_fmt_u64(pid as u64, (&raw mut buf[0] as u64) as *mut u8, 24);
+        rt_write(1, (&raw buf[0] as u64) as *u8, n);
+    }
+    rt_print(")\n");
+
+    ለውጥ ubuf = rt_alloc(64) as *mut u8;
+    ከሆነ ubuf != null {
+        ለውጥ ulen = rt_uname(ubuf, 64);
+        ከሆነ ulen > 0 {
+            rt_print("uname: ");
+            rt_write(1, ubuf as *u8, ulen as u64);
+            rt_print("\n");
+        }
+    }
+
+    rt_exit(0);
+    ተመለስ 0;
+}

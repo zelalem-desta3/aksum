@@ -153,11 +153,72 @@ unsafe func nexus_syscall_dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64)
     let pkg = (&raw mut g_pkg_raw as u64) as *mut PkgManager;
     let sec = (&raw mut g_sec_raw as u64) as *mut SecurityFramework;
     let n2 = (&raw mut g_net2_raw as u64) as *mut Net2Stack;
+    let vfs = (&raw mut g_vfs_raw as u64) as *mut VfsState;
+    let fb = (&raw mut g_fb_raw as u64) as *mut Framebuffer;
 
     var res: i64 = SYSCALL_ERR_NOSYS;
-    if num == SYS_GETPID {
+    if num == SYS_EXIT {
+        (*st).total_calls += 1;
+        (*st).last_num = num;
+        (*st).last_exit_code = a0 as i64;
         let cur = (*pt).current_idx;
-        res = (*pt).procs[cur].pid as i64;
+        if cur < MAX_PROCS && (*pt).procs[cur].pid != 0 {
+            proc_exit(pt, (*pt).procs[cur].pid, a0 as i32);
+        }
+        res = 0;
+    } else if num == SYS_WRITE {
+        if !validate_user_ptr(a1, a2) { res = SYSCALL_ERR_FAULT; }
+        else if a0 == 1 || a0 == 2 {
+            var wi: u64 = 0;
+            while wi < a2 {
+                let ch = volatile_read8((a1 + wi) as *u8);
+                serial_putc(COM1_PORT, ch);
+                fb_console_putc(fb, ch);
+                wi += 1;
+            }
+            (*st).total_calls += 1;
+            (*st).last_num = num;
+            res = a2 as i64;
+        } else {
+            res = vfs_write(vfs, a0 as i32, a1 as *u8, a2);
+        }
+    } else if num == SYS_READ {
+        if !validate_user_ptr(a1, a2) { res = SYSCALL_ERR_FAULT; }
+        else { res = vfs_read(vfs, a0 as i32, a1 as *mut u8, a2); }
+    } else if num == SYS_OPEN {
+        if !validate_user_ptr(a0, 1) { res = SYSCALL_ERR_FAULT; }
+        else { res = vfs_open_cstr(vfs, a0 as *u8, a1 as u32) as i64; }
+    } else if num == SYS_CLOSE {
+        if vfs_close(vfs, a0 as i32) { res = 0; } else { res = SYSCALL_ERR_INVAL; }
+    } else if num == SYS_MMAP {
+        let wx = (PROT_WRITE | PROT_EXEC) as u64;
+        if a1 == 0 { res = SYSCALL_ERR_INVAL; }
+        else if (a2 & wx) == wx { res = SYSCALL_ERR_PERM; }
+        else if a0 != 0 && !validate_user_ptr(a0, a1) { res = SYSCALL_ERR_FAULT; }
+        else if a0 != 0 { res = a0 as i64; }
+        else { res = 0x0000000020000000; }
+    } else if num == SYS_MPROTECT {
+        let wx = (PROT_WRITE | PROT_EXEC) as u64;
+        if !validate_user_ptr(a0, a1) { res = SYSCALL_ERR_FAULT; }
+        else if (a2 & wx) == wx { res = SYSCALL_ERR_PERM; }
+        else { res = 0; }
+    } else if num == SYS_UNAME {
+        if !validate_user_ptr(a0, 19) { res = SYSCALL_ERR_FAULT; }
+        else {
+            let uname_s = "AKSUM OS 0.2 x86_64" as *u8;
+            var ui: u64 = 0;
+            while ui < 19 {
+                volatile_write8((a0 + ui) as *u8, volatile_read8((uname_s as u64 + ui) as *u8));
+                ui += 1;
+            }
+            if a1 > 19 { volatile_write8((a0 + 19) as *u8, 0); }
+            res = 19;
+        }
+    } else if num == SYS_GETPID {
+        let cur = (*pt).current_idx;
+        if cur < MAX_PROCS { res = (*pt).procs[cur].pid as i64; } else { res = 0; }
+    } else if num == SYS_KILL {
+        if proc_kill(pt, a0 as u32, a1 as u32) { res = 0; } else { res = SYSCALL_ERR_INVAL; }
     } else if num == SYS_CLOCK_GETTIME {
         res = (*kt).monotonic_ns as i64;
     } else if num == SYS_SVCCTL {
@@ -193,12 +254,35 @@ pub func isr_dispatch(frame_addr: u64) -> u64 {
         let vec = (*f).vector;
         let dbg = (&raw mut g_dbg_raw as u64) as *mut DebugState;
         if vec < 32 {
+            let cr2 = read_cr2();
             let cr = (&raw mut g_crash_raw as u64) as *mut CrashReport;
-            crash_record(cr, 0, vec, (*f).err_code, (*f).rip, (*f).rsp, (*f).rbp, 0, read_cr3(), "CPU Exception");
+            let from_user = ((*f).cs & 3) == 3;
+            crash_record(cr, 0, vec, (*f).err_code, (*f).rip, (*f).rsp, (*f).rbp, cr2, read_cr3(), "CPU Exception");
+            if vec == 14 {
+                serial_write_cstr(COM1_PORT, "\n[PF] cr2=");
+                serial_write_hex64(COM1_PORT, cr2);
+                serial_write_cstr(COM1_PORT, " err=");
+                serial_write_hex64(COM1_PORT, (*f).err_code);
+                if from_user {
+                    serial_write_cstr(COM1_PORT, " (Ring-3 SIGSEGV - isolating user process)\n");
+                    let pt = (&raw mut g_proc_raw as u64) as *mut ProcTable;
+                    let cur = (*pt).current_idx;
+                    if cur < MAX_PROCS && (*pt).procs[cur].pid > 1 {
+                        proc_exit(pt, (*pt).procs[cur].pid, 139);
+                        (*f).rip = kernel_idle_addr();
+                        (*f).cs = KERNEL_CS as u64;
+                        (*f).ss = KERNEL_DS as u64;
+                        (*f).rsp = (&raw mut g_ring0_stack as u64) + 8192;
+                        return 0;
+                    }
+                }
+            }
             serial_write_cstr(COM1_PORT, "\n[PANIC] CPU Exception vec=");
             serial_write_u64(COM1_PORT, vec);
             serial_write_cstr(COM1_PORT, " err=");
             serial_write_hex64(COM1_PORT, (*f).err_code);
+            serial_write_cstr(COM1_PORT, " cr2=");
+            serial_write_hex64(COM1_PORT, cr2);
             serial_write_cstr(COM1_PORT, " rip=");
             serial_write_hex64(COM1_PORT, (*f).rip);
             serial_write_cstr(COM1_PORT, "\n");
@@ -287,17 +371,36 @@ pub func kernel_main() -> never {
         pic_mask_all_except_timer_kbd();
         pit_init(100);
 
-        // Stage 3: CPUID + High-Res Clock & Event Queue
+        // Stage 3: CPUID Vendor/Features + High-Res Clock & Event Queue
         var vendor_buf: [u8; 16] = [0; 16];
         cpu_read_vendor((&raw mut vendor_buf as u64) as *mut u8);
+        let cpu_feats = cpu_detect_features();
+        serial_write_cstr(COM1_PORT, "[BOOT] CPU features mask=");
+        serial_write_hex64(COM1_PORT, cpu_feats as u64);
+        serial_write_cstr(COM1_PORT, " (APIC=");
+        serial_write_u64(COM1_PORT, ((cpu_feats & CPU_FEAT_APIC) != 0) as u64);
+        serial_write_cstr(COM1_PORT, " SSE2=");
+        serial_write_u64(COM1_PORT, ((cpu_feats & CPU_FEAT_SSE2) != 0) as u64);
+        serial_write_cstr(COM1_PORT, " LM=");
+        serial_write_u64(COM1_PORT, ((cpu_feats & CPU_FEAT_LM) != 0) as u64);
+        serial_write_cstr(COM1_PORT, " NX=");
+        serial_write_u64(COM1_PORT, ((cpu_feats & CPU_FEAT_NX) != 0) as u64);
+        serial_write_cstr(COM1_PORT, ")\n");
         let kt = (&raw mut g_ktime_raw as u64) as *mut KernelTimeAndEvents;
         ktime_init(kt, 1, 2400000, 0);
 
-        // Stage 4: Limine HHDM + ACPI + SMP Architecture
+        // Stage 4: Limine Base Revision + HHDM + ACPI + SMP Architecture
+        if limine_revision_supported(&raw limine_base_revision) {
+            serial_write_cstr(COM1_PORT, "[BOOT] Limine base revision v2 confirmed\n");
+        } else {
+            serial_write_cstr(COM1_PORT, "[BOOT] WARN: Limine base revision not zeroed by bootloader\n");
+        }
         var hhdm_off: u64 = 0xffff800000000000;
         if limine_hhdm_req.response != 0 {
             let hresp = limine_hhdm_req.response as *LimineHhdmResponse;
             hhdm_off = (*hresp).offset;
+        } else {
+            serial_write_cstr(COM1_PORT, "[BOOT] WARN: Missing Limine HHDM response; using default offset\n");
         }
         let acpi = (&raw mut g_acpi_raw as u64) as *mut AcpiInfo;
         acpi_init_info(acpi);
@@ -306,6 +409,8 @@ pub func kernel_main() -> never {
             if (*rresp).address != 0 {
                 acpi_parse_rsdp((*rresp).address as *u8, acpi);
             }
+        } else {
+            serial_write_cstr(COM1_PORT, "[BOOT] WARN: Missing Limine RSDP response; ACPI unavailable\n");
         }
         let smp = (&raw mut g_smp_raw as u64) as *mut SmpState;
         var lapic_virt: u64 = hhdm_off + 0xFEE00000;
@@ -358,7 +463,8 @@ pub func kernel_main() -> never {
         let pci_cnt = pci_scan_bus(0, pci_devs, 16);
         var pi: u64 = 0;
         while pi < pci_cnt {
-            let pdev = (&raw (*pci_devs)) as u64 + pi * 24;
+            // sizeof(PciDevice) == 20 bytes (matches pci_scan_bus stride)
+            let pdev = (&raw (*pci_devs)) as u64 + pi * 20;
             devmgr_add_pci_device(dm, pdev as *PciDevice, 0, 4096, "pci-dev");
             pi += 1;
         }

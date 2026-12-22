@@ -66,8 +66,11 @@ pub func elf64_validate_user(img: *u8, img_len: u64) -> bool {
         if (*hdr).e_type != 2 || (*hdr).e_machine != 62 { return false; } // ET_EXEC, EM_X86_64
         if !validate_user_ptr((*hdr).e_entry, 1) { return false; }
         if (*hdr).e_phnum == 0 || (*hdr).e_phentsize < 56 { return false; }
-        let ph_end = (*hdr).e_phoff + ((*hdr).e_phnum as u64) * ((*hdr).e_phentsize as u64);
-        if ph_end > img_len { return false; }
+        let phnum = (*hdr).e_phnum as u64;
+        let phent = (*hdr).e_phentsize as u64;
+        if phnum > img_len / phent { return false; }
+        let ph_bytes = phnum * phent;
+        if (*hdr).e_phoff > img_len || ph_bytes > img_len - (*hdr).e_phoff { return false; }
     }
     return true;
 }
@@ -95,7 +98,8 @@ pub func elf64_load_user_vmm(
             let ph = ph_addr as *Elf64Phdr;
             if (*ph).p_type == ELF_PT_LOAD && (*ph).p_memsz > 0 {
                 if !validate_user_ptr((*ph).p_vaddr, (*ph).p_memsz) { return false; }
-                if (*ph).p_filesz > (*ph).p_memsz || (*ph).p_offset + (*ph).p_filesz > img_len {
+                if (*ph).p_filesz > (*ph).p_memsz { return false; }
+                if (*ph).p_offset > img_len || (*ph).p_filesz > img_len - (*ph).p_offset {
                     return false;
                 }
                 // Enforce W^X: reject segments marked both writable and executable

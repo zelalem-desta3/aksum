@@ -189,6 +189,67 @@ pub func vfs_open(v: *mut VfsState, path: str, flags: u32) -> i32 {
     return -1;
 }
 
+pub func vfs_open_cstr(v: *mut VfsState, path: *u8, flags: u32) -> i32 {
+    if v == null || path == null { return -1; }
+    var clean = path;
+    unsafe {
+        while volatile_read8(clean) == 47 {
+            clean = (clean as u64 + 1) as *u8;
+        }
+        var ino: i32 = -1;
+        if volatile_read8(clean) == 0 {
+            ino = 0;
+        } else {
+            var i: u64 = 1;
+            while i < VFS_MAX_NODES {
+                if (*v).nodes[i].in_use != 0 {
+                    let nm = ((v as u64) + i * 1080 + 24) as *u8;
+                    if vfs_cstr_eq(nm, clean, VFS_MAX_NAME) {
+                        ino = i as i32;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+        }
+        if ino < 0 {
+            if (flags & VFS_O_CREAT) == 0 { return -1; }
+            var i: u64 = 1;
+            while i < VFS_MAX_NODES {
+                if (*v).nodes[i].in_use == 0 {
+                    (*v).nodes[i].in_use = 1;
+                    (*v).nodes[i].kind = VFS_TYPE_FILE;
+                    (*v).nodes[i].parent_ino = 0;
+                    (*v).nodes[i].size = 0;
+                    (*v).nodes[i].mode = 0x1A4;
+                    let dst = ((v as u64) + i * 1080 + 24) as *mut u8;
+                    vfs_copy_name(dst, clean, VFS_MAX_NAME);
+                    (*v).node_count += 1;
+                    ino = i as i32;
+                    break;
+                }
+                i += 1;
+            }
+            if ino < 0 { return -1; }
+        }
+        if (flags & VFS_O_TRUNC) != 0 && (*v).nodes[ino as u64].kind == VFS_TYPE_FILE {
+            (*v).nodes[ino as u64].size = 0;
+        }
+        var fd: u64 = 0;
+        while fd < VFS_MAX_FDS {
+            if (*v).fds[fd].in_use == 0 {
+                (*v).fds[fd].in_use = 1;
+                (*v).fds[fd].ino = ino as u32;
+                (*v).fds[fd].flags = flags;
+                (*v).fds[fd].offset = 0;
+                return fd as i32;
+            }
+            fd += 1;
+        }
+    }
+    return -1;
+}
+
 pub func vfs_close(v: *mut VfsState, fd: i32) -> bool {
     if v == null || fd < 0 || (fd as u64) >= VFS_MAX_FDS { return false; }
     unsafe {

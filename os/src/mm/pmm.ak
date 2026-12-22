@@ -76,6 +76,7 @@ pub func pmm_init(pmm: *mut PmmState, bitmap_addr: u64, bitmap_cap_bytes: u64, h
 
 pub func pmm_mark_free_range(pmm: *mut PmmState, base: u64, length: u64) -> void {
     if pmm == null || length < PAGE_SIZE { return; }
+    if length > 0xFFFFFFFFFFFFFFFF - base { return; }
     let start_addr = align_up_4k(base);
     let end_addr = align_down_4k(base + length);
     if end_addr <= start_addr { return; }
@@ -95,7 +96,11 @@ pub func pmm_mark_free_range(pmm: *mut PmmState, base: u64, length: u64) -> void
 pub func pmm_mark_used_range(pmm: *mut PmmState, base: u64, length: u64) -> void {
     if pmm == null || length == 0 { return; }
     let start_addr = align_down_4k(base);
-    let end_addr = align_up_4k(base + length);
+    var end_raw: u64 = 0xFFFFFFFFFFFFFFFF;
+    if length <= 0xFFFFFFFFFFFFFFFF - base {
+        end_raw = base + length;
+    }
+    let end_addr = align_up_4k(end_raw);
     unsafe {
         var page = start_addr / PAGE_SIZE;
         let end_page = end_addr / PAGE_SIZE;
@@ -126,8 +131,10 @@ pub func pmm_init_from_limine(
         while i < count {
             let entry_ptr = volatile_read64((entries + i * 8) as *u8) as *LimineMemmapEntry;
             if entry_ptr != null && (*entry_ptr).kind == LIMINE_MEMMAP_USABLE {
-                let top = (*entry_ptr).base + (*entry_ptr).length;
-                if top > highest { highest = top; }
+                if (*entry_ptr).length <= 0xFFFFFFFFFFFFFFFF - (*entry_ptr).base {
+                    let top = (*entry_ptr).base + (*entry_ptr).length;
+                    if top > highest { highest = top; }
+                }
             }
             i += 1;
         }

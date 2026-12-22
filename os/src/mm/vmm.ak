@@ -122,7 +122,7 @@ pub func vmm_map_page(
         let pt_va = vmm_phys_to_virt(space as *VmmSpace, pt);
         let entry_va = pt_va + vmm_pt_index(v_aligned) * 8;
         let old = volatile_read64(entry_va as *u8);
-        let pte = (p_aligned & PTE_ADDR_MASK) | PTE_PRESENT | (flags & 0x8000000000000FFF);
+        let pte = (p_aligned & PTE_ADDR_MASK) | PTE_PRESENT | (flags & 0x8000000000000F7F);
         volatile_write64(entry_va as *u8, pte);
         if (old & PTE_PRESENT) == 0 {
             (*space).mapped_pages += 1;
@@ -157,6 +157,9 @@ pub func vmm_get_pte(space: *VmmSpace, virt: u64) -> u64 {
 pub func vmm_virt_to_phys(space: *VmmSpace, virt: u64) -> u64 {
     let pte = vmm_get_pte(space, virt);
     if (pte & PTE_PRESENT) == 0 { return 0; }
+    if (pte & PTE_HUGE) != 0 {
+        return (pte & 0x000FFFFFFFE00000) | (virt & 0x1FFFFF);
+    }
     return (pte & PTE_ADDR_MASK) | (virt & 0xFFF);
 }
 

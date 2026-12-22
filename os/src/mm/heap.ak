@@ -1,6 +1,7 @@
 // Freestanding Coalescing Kernel Heap Allocator (Zero OS dependencies)
 
 pub const HEAP_MAGIC: u64 = 0x414B4850424C4B31; // "AKHPBLK1"
+pub const HEAP_FREED_MAGIC: u64 = 0x414B485046524545; // "AKHPFREE" (coalesced block)
 pub const HEAP_HDR_SIZE: u64 = 32;
 
 @repr(C)
@@ -22,8 +23,10 @@ pub struct HeapState {
 }
 
 func align_up_pow2(v: u64, align: u64) -> u64 {
-    var a = align;
-    if a < 16 { a = 16; }
+    var a: u64 = 16;
+    while a < align && a < 0x8000000000000000 {
+        a = a << 1;
+    }
     return (v + a - 1) & (0 - a);
 }
 
@@ -52,8 +55,10 @@ pub func kheap_init(h: *mut HeapState, base: u64, size: u64) -> bool {
 
 pub func kmalloc(h: *mut HeapState, req_size: u64, align: u64) -> u64 {
     if h == null || req_size == 0 { return 0; }
-    var eff_align = align;
-    if eff_align < 16 { eff_align = 16; }
+    var eff_align: u64 = 16;
+    while eff_align < align && eff_align < 0x8000000000000000 {
+        eff_align = eff_align << 1;
+    }
     let need = align_up_pow2(req_size, 16);
 
     unsafe {
@@ -133,7 +138,7 @@ func kheap_coalesce(h: *mut HeapState) -> void {
                    cur_addr + HEAP_HDR_SIZE + (*blk).size == nxt_addr {
                     (*blk).size += HEAP_HDR_SIZE + (*nxt).size;
                     (*blk).next = (*nxt).next;
-                    (*nxt).magic = 0;
+                    (*nxt).magic = HEAP_FREED_MAGIC;
                     continue;
                 }
             }
@@ -150,6 +155,10 @@ pub func kfree(h: *mut HeapState, ptr: u64) -> bool {
         }
         let blk_addr = ptr - HEAP_HDR_SIZE;
         let blk = blk_addr as *mut HeapBlock;
+        if (*blk).magic == HEAP_FREED_MAGIC {
+            (*h).double_free_hits += 1;
+            return false;
+        }
         if (*blk).magic != HEAP_MAGIC { return false; }
         if (*blk).is_free == 1 {
             (*h).double_free_hits += 1;

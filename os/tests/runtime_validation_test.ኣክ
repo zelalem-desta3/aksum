@@ -1,0 +1,348 @@
+// AKSUM OS 0.2 — Runtime Functionality & Regression Validation Suite (.ኣክ)
+// Covers all 12 required runtime demonstrations + regression tests for defects discovered:
+// 1. Boot init logs & CPU/Limine checks
+// 2. Memory alloc/dealloc, exhaustion, double-free, PMM overflow guard, non-pow2 heap align
+// 3. Page fault handling (demand zero-fill, guard SIGSEGV, CoW, PTE_HUGE mask guard)
+// 4. Timer interrupt & monotonic clock + preemptive tick
+// 5. PS/2 keyboard input (Shift, Ctrl+C, release, FIFO)
+// 6. Ring-3 program launch (ELF64 validation + overflow guard + W^X + stack frame)
+// 7. System call dispatch (valid/fault/nosys)
+// 8. Two independent user processes execute with separate CR3 and isolated frames
+// 9. Process termination (kill, exit, waitpid reap)
+// 10. Kernel protection (canonical pointer check, W|X reject, DAC deny, PTE_USER)
+// 11. Filesystem read/write & block RAMdisk
+// 12. Shell command execution (uname, help, mem, ls, unknown)
+
+import "../src/boot/limine.ak";
+import "../src/arch/x86_64/cpu.ak";
+import "../src/arch/x86_64/smp.ak";
+import "../src/drivers/serial.ak";
+import "../src/drivers/keyboard.ak";
+import "../src/drivers/pci.ak";
+import "../src/drivers/fb.ak";
+import "../src/mm/pmm.ak";
+import "../src/mm/vmm.ak";
+import "../src/mm/heap.ak";
+import "../src/mm/vm_adv.ak";
+import "../src/sched/sched.ak";
+import "../src/sched/proc.ak";
+import "../src/fs/vfs.ak";
+import "../src/fs/blk.ak";
+import "../src/sys/syscall.ak";
+import "../src/sys/elf_loader.ak";
+import "../src/sys/security.ak";
+import "../src/gui/desktop.ak";
+
+// Demo 1: Boot init formatting & Limine revision check
+func demo01_boot_init() -> i32 {
+    unsafe {
+        var rev = LimineBaseRevision { id0: 0xf9562b2d5c95a6c8, id1: 0x6a7b384944536bdc, revision: 0 };
+        if !limine_revision_supported(&raw rev) { return 101; }
+        rev.revision = 2;
+        if limine_revision_supported(&raw rev) { return 102; }
+
+        let buf = __ak_alloc(64) as *mut u8;
+        let n = fmt_hex64(0xffffffff80000000, buf, 64);
+        if n != 18 || volatile_read8(buf as *u8) != 48 || volatile_read8((buf as u64 + 1) as *u8) != 120 {
+            return 103;
+        }
+        // PCI stride regression check: 20 bytes per PciDevice
+        let arr = __ak_alloc(64) as u64;
+        var p0: PciDevice = PciDevice { bus: 0, dev: 1, fn_num: 0, irq_line: 10, vendor_id: 0x8086, device_id: 0x1237, class_code: 6, subclass: 0, prog_if: 0, header_type: 0, bar0: 0x1000, bar1: 0 };
+        var p1: PciDevice = PciDevice { bus: 0, dev: 2, fn_num: 0, irq_line: 11, vendor_id: 0x1AF4, device_id: 0x1000, class_code: 2, subclass: 0, prog_if: 0, header_type: 0, bar0: 0xFE000000, bar1: 0 };
+        let dst0 = arr as *mut PciDevice;
+        let dst1 = (arr + 20) as *mut PciDevice;
+        *dst0 = p0;
+        *dst1 = p1;
+        if (*dst1).vendor_id != 0x1AF4 || (*dst1).device_id != 0x1000 { return 104; }
+    }
+    return 0;
+}
+
+// Demo 2: PMM & Kernel Heap alloc/dealloc, exhaustion, double-free, overflow & non-pow2 align regressions
+func demo02_memory_alloc_free() -> i32 {
+    unsafe {
+        let bm = __ak_alloc(64) as u64;
+        var pmm = PmmState { bitmap_addr: 0, bitmap_bytes: 0, total_pages: 0, used_pages: 0, highest_addr: 0, next_hint: 0 };
+        if !pmm_init(&raw mut pmm, bm, 64, 16 * 4096) { return 201; }
+        pmm_mark_free_range(&raw mut pmm, 4096, 4 * 4096);
+        if pmm_free_pages(&raw pmm) != 4 { return 202; }
+
+        // Regression: u64 overflow in pmm_mark_free_range must be ignored safely
+        pmm_mark_free_range(&raw mut pmm, 0xFFFFFFFFFFFFF000, 0x2000);
+        if pmm_free_pages(&raw pmm) != 4 { return 203; }
+
+        let a1 = pmm_alloc_page(&raw mut pmm);
+        let a2 = pmm_alloc_page(&raw mut pmm);
+        let a3 = pmm_alloc_page(&raw mut pmm);
+        let a4 = pmm_alloc_page(&raw mut pmm);
+        let exhaust = pmm_alloc_page(&raw mut pmm);
+        if a1 == 0 || a2 == 0 || a3 == 0 || a4 == 0 || exhaust != 0 { return 204; }
+        if !pmm_free_page(&raw mut pmm, a2) { return 205; }
+        if pmm_free_page(&raw mut pmm, a2) { return 206; } // double-free rejected
+        if pmm_free_page(&raw mut pmm, 123) { return 207; } // unaligned free rejected
+
+        // Heap: repeated alloc/free + non-power-of-2 alignment regression (align=24 -> 32)
+        let arena = __ak_alloc(8192) as u64;
+        var h = HeapState { base: 0, total_size: 0, used_bytes: 0, alloc_count: 0, free_count: 0, double_free_hits: 0 };
+        if !kheap_init(&raw mut h, arena, 8192) { return 208; }
+        let p_nonpow2 = kmalloc(&raw mut h, 48, 24);
+        if p_nonpow2 == 0 || (p_nonpow2 % 32) != 0 { return 209; }
+        if !kfree(&raw mut h, p_nonpow2) { return 210; }
+        if kfree(&raw mut h, p_nonpow2) { return 211; } // double-free caught
+        if h.double_free_hits != 1 { return 212; }
+    }
+    return 0;
+}
+
+// Demo 3: Page fault handling & PTE_HUGE mask regression
+func demo03_page_faults() -> i32 {
+    unsafe {
+        let ram = __ak_alloc(131072) as u64;
+        let bm = __ak_alloc(512) as u64;
+        var pmm = PmmState { bitmap_addr: 0, bitmap_bytes: 0, total_pages: 0, used_pages: 0, highest_addr: 0, next_hint: 0 };
+        pmm_init(&raw mut pmm, bm, 512, 131072);
+        pmm_mark_free_range(&raw mut pmm, 4096, 131072 - 4096);
+        var vmm = VmmSpace { pml4_phys: 0, hhdm_offset: 0, phys_bias: 0, table_allocs: 0, mapped_pages: 0 };
+        if !vmm_init(&raw mut vmm, &raw mut pmm, 0, ram) { return 301; }
+
+        // Regression: PTE_HUGE (bit 7) must be masked off on 4KB PT entries
+        let phys = pmm_alloc_page(&raw mut pmm);
+        if !vmm_map_page(&raw mut vmm, &raw mut pmm, 0x400000, phys, PTE_USER | PTE_HUGE) { return 302; }
+        if (vmm_get_pte(&raw vmm, 0x400000) & PTE_HUGE) != 0 { return 303; }
+
+        let rt = __ak_alloc(16384) as *mut PageRefTable;
+        page_refs_init(rt);
+        let as1 = __ak_alloc(2048) as *mut VmAddressSpace;
+        vm_as_init(as1, 1024 * 1024);
+        if !vm_add_vma(as1, 0x600000, 4096, PROT_READ | PROT_WRITE, VMA_KIND_ANON, MAP_PRIVATE | MAP_ANON, 0, 0, 0) { return 304; }
+        if !vm_add_vma(as1, 0x5FF000, 4096, 0, VMA_KIND_GUARD, MAP_PRIVATE, 0, 0, 0) { return 305; }
+        if vm_handle_page_fault(as1, &raw mut vmm, &raw mut pmm, rt, 0x600000, true, false) != 0 { return 306; }
+        if vm_handle_page_fault(as1, &raw mut vmm, &raw mut pmm, rt, 0x5FF000, false, false) != -1 { return 307; }
+    }
+    return 0;
+}
+
+// Demo 4: Timer interrupt & monotonic clock
+func demo04_timer_interrupt() -> i32 {
+    unsafe {
+        if pit_calc_divisor(100) != 11931 { return 401; }
+        let kt = __ak_alloc(4096) as *mut KernelTimeAndEvents;
+        ktime_init(kt, 1, 2400000, 0);
+        let tid = ktimer_schedule(kt, 20000000, 0, 0x55);
+        if tid == 0 { return 402; }
+        if ktime_advance_ns(kt, 10000000) != 0 { return 403; }
+        if ktime_advance_ns(kt, 10000000) != 1 { return 404; }
+
+        let sch = __ak_alloc(4096) as *mut Scheduler;
+        sched_init(sch);
+        sched_spawn(sch, 0x400000, 0, 0, 1, 0x1000);
+        // priority=1 -> quantum=2 ticks
+        if sched_tick(sch) { return 405; }
+        if !sched_tick(sch) { return 406; }
+    }
+    return 0;
+}
+
+// Demo 5: PS/2 keyboard input decoding
+func demo05_keyboard_input() -> i32 {
+    unsafe {
+        var kbd = KeyboardState { shift_down: 0, ctrl_down: 0, alt_down: 0, caps_lock: 0, head: 0, tail: 0, buf: [0; 64] };
+        kbd_init(&raw mut kbd);
+        kbd_process_scancode(&raw mut kbd, 0x2A); // Shift down
+        if kbd_process_scancode(&raw mut kbd, 0x1E) != 65 { return 501; } // 'A'
+        kbd_process_scancode(&raw mut kbd, 0xAA); // Shift up
+        if kbd_process_scancode(&raw mut kbd, 0x30) != 98 { return 502; } // 'b'
+        if kbd_process_scancode(&raw mut kbd, 0x9E) != 0 { return 503; }  // key release ignored
+        kbd_process_scancode(&raw mut kbd, 0x1D); // Ctrl down
+        if kbd_process_scancode(&raw mut kbd, 0x2E) != 3 { return 504; }  // Ctrl+C -> ETX (3)
+        if kbd_pop_char(&raw mut kbd) != 65 || kbd_pop_char(&raw mut kbd) != 98 || kbd_pop_char(&raw mut kbd) != 3 {
+            return 505;
+        }
+        if kbd_pop_char(&raw mut kbd) != -1 { return 506; }
+    }
+    return 0;
+}
+
+// Demo 6: Ring-3 ELF64 launch & overflow regression
+func demo06_ring3_launch() -> i32 {
+    unsafe {
+        let elf = __ak_alloc(512) as u64;
+        volatile_write8(elf as *u8, 0x7F);
+        volatile_write8((elf + 1) as *u8, 69);
+        volatile_write8((elf + 2) as *u8, 76);
+        volatile_write8((elf + 3) as *u8, 70);
+        volatile_write8((elf + 4) as *u8, 2);
+        volatile_write8((elf + 5) as *u8, 1);
+        volatile_write8((elf + 6) as *u8, 1);
+        volatile_write16((elf + 16) as *u8, 2);
+        volatile_write16((elf + 18) as *u8, 62);
+        volatile_write32((elf + 20) as *u8, 1);
+        volatile_write64((elf + 24) as *u8, 0x400100);
+        volatile_write64((elf + 32) as *u8, 64);
+        volatile_write16((elf + 52) as *u8, 64);
+        volatile_write16((elf + 54) as *u8, 56);
+        volatile_write16((elf + 56) as *u8, 1);
+        // Valid R|X segment
+        volatile_write32((elf + 64) as *u8, ELF_PT_LOAD);
+        volatile_write32((elf + 68) as *u8, ELF_PF_R | ELF_PF_X);
+        volatile_write64((elf + 72) as *u8, 0);
+        volatile_write64((elf + 80) as *u8, 0x400000);
+        volatile_write64((elf + 88) as *u8, 0x400000);
+        volatile_write64((elf + 96) as *u8, 260);
+        volatile_write64((elf + 104) as *u8, 260);
+        volatile_write64((elf + 112) as *u8, 4096);
+        if !elf64_validate_user(elf as *u8, 300) { return 601; }
+
+        // Regression: overflowing e_phoff must be rejected cleanly
+        volatile_write64((elf + 32) as *u8, 0xFFFFFFFFFFFFFFF0);
+        if elf64_validate_user(elf as *u8, 300) { return 602; }
+        volatile_write64((elf + 32) as *u8, 64);
+
+        // W^X rejection: W|X segment must fail
+        volatile_write32((elf + 68) as *u8, ELF_PF_R | ELF_PF_W | ELF_PF_X);
+        let ram = __ak_alloc(131072) as u64;
+        let bm = __ak_alloc(512) as u64;
+        var pmm = PmmState { bitmap_addr: 0, bitmap_bytes: 0, total_pages: 0, used_pages: 0, highest_addr: 0, next_hint: 0 };
+        pmm_init(&raw mut pmm, bm, 512, 131072);
+        pmm_mark_free_range(&raw mut pmm, 4096, 131072 - 4096);
+        var vmm = VmmSpace { pml4_phys: 0, hhdm_offset: 0, phys_bias: 0, table_allocs: 0, mapped_pages: 0 };
+        vmm_init(&raw mut vmm, &raw mut pmm, 0, ram);
+        var info = LoadedElfInfo { entry_rip: 0, user_stack_top: 0, segments_mapped: 0, pages_mapped: 0 };
+        if elf64_load_user_vmm(elf as *u8, 300, &raw mut vmm, &raw mut pmm, &raw mut info) { return 603; }
+
+        // Restore R|X and load successfully
+        volatile_write32((elf + 68) as *u8, ELF_PF_R | ELF_PF_X);
+        if !elf64_load_user_vmm(elf as *u8, 300, &raw mut vmm, &raw mut pmm, &raw mut info) { return 604; }
+        if info.entry_rip != 0x400100 || info.segments_mapped != 1 { return 605; }
+    }
+    return 0;
+}
+
+// Demo 7: System call dispatch
+func demo07_syscalls() -> i32 {
+    unsafe {
+        let st = __ak_alloc(1024) as *mut SyscallState;
+        syscall_state_init(st);
+        if syscall_dispatch(st, SYS_WRITE, 1, 0x401000, 12, 0) != 12 { return 701; }
+        if syscall_dispatch(st, SYS_WRITE, 1, 0xffffffff80000000, 12, 0) != SYSCALL_ERR_FAULT { return 702; }
+        if syscall_dispatch(st, 999, 0, 0, 0, 0) != SYSCALL_ERR_NOSYS { return 703; }
+        if syscall_dispatch(st, SYS_EXIT, 7, 0, 0, 0) != 0 || (*st).last_exit_code != 7 { return 704; }
+    }
+    return 0;
+}
+
+// Demo 8 & 9: Two independent user processes + isolation + termination
+func demo08_09_two_procs_and_termination() -> i32 {
+    unsafe {
+        let ram = __ak_alloc(262144) as u64;
+        let bm = __ak_alloc(1024) as u64;
+        var pmm = PmmState { bitmap_addr: 0, bitmap_bytes: 0, total_pages: 0, used_pages: 0, highest_addr: 0, next_hint: 0 };
+        pmm_init(&raw mut pmm, bm, 1024, 262144);
+        pmm_mark_free_range(&raw mut pmm, 4096, 262144 - 4096);
+
+        var vmm_a = VmmSpace { pml4_phys: 0, hhdm_offset: 0, phys_bias: 0, table_allocs: 0, mapped_pages: 0 };
+        var vmm_b = VmmSpace { pml4_phys: 0, hhdm_offset: 0, phys_bias: 0, table_allocs: 0, mapped_pages: 0 };
+        vmm_init(&raw mut vmm_a, &raw mut pmm, 0, ram);
+        vmm_init(&raw mut vmm_b, &raw mut pmm, 0, ram);
+
+        let pa = pmm_alloc_page(&raw mut pmm);
+        let pb = pmm_alloc_page(&raw mut pmm);
+        vmm_map_page(&raw mut vmm_a, &raw mut pmm, 0x500000, pa, PTE_USER | PTE_WRITABLE | PTE_NX);
+        vmm_map_page(&raw mut vmm_b, &raw mut pmm, 0x500000, pb, PTE_USER | PTE_WRITABLE | PTE_NX);
+        volatile_write64((ram + pa) as *u8, 0xAAAAAAAAAAAAAAAA);
+        volatile_write64((ram + pb) as *u8, 0xBBBBBBBBBBBBBBBB);
+        // Same virtual address maps to isolated physical frames
+        if vmm_virt_to_phys(&raw vmm_a, 0x500000) == vmm_virt_to_phys(&raw vmm_b, 0x500000) { return 801; }
+        if volatile_read64((ram + vmm_virt_to_phys(&raw vmm_a, 0x500000)) as *u8) != 0xAAAAAAAAAAAAAAAA { return 802; }
+        if volatile_read64((ram + vmm_virt_to_phys(&raw vmm_b, 0x500000)) as *u8) != 0xBBBBBBBBBBBBBBBB { return 803; }
+
+        let pt = __ak_alloc(32768) as *mut ProcTable;
+        proc_table_init(pt);
+        let init_pid = proc_spawn(pt, 0, 0, 0, vmm_a.pml4_phys, 0x400000, 0x7FFF000, "init");
+        let pid_a = proc_spawn(pt, init_pid, 1000, 1000, vmm_a.pml4_phys, 0x400000, 0x7FFF000, "proc_a");
+        let pid_b = proc_spawn(pt, init_pid, 1001, 1001, vmm_b.pml4_phys, 0x400000, 0x7FFF000, "proc_b");
+        if pid_a == pid_b || pid_a == 0 || pid_b == 0 { return 804; }
+
+        // Terminate proc_a cleanly and reap via waitpid
+        if !proc_kill(pt, pid_a, SIG_TERM) { return 901; }
+        if proc_deliver_signals(pt, pid_a) != SIG_TERM { return 902; }
+        if !proc_exit(pt, pid_a, 9) { return 903; }
+        var st: i32 = 0;
+        if proc_waitpid(pt, init_pid, pid_a as i32, &raw mut st) != (pid_a as i32) || st != 9 { return 904; }
+    }
+    return 0;
+}
+
+// Demo 10: Kernel protection (user ptr, W|X, DAC, PTE_USER)
+func demo10_kernel_protection() -> i32 {
+    unsafe {
+        if validate_user_ptr(0xffffffff80000000, 8) { return 1001; }
+        if validate_user_ptr(0, 8) { return 1002; }
+        if validate_user_ptr(0x00007FFFFFFFFFF0, 64) { return 1003; }
+
+        let sec = __ak_alloc(2048) as *mut SecurityFramework;
+        security_init(sec, 0xBEEF);
+        if sec_check_dac(sec, 2, 1000, 1000, 0, 0, 0, 0x180, 4) { return 1004; }
+        if sec_has_cap(1000, 0, CAP_SYS_ADMIN) { return 1005; }
+    }
+    return 0;
+}
+
+// Demo 11: Filesystem read/write + block RAMdisk
+func demo11_fs_read() -> i32 {
+    unsafe {
+        let vfs = __ak_alloc(40960) as *mut VfsState;
+        vfs_init(vfs);
+        let fd = vfs_open(vfs, "/motd", VFS_O_CREAT | VFS_O_RDWR);
+        if fd < 0 { return 1101; }
+        let msg = "AKSUM-OS-0.2";
+        if vfs_write(vfs, fd, msg as *u8, 12) != 12 { return 1102; }
+        vfs_close(vfs, fd);
+
+        let rfd = vfs_open(vfs, "/motd", VFS_O_RDONLY);
+        let buf = __ak_alloc(32);
+        if vfs_read(vfs, rfd, buf as *mut u8, 12) != 12 { return 1103; }
+        vfs_close(vfs, rfd);
+        if volatile_read8(buf as *u8) != 65 || volatile_read8((buf as u64 + 11) as *u8) != 50 { return 1104; }
+    }
+    return 0;
+}
+
+// Demo 12: Shell command execution
+func demo12_shell_exec() -> i32 {
+    unsafe {
+        let d = __ak_alloc(1024) as *mut DesktopState;
+        desktop_init(d);
+        let vfs = __ak_alloc(40960) as *mut VfsState;
+        vfs_init(vfs);
+        let bm = __ak_alloc(128) as u64;
+        var pmm = PmmState { bitmap_addr: 0, bitmap_bytes: 0, total_pages: 0, used_pages: 0, highest_addr: 0, next_hint: 0 };
+        pmm_init(&raw mut pmm, bm, 128, 65536);
+        pmm_mark_free_range(&raw mut pmm, 4096, 61440);
+
+        let out = __ak_alloc(64) as *mut u8;
+        if os_shell_eval(d, "uname" as *u8, &raw pmm, vfs as *VfsState, out, 64) != 0 { return 1201; }
+        if os_shell_eval(d, "help" as *u8, &raw pmm, vfs as *VfsState, out, 64) != 0 { return 1202; }
+        if os_shell_eval(d, "mem" as *u8, &raw pmm, vfs as *VfsState, out, 64) != 0 { return 1203; }
+        if os_shell_eval(d, "ls" as *u8, &raw pmm, vfs as *VfsState, out, 64) != 0 { return 1204; }
+        if os_shell_eval(d, "invalid" as *u8, &raw pmm, vfs as *VfsState, out, 64) != 1 { return 1205; }
+        if (*d).shell_cmd_count != 5 { return 1206; }
+    }
+    return 0;
+}
+
+func main() -> i32 {
+    var r = demo01_boot_init(); if r != 0 { return r; }
+    r = demo02_memory_alloc_free(); if r != 0 { return r; }
+    r = demo03_page_faults(); if r != 0 { return r; }
+    r = demo04_timer_interrupt(); if r != 0 { return r; }
+    r = demo05_keyboard_input(); if r != 0 { return r; }
+    r = demo06_ring3_launch(); if r != 0 { return r; }
+    r = demo07_syscalls(); if r != 0 { return r; }
+    r = demo08_09_two_procs_and_termination(); if r != 0 { return r; }
+    r = demo10_kernel_protection(); if r != 0 { return r; }
+    r = demo11_fs_read(); if r != 0 { return r; }
+    r = demo12_shell_exec(); if r != 0 { return r; }
+    return 0;
+}

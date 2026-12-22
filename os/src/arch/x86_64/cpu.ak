@@ -208,17 +208,29 @@ pub unsafe func cpu_load_tss(sel: u16) -> void {
     ltr(sel);
 }
 
+pub unsafe func io_wait() -> void {
+    outb(0x80, 0);
+}
+
 pub unsafe func pic_remap(offset1: u8, offset2: u8) -> void {
     let m1 = inb(0x21);
     let m2 = inb(0xA1);
     outb(0x20, 0x11); // ICW1 init
+    io_wait();
     outb(0xA0, 0x11);
+    io_wait();
     outb(0x21, offset1);
+    io_wait();
     outb(0xA1, offset2);
+    io_wait();
     outb(0x21, 0x04); // Cascade on IRQ2
+    io_wait();
     outb(0xA1, 0x02);
+    io_wait();
     outb(0x21, 0x01); // 8086 mode
+    io_wait();
     outb(0xA1, 0x01);
+    io_wait();
     outb(0x21, m1);
     outb(0xA1, m2);
 }
@@ -297,7 +309,30 @@ pub func tss_set_ist(tss: *mut Tss64, ist_idx: u8, stack_top: u64) -> bool {
     return true;
 }
 
+pub const CPU_FEAT_APIC: u32    = 1 << 0;
+pub const CPU_FEAT_SSE2: u32    = 1 << 1;
+pub const CPU_FEAT_LM: u32      = 1 << 2;
+pub const CPU_FEAT_NX: u32      = 1 << 3;
+pub const CPU_FEAT_SYSCALL: u32 = 1 << 4;
+
+pub unsafe func cpu_detect_features() -> u32 {
+    var mask: u32 = 0;
+    let max_std = cpuid_eax(0, 0);
+    if max_std >= 1 {
+        let edx1 = cpuid_edx(1, 0);
+        if (edx1 & (1 << 9)) != 0 { mask = mask | CPU_FEAT_APIC; }
+        if (edx1 & (1 << 26)) != 0 { mask = mask | CPU_FEAT_SSE2; }
+    }
+    let max_ext = cpuid_eax(0x80000000, 0);
+    if max_ext >= 0x80000001 {
+        let edxe = cpuid_edx(0x80000001, 0);
+        if (edxe & (1 << 29)) != 0 { mask = mask | CPU_FEAT_LM; }
+        if (edxe & (1 << 20)) != 0 { mask = mask | CPU_FEAT_NX; }
+        if (edxe & (1 << 11)) != 0 { mask = mask | CPU_FEAT_SYSCALL; }
+    }
+    return mask;
+}
+
 pub unsafe func cpu_rdtsc() -> u64 {
     return rdmsr(0x10);
 }
-

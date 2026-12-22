@@ -2,8 +2,8 @@ CC ?= gcc
 AR ?= ar
 UNAME_S := $(shell uname -s)
 AR_FLAGS := $(if $(filter Darwin,$(UNAME_S)),rcs,rcsD)
-CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -Iinclude -ffile-prefix-map=$(CURDIR)/..=.
-SAN_FLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude -ffile-prefix-map=$(CURDIR)/..=.
+CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -MMD -MP -Iinclude -ffile-prefix-map=$(CURDIR)/..=.
+SAN_FLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -MMD -MP -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude -ffile-prefix-map=$(CURDIR)/..=.
 LDFLAGS := -ldl
 
 BUILD_DIR := build
@@ -78,6 +78,8 @@ $(RT_OBJ): $(RT_SRC) include/runtime.h | $(OBJ_DIR)
 
 $(SAN_RT_OBJ): $(RT_SRC) include/runtime.h | $(SAN_OBJ_DIR)
 	$(CC) $(SAN_FLAGS) -c $(RT_SRC) -o $(SAN_RT_OBJ)
+
+-include $(LIB_OBJS:.o=.d) $(OBJ_DIR)/main.d $(RT_OBJ:.o=.d) $(SAN_LIB_OBJS:.o=.d) $(SAN_OBJ_DIR)/main.d $(SAN_RT_OBJ:.o=.d)
 
 $(RT_LIB): $(RT_OBJ) | $(BUILD_DIR)
 	$(AR) $(AR_FLAGS) $@ $^
