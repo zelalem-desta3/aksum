@@ -37,9 +37,15 @@ DEFAULT_LIMINE_DIR = Path(os.environ.get("LIMINE_DIR", "/opt/limine"))
 DEFAULT_EXAMPLES_DIR = OS_DIR / "examples"
 
 SECTOR_SIZE = 512
+BYTES_PER_MIB = 1024 * 1024
 ESP_START_SECTOR = 2048  # 1 MiB offset (1048576 bytes)
+GPT_TAIL_RESERVE_SECTORS = 2048  # >= 1 MiB tail for backup GPT + alignment
 MIN_SIZE_MB = {"bios": 16, "uefi": 24, "hybrid": 32}
 MAX_SIZE_MB = 4096
+HARD_MAX_SIZE_MB = 65536  # 64 GiB explicit cap with --allow-large-disk
+MAX_LBA48_SECTORS = (1 << 48) - 1
+MIN_FAT16_ESP_MB = 14
+MAX_ESP_MB = 512
 
 SYSTEM_DIR_PREFIXES = (
     "/boot", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64",
@@ -85,6 +91,8 @@ def run_cmd(args, check=True):
 
 def parse_partitions_sgdisk(target: Path):
     if not target.exists() or target.stat().st_size < 65536:
+        return []
+    if shutil.which("sgdisk") is None:
         return []
     r = run_cmd(["sgdisk", "-p", str(target)], check=False)
     if r.returncode != 0:
@@ -168,8 +176,75 @@ def is_path_mounted(target_str: str) -> bool:
     return False
 
 
+def compute_gpt_layout(size_mb: int, mode: str, with_data_part: bool, allow_large_disk: bool = False) -> dict:
+    """Validate disk size, 64-bit byte/sector arithmetic, GPT boundaries, and ESP capacity."""
+    if not isinstance(size_mb, int) or isinstance(size_mb, bool):
+        raise RuntimeError(f"SAFETY REFUSAL: Invalid target size type: {size_mb!r}.")
+    min_mb = MIN_SIZE_MB[mode]
+    effective_max = HARD_MAX_SIZE_MB if allow_large_disk else MAX_SIZE_MB
+    if size_mb < min_mb or size_mb > effective_max:
+        hint = (
+            f" (pass --allow-large-disk for dedicated virtual disks up to {HARD_MAX_SIZE_MB} MiB)"
+            if (not allow_large_disk and MAX_SIZE_MB < size_mb <= HARD_MAX_SIZE_MB)
+            else ""
+        )
+        raise RuntimeError(
+            f"Target size {size_mb} MiB out of safe bounds ({min_mb}..{effective_max} MiB) for mode='{mode}'{hint}."
+        )
+
+    total_bytes = size_mb * BYTES_PER_MIB
+    if total_bytes // BYTES_PER_MIB != size_mb or total_bytes % SECTOR_SIZE != 0:
+        raise RuntimeError(f"Integer overflow or unaligned size for {size_mb} MiB.")
+    total_sectors = total_bytes // SECTOR_SIZE
+    if total_sectors <= ESP_START_SECTOR + GPT_TAIL_RESERVE_SECTORS or total_sectors > MAX_LBA48_SECTORS:
+        raise RuntimeError(f"Sector count {total_sectors} outside safe 48-bit LBA GPT bounds.")
+
+    max_usable_end = total_sectors - GPT_TAIL_RESERVE_SECTORS
+    if with_data_part and size_mb >= 64:
+        esp_mb = min(48, size_mb - 16)
+        if esp_mb < MIN_FAT16_ESP_MB or esp_mb > MAX_ESP_MB:
+            raise RuntimeError(f"Computed ESP size {esp_mb} MiB outside safe FAT bounds ({MIN_FAT16_ESP_MB}..{MAX_ESP_MB} MiB).")
+        esp_sectors = esp_mb * BYTES_PER_MIB // SECTOR_SIZE
+        esp_end_sector = ESP_START_SECTOR + esp_sectors - 1
+        data_start_sector = esp_end_sector + 1
+        data_end_sector = max_usable_end
+        if not (ESP_START_SECTOR < esp_end_sector < data_start_sector < data_end_sector <= max_usable_end):
+            raise RuntimeError("Insufficient sectors for valid non-overlapping AKSUM_EFI + AKSUM_DATA GPT layout.")
+        data_sectors = data_end_sector - data_start_sector + 1
+    else:
+        esp_end_sector = max_usable_end
+        esp_sectors = esp_end_sector - ESP_START_SECTOR + 1
+        esp_mb = esp_sectors * SECTOR_SIZE // BYTES_PER_MIB
+        if esp_mb < MIN_FAT16_ESP_MB or esp_mb > MAX_ESP_MB:
+            raise RuntimeError(f"Single-partition ESP size {esp_mb} MiB outside safe FAT bounds ({MIN_FAT16_ESP_MB}..{MAX_ESP_MB} MiB); omit --no-data-part for large disks.")
+        data_start_sector = None
+        data_end_sector = None
+        data_sectors = 0
+
+    esp_bytes = esp_sectors * SECTOR_SIZE
+    esp_offset = ESP_START_SECTOR * SECTOR_SIZE
+    if esp_offset + esp_bytes > total_bytes:
+        raise RuntimeError("ESP extends beyond end of target virtual disk image.")
+
+    return {
+        "size_mb": size_mb,
+        "total_bytes": total_bytes,
+        "total_sectors": total_sectors,
+        "esp_start_sector": ESP_START_SECTOR,
+        "esp_end_sector": esp_end_sector,
+        "esp_sectors": esp_sectors,
+        "esp_bytes": esp_bytes,
+        "esp_offset": esp_offset,
+        "data_start_sector": data_start_sector,
+        "data_end_sector": data_end_sector,
+        "data_sectors": data_sectors,
+        "fat_type": 16 if esp_bytes < 34 * BYTES_PER_MIB else 32,
+    }
+
+
 def validate_safety(target: Path, boot_iso: Path, size_mb: int, mode: str,
-                    confirm: str | None, allow_overwrite: bool):
+                    confirm: str | None, allow_overwrite: bool,
+                    allow_large_disk: bool = False, with_data_part: bool = True):
     target_str = str(target)
     host_reason = is_forbidden_host_path(target_str)
     if host_reason:
@@ -199,11 +274,8 @@ def validate_safety(target: Path, boot_iso: Path, size_mb: int, mode: str,
         raise RuntimeError(
             f"SAFETY REFUSAL: Target '{target_str}' must be a dedicated virtual disk image (.img or .raw)."
         )
-    min_mb = MIN_SIZE_MB[mode]
-    if size_mb < min_mb or size_mb > MAX_SIZE_MB:
-        raise RuntimeError(
-            f"Target size {size_mb} MiB out of safe bounds ({min_mb}..{MAX_SIZE_MB} MiB) for mode='{mode}'."
-        )
+
+    layout = compute_gpt_layout(size_mb, mode, with_data_part=with_data_part, allow_large_disk=allow_large_disk)
 
     expected_confirm = f"INSTALL AKSUM ON {target.name}"
     if target.exists() and not allow_overwrite:
@@ -218,12 +290,19 @@ def validate_safety(target: Path, boot_iso: Path, size_mb: int, mode: str,
 
     parent_dir = target.parent if target.parent.exists() else Path(".")
     free_bytes = shutil.disk_usage(parent_dir).free
-    required_bytes = int(size_mb * 1024 * 1024 * 2.2)
+    if size_mb <= MAX_SIZE_MB:
+        required_bytes = int(layout["total_bytes"] * 2.2)
+    else:
+        # Large virtual disks (>4096 MiB) are created sparsely; ensure space for ESP staging,
+        # metadata, overhead (512 MiB), and backup copy if replacing an existing target.
+        existing_bytes = target.stat().st_size if target.exists() else 0
+        required_bytes = existing_bytes + (512 * BYTES_PER_MIB)
     if free_bytes < required_bytes:
         raise RuntimeError(
-            f"Insufficient free space in '{parent_dir}': need >= {required_bytes // (1024 * 1024)} MiB "
-            f"for atomic staging and backup, have {free_bytes // (1024 * 1024)} MiB."
+            f"Insufficient free space in '{parent_dir}': need >= {required_bytes // BYTES_PER_MIB} MiB "
+            f"for atomic staging and backup, have {free_bytes // BYTES_PER_MIB} MiB."
         )
+    return layout
 
 
 def check_required_tools(mode: str):
@@ -245,37 +324,32 @@ def build_and_verify_image(
     examples_dir: Path,
     with_data_part: bool,
     inject_fail_stage: str | None = None,
+    allow_large_disk: bool = False,
 ):
     """Build complete GPT + ESP (+ optional data part) + Limine + files inside stage_img, then verify."""
-    total_bytes = size_mb * 1024 * 1024
-    total_sectors = total_bytes // SECTOR_SIZE
+    layout = compute_gpt_layout(size_mb, mode, with_data_part=with_data_part, allow_large_disk=allow_large_disk)
+    total_bytes = layout["total_bytes"]
 
     with open(stage_img, "wb") as f:
         f.truncate(total_bytes)
 
+    if stage_img.stat().st_size != total_bytes:
+        raise RuntimeError(f"Staging image size mismatch: expected {total_bytes}, got {stage_img.stat().st_size}.")
+
     # 1. GPT partitioning
-    if with_data_part and size_mb >= 64:
-        esp_mb = min(48, size_mb - 16)
-        esp_end_sector = ESP_START_SECTOR + (esp_mb * 1024 * 1024 // SECTOR_SIZE) - 1
-        data_start_sector = esp_end_sector + 1
-        data_end_sector = total_sectors - 2048
-        if data_end_sector <= data_start_sector:
-            raise RuntimeError("Insufficient sectors for second data partition.")
+    if layout["data_start_sector"] is not None:
         sgdisk_args = [
             "sgdisk", "--clear",
-            "-n", f"1:{ESP_START_SECTOR}:{esp_end_sector}", "-t", "1:EF00", "-c", "1:AKSUM_EFI",
-            "-n", f"2:{data_start_sector}:{data_end_sector}", "-t", "2:8300", "-c", "2:AKSUM_DATA",
+            "-n", f"1:{layout['esp_start_sector']}:{layout['esp_end_sector']}", "-t", "1:EF00", "-c", "1:AKSUM_EFI",
+            "-n", f"2:{layout['data_start_sector']}:{layout['data_end_sector']}", "-t", "2:8300", "-c", "2:AKSUM_DATA",
             str(stage_img),
         ]
-        esp_sectors = esp_end_sector - ESP_START_SECTOR + 1
     else:
-        esp_end_sector = total_sectors - 2048
         sgdisk_args = [
             "sgdisk", "--clear",
-            "-n", f"1:{ESP_START_SECTOR}:{esp_end_sector}", "-t", "1:EF00", "-c", "1:AKSUM_EFI",
+            "-n", f"1:{layout['esp_start_sector']}:{layout['esp_end_sector']}", "-t", "1:EF00", "-c", "1:AKSUM_EFI",
             str(stage_img),
         ]
-        esp_sectors = esp_end_sector - ESP_START_SECTOR + 1
 
     r = run_cmd(sgdisk_args, check=False)
     if r.returncode != 0:
@@ -285,8 +359,8 @@ def build_and_verify_image(
         raise RuntimeError("Injected failure after GPT partitioning stage.")
 
     # 2. Format FAT EFI System Partition in a temporary file, populate, verify, and splice into stage_img
-    esp_bytes = esp_sectors * SECTOR_SIZE
-    esp_offset = ESP_START_SECTOR * SECTOR_SIZE
+    esp_bytes = layout["esp_bytes"]
+    esp_offset = layout["esp_offset"]
     with tempfile.TemporaryDirectory(prefix="aksum_esp_") as td:
         td_path = Path(td)
         esp_img = td_path / "esp.fat"
@@ -446,7 +520,8 @@ def install_os(args):
     limine_dir = Path(args.limine_dir)
     examples_dir = Path(args.examples_dir)
 
-    check_required_tools(args.mode)
+    # ALWAYS enforce target safety and geometry checks BEFORE checking host tools
+    # or touching any file on disk.
     validate_safety(
         target=target,
         boot_iso=boot_iso,
@@ -454,7 +529,10 @@ def install_os(args):
         mode=args.mode,
         confirm=args.confirm,
         allow_overwrite=args.overwrite,
+        allow_large_disk=args.allow_large_disk,
+        with_data_part=not args.no_data_part,
     )
+    check_required_tools(args.mode)
 
     if not kernel_path.exists():
         raise RuntimeError(f"Kernel ELF not found: {kernel_path}")
@@ -480,6 +558,7 @@ def install_os(args):
             examples_dir=examples_dir,
             with_data_part=not args.no_data_part,
             inject_fail_stage=args.inject_fail_stage,
+            allow_large_disk=args.allow_large_disk,
         )
         os.replace(stage_img, target)
         if backup_img.exists():
@@ -535,6 +614,7 @@ def main():
     p_inst.add_argument("--limine-dir", default=str(DEFAULT_LIMINE_DIR))
     p_inst.add_argument("--examples-dir", default=str(DEFAULT_EXAMPLES_DIR))
     p_inst.add_argument("--no-data-part", action="store_true", help="Omit optional AKSUM_DATA partition")
+    p_inst.add_argument("--allow-large-disk", action="store_true", help=f"Allow dedicated virtual disk images >{MAX_SIZE_MB} MiB up to {HARD_MAX_SIZE_MB} MiB (sparse, with GPT/ESP checks)")
     p_inst.add_argument("--overwrite", action="store_true", help="Allow replacing existing target image")
     p_inst.add_argument("--confirm", default=None, help='Exact token: "INSTALL AKSUM ON <filename>"')
     p_inst.add_argument("--inject-fail-stage", choices=["partition", "copy", "bios", "verify"], default=None, help=argparse.SUPPRESS)

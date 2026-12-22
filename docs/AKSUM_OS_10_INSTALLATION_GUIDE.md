@@ -44,9 +44,10 @@ LIMINE_DIR=/opt/limine bash os/scripts/clean_repro_build.sh --out-dir dist/os-re
 
 `os/scripts/install_aksum_os.py` installs **strictly onto dedicated virtual disk image files (`.img` / `.raw`)** and blocks host/Windows targets unconditionally:
 
-- Refuses `/dev/*`, `\\.\PhysicalDrive*`, `//./PhysicalDrive*`, Windows drive letters (`C:\`, `D:/`), UNC paths (`\\server\share`), WSL/Cygwin host mounts (`/mnt/c/...`, `/cygdrive/c/...`), symlinks, mounted paths, protected system directories (`/boot`, `/etc`, `/usr`, ...), and `.iso` boot media.
+- Refuses `/dev/*`, `\\.\PhysicalDrive*`, `//./PhysicalDrive*`, Windows drive letters (`C:\`, `D:/`), UNC paths (`\\server\share`), WSL/Cygwin host mounts (`/mnt/c/...`, `/cygdrive/c/...`), symlinks, mounted paths, protected system directories (`/boot`, `/etc`, `/usr`, ...), and `.iso` boot media **before** checking host tools or opening any file.
 - Has **no bypass flag** for host block devices (`--allow-block-device` removed).
 - Requires both `--overwrite` and exact confirmation `--confirm "INSTALL AKSUM ON <filename>"` before replacing an existing image.
+- Default size ceiling is `4096 MiB` (4 GiB); dedicated sparse virtual disks up to `65536 MiB` (64 GiB) require explicit `--allow-large-disk` and pass 48-bit LBA overflow, GPT boundary, and FAT16/FAT32 ESP checks.
 - Builds and verifies on a temporary staging file with atomic swap and rollback on any failure.
 
 ```bash
@@ -59,6 +60,14 @@ python3 os/scripts/install_aksum_os.py install \
   --size-mb 64 \
   --mode hybrid \
   --confirm "INSTALL AKSUM ON aksum-dev.img"
+
+# Install to a dedicated 20 GiB sparse virtual disk image (Linux path; copy to Windows before converting to VDI)
+python3 os/scripts/install_aksum_os.py install \
+  --target ~/aksum-vm/aksum-20g.img \
+  --size-mb 20480 \
+  --allow-large-disk \
+  --mode hybrid \
+  --confirm "INSTALL AKSUM ON aksum-20g.img"
 ```
 
 ---
@@ -80,17 +89,20 @@ python3 os/scripts/install_aksum_os.py install \
    & "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" convertfromraw `
      C:\AKSUM-VM\aksum-os-disk.img C:\AKSUM-VM\aksum-os.vdi --format VDI
    ```
-4. Create and test VMs (or run `bash os/scripts/test_virtualbox.sh` inside Linux/macOS):
+4. Create and test VMs (or run `bash os/scripts/test_virtualbox.sh --iso C:\AKSUM\release\aksum-os.iso --disk C:\AKSUM\release\aksum-os-disk.img --out C:\AKSUM\vm --ram-mb 2048` on Linux/WSL with VirtualBox CLI):
    - **OS Type:** `Other / Other/Unknown (64-bit)`
-   - **Memory / Chipset:** `512 MiB`, `ICH9`, `I/O APIC: ON`, `Hardware clock in UTC: ON`
-   - **CPU:** Test both `2 vCPUs` and `4 vCPUs`
-   - **Firmware:** Test both `BIOS` and `EFI`
-   - **Storage:** Test `Intel AHCI` (SATA) and `NVMe` (PCIe); attach `aksum-os.iso` or `aksum-os.vdi`
+   - **Memory / Chipset:** `2048 MiB` (for 8 GB host), `ICH9`, `I/O APIC: ON`, `Hardware clock in UTC: ON`
+   - **CPU:** Start with `2 vCPUs`; optionally test `4 vCPUs` after stable boot
+   - **Firmware:** Test both `BIOS` and `EFI` separately
+   - **Boot Order:** `dvd, disk, none, none` when booting the ISO; `disk, none, none, none` after detaching the ISO
+   - **Storage:** Test `Intel AHCI` (SATA) and `NVMe` (PCIe); attach `aksum-os.iso` **exactly once** (never duplicate DVD attachments)
    - **Network:** Adapter 1 = `NAT`, Type = `Intel PRO/1000 MT Desktop (82540EM)`
    - **Serial Port:** Enable `COM1` (`0x3F8`, IRQ `4`) redirected to a log file
 5. Inside each VM verify:
-   - `welcome`, `sysinfo`, `lsblk`, `smp_test`, `storage05`, `dhcp`, `sectest`, `sec05`
+   - `welcome`, `whoami`, `sysinfo`, `lsblk`, `smp_test`, `storage05`, `dhcp`, `sectest`, `sec05`
    - Persistence across reboot: `setup dev aksum-vbox` -> `echo VBOX-OK > /vbox.txt` -> `sync` -> `poweroff` -> restart -> confirm `dev@aksum-vbox [saved]`, `cat /vbox.txt`, `fsck` (`repaired=0`).
+6. Scoped cleanup (removes only VMs created inside `--out` matching `--vm-prefix`):
+   `bash os/scripts/test_virtualbox.sh --cleanup --out /tmp/aksum-os-10-vbox --vm-prefix aksum10`
 
 ---
 
