@@ -345,3 +345,12 @@ void *__memset_chk(void *dst, int c, size_t len, size_t dstlen) {
     return memset(dst, c, len);
 }
 
+void *__memcpy_chk(void *dst, const void *src, size_t len, size_t dstlen) {
+    if (len > dstlen) abort();
+    return memcpy(dst, src, len);
+}
+
+void *__memmove_chk(void *dst, const void *src, size_t len, size_t dstlen) {
+    if (len > dstlen) abort();
+    return memmove(dst, src, len);
+}

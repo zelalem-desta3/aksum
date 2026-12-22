@@ -25,6 +25,10 @@ CFLAGS=(
     -I"$MBEDTLS_SRC/include"
     -I"$MBEDTLS_SRC/library"
 )
+if [[ -n "${EXTRA_CFLAGS:-}" ]]; then
+    # shellcheck disable=SC2206
+    CFLAGS+=(${EXTRA_CFLAGS})
+fi
 
 echo "[MBEDTLS] Compiling freestanding Mbed TLS v3.6.2 (TLS 1.3 + X.509 + PSA Crypto)..."
 OBJS=()
@@ -51,5 +55,14 @@ done
 
 echo "[MBEDTLS] Linking ${#OBJS[@]} objects into $BUNDLE ..."
 ld -r -o "$BUNDLE" "${OBJS[@]}"
+
+echo "[MBEDTLS] Auditing unresolved symbols in $BUNDLE ..."
+BAD_SYMS="$(nm -u "$BUNDLE" | awk '{print $2}' | grep -vE '^(aksum_tls_bio_recv_cb|aksum_tls_bio_send_cb|hw_rdrand64)$' || true)"
+if [[ -n "$BAD_SYMS" ]]; then
+    echo "ERROR: Unexpected unresolved host/libc symbols in $BUNDLE:" >&2
+    echo "$BAD_SYMS" >&2
+    exit 1
+fi
+echo "[MBEDTLS] Symbol audit PASS (only allowed kernel hooks: aksum_tls_bio_recv_cb, aksum_tls_bio_send_cb, hw_rdrand64)."
 ls -lh "$BUNDLE"
 echo "[MBEDTLS] Done."
