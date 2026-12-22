@@ -84,6 +84,51 @@ pub unsafe func pci_enable_bus_master(bus: u8, dev: u8, fn_num: u8) -> u32 {
     return updated;
 }
 
+pub const PCI_CAP_ID_MSI: u8  = 0x05;
+pub const PCI_CAP_ID_PCIE: u8 = 0x10;
+pub const PCI_CAP_ID_MSIX: u8 = 0x11;
+
+pub func pci_decode_bar64(bar0: u32, bar1: u32) -> u64 {
+    // Bit 0 == 1 means I/O space BAR, not MMIO
+    if (bar0 & 0x01) != 0 { return 0; }
+    let bar_type = (bar0 >> 1) & 0x03;
+    let lo = (bar0 & 0xFFFFFFF0) as u64;
+    if bar_type == 0x02 {
+        // 64-bit memory BAR spans BAR0 (low 32) and BAR1 (high 32)
+        return lo | ((bar1 as u64) << 32);
+    }
+    if bar_type == 0x00 {
+        // 32-bit memory BAR: MUST NOT mix BAR1 (which is an unrelated register/BAR)
+        return lo;
+    }
+    // Reserved/invalid BAR encoding
+    return 0;
+}
+
+pub unsafe func pci_enable_mem_bus_master(bus: u8, dev: u8, fn_num: u8) -> u32 {
+    let cmd = pci_read32(bus, dev, fn_num, 0x04);
+    // Bit 1 = Memory Space Enable, Bit 2 = Bus Master Enable
+    let updated = cmd | 0x06;
+    pci_write32(bus, dev, fn_num, 0x04, updated);
+    return updated;
+}
+
+pub unsafe func pci_find_capability(bus: u8, dev: u8, fn_num: u8, target_id: u8) -> u8 {
+    let st_cmd = pci_read32(bus, dev, fn_num, 0x04);
+    // Status bit 4 (global bit 20) indicates Capabilities List is present
+    if (st_cmd & (1 << 20)) == 0 { return 0; }
+    var ptr = (pci_read32(bus, dev, fn_num, 0x34) & 0xFC) as u8;
+    var hops: u32 = 0;
+    while ptr >= 0x40 && hops < 48 {
+        let cap_dw = pci_read32(bus, dev, fn_num, ptr);
+        let cap_id = (cap_dw & 0xFF) as u8;
+        if cap_id == target_id { return ptr; }
+        ptr = ((cap_dw >> 8) & 0xFC) as u8;
+        hops += 1;
+    }
+    return 0;
+}
+
 pub unsafe func pci_scan_bus(bus: u8, out_arr: *mut PciDevice, cap: u64) -> u64 {
     if out_arr == null || cap == 0 { return 0; }
     var count: u64 = 0;
@@ -114,4 +159,62 @@ pub unsafe func pci_scan_bus(bus: u8, out_arr: *mut PciDevice, cap: u64) -> u64 
         dev += 1;
     }
     return count;
+}
+
+pub unsafe func pci_scan_all_buses(out_arr: *mut PciDevice, cap: u64) -> u64 {
+    if out_arr == null || cap == 0 { return 0; }
+    var visited: [u64; 4] = [0; 4];
+    var queue: [u8; 32] = [0; 32];
+    var q_head: u64 = 0;
+    var q_tail: u64 = 0;
+    var total: u64 = 0;
+
+    // Seed bus 0 (and host-bridge multi-function root buses if present)
+    queue[q_tail] = 0;
+    q_tail += 1;
+    visited[0] = visited[0] | 1;
+
+    let root_r3 = pci_read32(0, 0, 0, 0x0C);
+    if ((root_r3 >> 16) & 0x80) != 0 {
+        var rfn: u8 = 1;
+        while rfn < 8 && q_tail < 32 {
+            let rr0 = pci_read32(0, 0, rfn, 0x00);
+            if (rr0 & 0xFFFF) != 0xFFFF {
+                let bbit = ((1 as u64) << (rfn as u64));
+                if (visited[0] & bbit) == 0 {
+                    visited[0] = visited[0] | bbit;
+                    queue[q_tail] = rfn;
+                    q_tail += 1;
+                }
+            }
+            rfn += 1;
+        }
+    }
+
+    while q_head < q_tail && total < cap {
+        let bus = queue[q_head];
+        q_head += 1;
+        let rem = cap - total;
+        let dst = ((out_arr as u64) + total * 20) as *mut PciDevice;
+        let found = pci_scan_bus(bus, dst, rem);
+        var i: u64 = 0;
+        while i < found {
+            let pd = ((dst as u64) + i * 20) as *PciDevice;
+            // Follow PCI-to-PCI bridges (class 0x06, subclass 0x04, header type 1)
+            if (*pd).class_code == 0x06 && (*pd).subclass == 0x04 && ((*pd).header_type & 0x7F) == 1 {
+                let reg18 = pci_read32((*pd).bus, (*pd).dev, (*pd).fn_num, 0x18);
+                let sec_bus = ((reg18 >> 8) & 0xFF) as u8;
+                let w_idx = (sec_bus as u64) >> 6;
+                let b_bit = (1 as u64) << ((sec_bus as u64) & 63);
+                if sec_bus != 0 && (visited[w_idx] & b_bit) == 0 && q_tail < 32 {
+                    visited[w_idx] = visited[w_idx] | b_bit;
+                    queue[q_tail] = sec_bus;
+                    q_tail += 1;
+                }
+            }
+            i += 1;
+        }
+        total += found;
+    }
+    return total;
 }

@@ -15,7 +15,8 @@ typedef enum {
     AK_TARGET_AARCH64_LINUX,
     AK_TARGET_WASM32_WASI,
     AK_TARGET_WASM32,
-    AK_TARGET_X86_64_NONE_ELF
+    AK_TARGET_X86_64_NONE_ELF,
+    AK_TARGET_X86_64_AKSUM_OS
 } AksumTargetArch;
 
 typedef enum {

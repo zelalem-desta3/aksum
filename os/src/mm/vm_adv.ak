@@ -162,12 +162,15 @@ pub func vm_add_vma(
 ) -> bool {
     if as_ptr == null || len == 0 { return false; }
     if !vm_prot_wx_valid(prot) { return false; }
+    if len > 0xFFFFFFFFFFFFFFFF - start { return false; }
     let s = align_down_4k(start);
-    let e = align_up_4k(start + len);
+    let end_raw = start + len;
+    if end_raw > 0xFFFFFFFFFFFFFFFF - 4095 { return false; }
+    let e = align_up_4k(end_raw);
     if e <= s { return false; }
     let sz = e - s;
     unsafe {
-        if (*as_ptr).allocated_bytes + sz > (*as_ptr).limit_bytes { return false; }
+        if sz > (*as_ptr).limit_bytes || (*as_ptr).allocated_bytes > (*as_ptr).limit_bytes - sz { return false; }
         var slot: i64 = -1;
         var i: u64 = 0;
         while i < MAX_VMAS {
@@ -260,8 +263,11 @@ pub func vm_mprotect(as_ptr: *mut VmAddressSpace, space: *mut VmmSpace, va: u64,
                 var bias: u64 = (*space).hhdm_offset;
                 if (*space).phys_bias != 0 { bias = (*space).phys_bias; }
                 let e4 = volatile_read64(((*space).pml4_phys + bias + vmm_pml4_index(cur) * 8) as *u8);
+                if (e4 & PTE_PRESENT) == 0 { cur += PAGE_SIZE; continue; }
                 let e3 = volatile_read64(((e4 & PTE_ADDR_MASK) + bias + vmm_pdpt_index(cur) * 8) as *u8);
+                if (e3 & PTE_PRESENT) == 0 || (e3 & PTE_HUGE) != 0 { cur += PAGE_SIZE; continue; }
                 let e2 = volatile_read64(((e3 & PTE_ADDR_MASK) + bias + vmm_pd_index(cur) * 8) as *u8);
+                if (e2 & PTE_PRESENT) == 0 || (e2 & PTE_HUGE) != 0 { cur += PAGE_SIZE; continue; }
                 let pt_entry = (e2 & PTE_ADDR_MASK) + bias + vmm_pt_index(cur) * 8;
                 volatile_write64(pt_entry as *u8, phys | PTE_PRESENT | fl);
             }

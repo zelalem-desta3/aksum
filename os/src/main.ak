@@ -151,7 +151,7 @@ var limine_smp_req: LimineSmpRequestHeader = LimineSmpRequestHeader {
 @align(16) @no_mangle var g_net_raw: [u8; 2048] = [0; 2048];
 @align(16) @no_mangle var g_sys_raw: [u8; 1024] = [0; 1024];
 @align(16) @no_mangle var g_desktop_raw: [u8; 1024] = [0; 1024];
-@align(16) @no_mangle var g_pci_raw: [u8; 512] = [0; 512];
+@align(16) @no_mangle var g_pci_raw: [u8; 1280] = [0; 1280];
 
 // NEXUS / OS 0.3 Subsystem Arenas
 @align(16) @no_mangle var g_smp_raw: [u8; 4096] = [0; 4096];
@@ -188,6 +188,8 @@ var limine_smp_req: LimineSmpRequestHeader = LimineSmpRequestHeader {
 @align(16) @no_mangle var g_net_tx_scratch: [u8; 2048] = [0; 2048];
 @align(16) @no_mangle var g_net_rx_scratch: [u8; 2048] = [0; 2048];
 @align(16) @no_mangle var g_tcp_mgr_raw: [u8; 12288] = [0; 12288];
+@align(16) @no_mangle var g_tls_ca_pem: [u8; 4096] = [0; 4096];
+var g_tls_ca_len: u64 = 0;
 
 // OS 0.5: Per-Core SMP Tables (GDT/TSS/GDTR/IST) + AHCI/NVMe DMA Buffers + Sync Stress State
 @align(16) @no_mangle var g_ap_gdt_raw: [u8; 1024] = [0; 1024];     // 16 * 64B
@@ -224,6 +226,9 @@ var limine_smp_req: LimineSmpRequestHeader = LimineSmpRequestHeader {
 @align(16) @no_mangle var g_cwd_buf: [u8; 64] = [0; 64];
 @align(16) @no_mangle var g_io_buf: [u8; 512] = [0; 512];
 @align(16) @no_mangle var g_path_buf: [u8; 96] = [0; 96];
+@align(16) @no_mangle var g_user_buf: [u8; 32] = [0; 32];
+@align(16) @no_mangle var g_host_buf: [u8; 32] = [0; 32];
+@no_mangle var g_user_configured: u64 = 0;
 
 // Runtime Globals (boot info, live preemption counters, Ring-3 trampoline state)
 @no_mangle var g_hhdm_off: u64 = 0xffff800000000000;
@@ -462,7 +467,8 @@ unsafe func nexus_syscall_dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64)
         }
         res = 0;
     } else if num == SYS_WRITE {
-        if !validate_user_ptr(a1, a2) { res = SYSCALL_ERR_FAULT; }
+        if a2 > 65536 { res = SYSCALL_ERR_INVAL; }
+        else if !validate_user_ptr(a1, a2) { res = SYSCALL_ERR_FAULT; }
         else if a0 == 1 || a0 == 2 {
             var wi: u64 = 0;
             while wi < a2 {
@@ -479,7 +485,8 @@ unsafe func nexus_syscall_dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64)
             res = vfs_write(vfs, a0 as i32, a1 as *u8, a2);
         }
     } else if num == SYS_READ {
-        if !validate_user_ptr(a1, a2) { res = SYSCALL_ERR_FAULT; }
+        if a2 > 65536 { res = SYSCALL_ERR_INVAL; }
+        else if !validate_user_ptr(a1, a2) { res = SYSCALL_ERR_FAULT; }
         else if a0 == 0 {
             let kbd = (&raw mut g_kbd_raw as u64) as *mut KeyboardState;
             var got: u64 = 0;
@@ -521,7 +528,7 @@ unsafe func nexus_syscall_dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64)
         else { res = SYSCALL_ERR_NOENT; }
     } else if num == SYS_MMAP {
         let wx = (PROT_WRITE | PROT_EXEC) as u64;
-        if a1 == 0 { res = SYSCALL_ERR_INVAL; }
+        if a1 == 0 || a1 > 0x10000000 { res = SYSCALL_ERR_INVAL; }
         else if (a2 & wx) == wx { res = SYSCALL_ERR_PERM; }
         else if a0 != 0 && !validate_user_ptr(a0, a1) { res = SYSCALL_ERR_FAULT; }
         else if a0 != 0 { res = a0 as i64; }
@@ -551,17 +558,46 @@ unsafe func nexus_syscall_dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64)
             if cur < MAX_PROCS { res = (*pt).procs[cur].pid as i64; } else { res = 0; }
         }
     } else if num == SYS_KILL {
-        if proc_kill(pt, a0 as u32, a1 as u32) { res = 0; } else { res = SYSCALL_ERR_INVAL; }
+        let cur = (*pt).current_idx;
+        var caller_pid: u32 = 0;
+        var caller_euid: u32 = 0;
+        if cur < MAX_PROCS {
+            caller_pid = (*pt).procs[cur].pid;
+            caller_euid = (*pt).procs[cur].euid;
+        }
+        // Only root (euid == 0) may signal another process
+        if g_r3_active != 0 && caller_euid != 0 && (a0 as u32) != caller_pid {
+            res = SYSCALL_ERR_PERM;
+        } else if proc_kill(pt, a0 as u32, a1 as u32) {
+            res = 0;
+        } else {
+            res = SYSCALL_ERR_INVAL;
+        }
     } else if num == SYS_CLOCK_GETTIME {
         res = (*kt).monotonic_ns as i64;
     } else if num == SYS_SVCCTL {
-        res = svc_ctl(svc, a0, a1);
+        let cur = (*pt).current_idx;
+        if g_r3_active != 0 && cur < MAX_PROCS && (*pt).procs[cur].euid != 0 {
+            res = SYSCALL_ERR_PERM;
+        } else {
+            res = svc_ctl(svc, a0, a1);
+        }
     } else if num == SYS_PKGCTL {
-        res = pkg_ctl(pkg, a0, a1);
+        let cur = (*pt).current_idx;
+        if g_r3_active != 0 && cur < MAX_PROCS && (*pt).procs[cur].euid != 0 {
+            res = SYSCALL_ERR_PERM;
+        } else {
+            res = pkg_ctl(pkg, a0, a1);
+        }
     } else if num == SYS_DEVINFO {
         res = (*dm).dev_count as i64;
     } else if num == SYS_SEC_AUDIT {
-        res = ((*sec).audit_seq - 1) as i64;
+        let cur = (*pt).current_idx;
+        if g_r3_active != 0 && cur < MAX_PROCS && (*pt).procs[cur].euid != 0 {
+            res = SYSCALL_ERR_PERM;
+        } else {
+            res = ((*sec).audit_seq - 1) as i64;
+        }
     } else if num == SYS_SOCKET {
         res = net2_socket(n2, a0 as u32) as i64;
     } else if num == SYS_CONNECT {
@@ -1143,7 +1179,7 @@ unsafe func shell_sectest() -> void {
     bad_elf[4] = 2; bad_elf[5] = 1; bad_elf[6] = 1;
     let hdr = (&raw mut bad_elf[0] as u64) as *mut Elf64Header;
     (*hdr).e_type = 2; (*hdr).e_machine = 62; (*hdr).e_entry = 0x00400000;
-    (*hdr).e_phoff = 64; (*hdr).e_phentsize = 56; (*hdr).e_phnum = 1;
+    (*hdr).e_phoff = 64; (*hdr).e_ehsize = 64; (*hdr).e_phentsize = 56; (*hdr).e_phnum = 1;
     let ph = ((&raw mut bad_elf[0] as u64) + 64) as *mut Elf64Phdr;
     (*ph).p_type = 1; (*ph).p_flags = 7; // RWX!
     (*ph).p_offset = 0; (*ph).p_vaddr = 0x00400000; (*ph).p_filesz = 64; (*ph).p_memsz = 64;
@@ -1152,18 +1188,21 @@ unsafe func shell_sectest() -> void {
     let e_sz = elf64_validate_user_ex((&raw bad_elf[0] as u64) as *u8, 128, 0x00400000) == ELF_ERR_SEG_BOUNDS;
     (*ph).p_filesz = 64; (*hdr).e_entry = 0x00900000; // outside exec segment
     let e_ent = elf64_validate_user_ex((&raw bad_elf[0] as u64) as *u8, 128, 0x00400000) == ELF_ERR_ENTRY_RANGE;
-    (*hdr).e_phnum = 60000; // phnum overflow
+    (*hdr).e_ehsize = 32; // bad ehsize
+    let e_eh = elf64_validate_user_ex((&raw bad_elf[0] as u64) as *u8, 128, 0x00400000) == ELF_ERR_PHDR_BOUNDS;
+    (*hdr).e_ehsize = 64; (*hdr).e_phnum = 60000; // phnum overflow
     let e_ovf = elf64_validate_user_ex((&raw bad_elf[0] as u64) as *u8, 128, 0x00400000) != ELF_ERR_OK;
-    if e_magic && e_cls && e_rwx && e_sz && e_ent && e_ovf {
-        ok += 1; con_write("  [PASS] malformed ELF64 (6/6 vectors) rejected\n");
+    if e_magic && e_cls && e_rwx && e_sz && e_ent && e_eh && e_ovf {
+        ok += 1; con_write("  [PASS] malformed ELF64 (7/7 vectors) rejected\n");
     }
 
-    // 5. Heap exhaustion & integer overflow guard
+    // 5. Heap exhaustion, integer overflow guard & block integrity verifier
     total += 1;
     let heap = (&raw mut g_heap_raw as u64) as *mut HeapState;
     let h_huge = kmalloc(heap, 0x00100000, 16) == 0;
     let h_ovf = kmalloc(heap, 0xFFFFFFFFFFFFFFF0, 16) == 0;
-    if h_huge && h_ovf { ok += 1; con_write("  [PASS] heap exhaustion & overflow rejected\n"); }
+    let h_ok = kheap_verify_integrity(heap as *HeapState);
+    if h_huge && h_ovf && h_ok { ok += 1; con_write("  [PASS] heap exhaustion, overflow & integrity verified\n"); }
 
     // 6. Malformed network packets (truncated, bad IP/TCP checksums, bad data offset)
     total += 1;
@@ -1239,6 +1278,255 @@ unsafe func shell_run_tcp_test(port: u16, msg: str, msg_len: u64) -> void {
     con_write(" retx="); con_u64(retx);
     con_write(" bad="); con_u64(bad_p);
     if sn == (msg_len as i64) && rn > 0 { con_write(" [PASS]\n"); } else { con_write(" [FAIL]\n"); }
+}
+
+// ---------- Mbed TLS v3.6.2 Kernel BIO Callbacks (backed by Live TCP) ----------
+@no_mangle
+pub unsafe func aksum_tls_bio_send_cb(ctx: *u8, buf: *u8, len: u64) -> i32 {
+    if buf == null || len == 0 { return 0; }
+    let fd = (ctx as u64) as i32;
+    let nic = (&raw mut g_e1000_raw as u64) as *mut E1000Nic;
+    let ns = (&raw mut g_net_raw as u64) as *mut NetStack;
+    let mgr = (&raw mut g_tcp_mgr_raw as u64) as *mut LiveTcpManager;
+    let tx = (&raw mut g_net_tx_scratch[0] as u64) as *mut u8;
+    let rx = (&raw mut g_net_rx_scratch[0] as u64) as *mut u8;
+    if (*nic).present == 0 { return -1; }
+    let rc = tcp_live_send(mgr, nic, ns, fd, buf, len, tx, rx);
+    if rc < 0 { return -1; }
+    return rc as i32;
+}
+
+@no_mangle
+pub unsafe func aksum_tls_bio_recv_cb(ctx: *u8, buf: *mut u8, max_len: u64) -> i32 {
+    if buf == null || max_len == 0 { return 0; }
+    let fd = (ctx as u64) as i32;
+    let nic = (&raw mut g_e1000_raw as u64) as *mut E1000Nic;
+    let ns = (&raw mut g_net_raw as u64) as *mut NetStack;
+    let mgr = (&raw mut g_tcp_mgr_raw as u64) as *mut LiveTcpManager;
+    let tx = (&raw mut g_net_tx_scratch[0] as u64) as *mut u8;
+    let rx = (&raw mut g_net_rx_scratch[0] as u64) as *mut u8;
+    if (*nic).present == 0 { return -1; }
+    let rc = tcp_live_recv(mgr, nic, ns, fd, buf, max_len, tx, rx);
+    if rc < 0 { return -1; }
+    return rc as i32;
+}
+
+// Ensure high 64-bit PCI MMIO BARs (placed above 4 GiB by UEFI/OVMF) are mapped in active CR3
+unsafe func kernel_ensure_mmio_mapped(phys_base: u64, page_count: u64, pmm: *mut PmmState, hhdm_off: u64) -> void {
+    if phys_base == 0 || pmm == null || hhdm_off == 0 { return; }
+    var kspace: VmmSpace = VmmSpace {
+        pml4_phys: read_cr3() & 0x000FFFFFFFFFF000,
+        hhdm_offset: hhdm_off,
+        phys_bias: 0,
+        table_allocs: 0,
+        mapped_pages: 0,
+    };
+    let mmio_flags: u64 = PTE_WRITABLE | PTE_NX | 0x18; // PWT | PCD (uncacheable MMIO)
+    let p_base = phys_base & 0xFFFFFFFFFFFFF000;
+    var p: u64 = 0;
+    while p < page_count {
+        let pa = p_base + p * 4096;
+        let va = hhdm_off + pa;
+        if (vmm_get_pte(&raw kspace, va) & PTE_PRESENT) == 0 {
+            if vmm_map_page(&raw mut kspace, pmm, va, pa, mmio_flags) {
+                invlpg(va);
+            }
+        }
+        p += 1;
+    }
+}
+
+unsafe func con_i32(v: i32) -> void {
+    let u = (v as u32) as u64;
+    if u >= 0x80000000 {
+        con_write("-");
+        con_u64(0x100000000 - u);
+    } else {
+        con_u64(u);
+    }
+}
+
+unsafe func tls_parse_port_and_host(args: *u8, out_port: *mut u16, out_host: *mut *u8) -> bool {
+    var p = args;
+    while volatile_read8(p) == 32 { p = ((p as u64) + 1) as *u8; }
+    var port: u64 = 0;
+    var digits: u64 = 0;
+    while true {
+        let c = volatile_read8(p);
+        if c >= 48 && c <= 57 {
+            port = port * 10 + ((c - 48) as u64);
+            digits += 1;
+            p = ((p as u64) + 1) as *u8;
+        } else {
+            break;
+        }
+    }
+    if digits == 0 || port == 0 || port > 65535 { return false; }
+    while volatile_read8(p) == 32 { p = ((p as u64) + 1) as *u8; }
+    if volatile_read8(p) == 0 { return false; }
+    *out_port = port as u16;
+    *out_host = p;
+    return true;
+}
+
+unsafe func shell_tls_load_ca() -> void {
+    con_write("[TLS] Reading PEM CA from COM1 (terminate with '~') ...\n");
+    var n: u64 = 0;
+    var idle: u64 = 0;
+    while n < 4094 && idle < 500 {
+        let ch = serial_getc_nonblock(COM1_PORT);
+        if ch < 0 {
+            asm("hlt");
+            idle += 1;
+            continue;
+        }
+        idle = 0;
+        let b = ch as u8;
+        if b == 126 { break; } // '~'
+        if b != 13 {
+            g_tls_ca_pem[n] = b;
+            n += 1;
+        }
+    }
+    g_tls_ca_pem[n] = 0;
+    if n > 0 {
+        g_tls_ca_len = n + 1;
+    } else {
+        g_tls_ca_len = 0;
+    }
+    con_write("[TLS] CA loaded bytes="); con_u64(n); con_write("\n");
+}
+
+unsafe func shell_tls_run(args: *u8) -> void {
+    var port: u16 = 0;
+    var host: *u8 = null;
+    if !tls_parse_port_and_host(args, &raw mut port, &raw mut host) {
+        con_write("[TLS-LIVE] usage: tls_run <port> <hostname>\n");
+        return;
+    }
+    let nic = (&raw mut g_e1000_raw as u64) as *mut E1000Nic;
+    let ns = (&raw mut g_net_raw as u64) as *mut NetStack;
+    let mgr = (&raw mut g_tcp_mgr_raw as u64) as *mut LiveTcpManager;
+    let tx = (&raw mut g_net_tx_scratch[0] as u64) as *mut u8;
+    let rx = (&raw mut g_net_rx_scratch[0] as u64) as *mut u8;
+    if (*nic).present == 0 {
+        con_write("[TLS-LIVE] ERROR: no e1000 NIC\n");
+        return;
+    }
+    var dt: RtcDateTime = RtcDateTime { year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0, pad: 0 };
+    var epoch: u64 = 1797950000;
+    if rtc_read_datetime(&raw mut dt) { epoch = rtc_to_unix_sec(&raw dt); }
+    let irc = aksum_tls_init(epoch);
+    if irc != 0 {
+        con_write("[TLS-LIVE] init FAILED rc="); con_i32(irc); con_write("\n");
+        return;
+    }
+    let fd = tcp_socket_open(mgr, (*ns).local_ip, (cpu_rdtsc() & 0x0FFFFFFF) as u32);
+    if fd < 0 {
+        con_write("[TLS-LIVE] ERROR: no free TCP socket\n");
+        return;
+    }
+    let cr = tcp_live_connect(mgr, nic, ns, fd, (*ns).gateway_ip, port, tx, rx);
+    if cr != TCP_ERR_OK {
+        con_write("[TLS-LIVE] TCP connect FAILED err="); con_i32(cr as i32); con_write("\n");
+        tcp_socket_close_handle(mgr, fd);
+        return;
+    }
+    let msg = "AKSUM-OS-08-LIVE";
+    var rxbuf: [u8; 256] = [0; 256];
+    var rx_len: u64 = 0;
+    let ca_ptr = (&raw mut g_tls_ca_pem[0] as u64) as *u8;
+    let h_used_before = aksum_tls_heap_used();
+    let rc = aksum_tls_client_exchange(
+        fd, ca_ptr, g_tls_ca_len, host,
+        msg as *u8, 16,
+        (&raw mut rxbuf[0] as u64) as *mut u8, 255, &raw mut rx_len
+    );
+    let h_used_after = aksum_tls_heap_used();
+    tcp_live_close(mgr, nic, ns, fd, tx, rx);
+    con_write("[TLS-LIVE] lib="); con_write_cstr_ptr(aksum_tls_library_version());
+    con_write(" rc="); con_i32(rc);
+    con_write(" vflags="); con_hex64(aksum_tls_last_verify_flags());
+    con_write(" ver="); con_write_cstr_ptr(aksum_tls_last_version());
+    con_write(" cipher="); con_write_cstr_ptr(aksum_tls_last_cipher());
+    con_write(" rx="); con_u64(rx_len);
+    if rx_len > 0 {
+        con_write(" data=");
+        con_write_bytes((&raw rxbuf[0] as u64) as *u8, rx_len);
+    }
+    con_write(" heap_before="); con_u64(h_used_before);
+    con_write(" heap_after="); con_u64(h_used_after);
+    con_write(" heap_peak="); con_u64(aksum_tls_heap_peak());
+    con_write(" corrupt="); con_u64(aksum_tls_heap_corrupt());
+    con_write("\n");
+}
+
+unsafe func shell_tls_conc(args: *u8) -> void {
+    var port: u16 = 0;
+    var host: *u8 = null;
+    if !tls_parse_port_and_host(args, &raw mut port, &raw mut host) {
+        con_write("[TLS-CONC] usage: tls_conc <port> <hostname>\n");
+        return;
+    }
+    let nic = (&raw mut g_e1000_raw as u64) as *mut E1000Nic;
+    let ns = (&raw mut g_net_raw as u64) as *mut NetStack;
+    let mgr = (&raw mut g_tcp_mgr_raw as u64) as *mut LiveTcpManager;
+    let tx = (&raw mut g_net_tx_scratch[0] as u64) as *mut u8;
+    let rx = (&raw mut g_net_rx_scratch[0] as u64) as *mut u8;
+    if (*nic).present == 0 {
+        con_write("[TLS-CONC] ERROR: no e1000 NIC\n");
+        return;
+    }
+    var dt: RtcDateTime = RtcDateTime { year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0, pad: 0 };
+    var epoch: u64 = 1797950000;
+    if rtc_read_datetime(&raw mut dt) { epoch = rtc_to_unix_sec(&raw dt); }
+    if aksum_tls_init(epoch) != 0 {
+        con_write("[TLS-CONC] init FAILED\n");
+        return;
+    }
+    var fds: [i32; 3] = [-1, -1, -1];
+    var opened: i32 = 0;
+    var i: i32 = 0;
+    while i < 3 {
+        let fd = tcp_socket_open(mgr, (*ns).local_ip, ((cpu_rdtsc() & 0x0FFFFFFF) as u32) + (i as u32) * 17);
+        if fd >= 0 && tcp_live_connect(mgr, nic, ns, fd, (*ns).gateway_ip, port, tx, rx) == TCP_ERR_OK {
+            fds[i as u64] = fd;
+            opened += 1;
+        } else if fd >= 0 {
+            tcp_socket_close_handle(mgr, fd);
+        }
+        i += 1;
+    }
+    if opened < 3 {
+        con_write("[TLS-CONC] TCP open FAILED opened="); con_i32(opened); con_write("/3\n");
+        var j: i32 = 0;
+        while j < 3 {
+            if fds[j as u64] >= 0 { tcp_live_close(mgr, nic, ns, fds[j as u64], tx, rx); }
+            j += 1;
+        }
+        return;
+    }
+    let msg = "AKSUM-CONC-08";
+    let h_before = aksum_tls_heap_used();
+    let ok = aksum_tls_concurrent_exchange(
+        (&raw fds[0] as u64) as *i32, 3,
+        (&raw mut g_tls_ca_pem[0] as u64) as *u8, g_tls_ca_len,
+        host, msg as *u8, 13
+    );
+    let h_after = aksum_tls_heap_used();
+    var j: i32 = 0;
+    while j < 3 {
+        tcp_live_close(mgr, nic, ns, fds[j as u64], tx, rx);
+        j += 1;
+    }
+    con_write("[TLS-CONC] ok="); con_i32(ok);
+    con_write("/3 ver="); con_write_cstr_ptr(aksum_tls_last_version());
+    con_write(" cipher="); con_write_cstr_ptr(aksum_tls_last_cipher());
+    con_write(" last_err="); con_i32(aksum_tls_last_err());
+    con_write(" heap_before="); con_u64(h_before);
+    con_write(" heap_after="); con_u64(h_after);
+    con_write(" corrupt="); con_u64(aksum_tls_heap_corrupt());
+    con_write("\n");
 }
 
 // ---------- OS 0.5: Real ACPI MADT Discovery + SMP AP Bring-Up + Concurrent Tests ----------
@@ -1564,7 +1852,13 @@ unsafe func shell_storage05_test() -> void {
         con_write(" bounds_guard="); con_u64((bad_rc == NVME_ERR_BOUNDS) as u64);
         if match_ok { ok += 1; con_write(" [PASS]\n"); } else { con_write(" [FAIL]\n"); }
     } else {
-        con_write(" (not attached)\n");
+        con_write(" (not attached, stage=");
+        con_u64((*nvme).pad1 as u64);
+        con_write(" ");
+        con_write_cstr_ptr(nvme_stage_name((*nvme).pad1));
+        con_write(" detail=");
+        con_hex64((*nvme).pad2 as u64);
+        con_write(")\n");
     }
 
     con_write("[STORAGE05] "); con_u64(ok); con_write("/"); con_u64(total);
@@ -1965,6 +2259,203 @@ unsafe func shell_run_builtin_app(arg: *u8) -> void {
     con_write("\nAvailable: selam_demo system_info memory_test process_test file_test network_test ring3_test fault_test\n");
 }
 
+unsafe func copy_token_lim(dst: *mut u8, src: *u8, max_len: u64) -> u64 {
+    var i: u64 = 0;
+    while i + 1 < max_len {
+        let ch = volatile_read8((src as u64 + i) as *u8);
+        if ch == 0 || ch == 32 || ch == 10 || ch == 13 || ch == 64 { break; }
+        volatile_write8((dst as u64 + i) as *u8, ch);
+        i += 1;
+    }
+    volatile_write8((dst as u64 + i) as *u8, 0);
+    return i;
+}
+
+unsafe func load_system_identity() -> void {
+    copy_str_to_ptr((&raw mut g_user_buf[0] as u64) as *mut u8, "aksum", 32);
+    copy_str_to_ptr((&raw mut g_host_buf[0] as u64) as *mut u8, "aksum-os", 32);
+    g_user_configured = 0;
+    let vfs = (&raw mut g_vfs_raw as u64) as *mut VfsState;
+    let fd = vfs_open_cstr(vfs, "/aksum.conf" as *u8, VFS_O_RDONLY);
+    if fd >= 0 {
+        let n = vfs_read(vfs, fd, (&raw mut g_io_buf[0] as u64) as *mut u8, 63);
+        vfs_close(vfs, fd);
+        if n > 2 {
+            volatile_write8(((&raw mut g_io_buf[0] as u64) + (n as u64)) as *u8, 0);
+            let buf = (&raw g_io_buf[0] as u64) as *u8;
+            let ulen = copy_token_lim((&raw mut g_user_buf[0] as u64) as *mut u8, buf, 32);
+            if ulen > 0 && volatile_read8((buf as u64 + ulen) as *u8) == 64 {
+                let hlen = copy_token_lim((&raw mut g_host_buf[0] as u64) as *mut u8, (buf as u64 + ulen + 1) as *u8, 32);
+                if hlen > 0 { g_user_configured = 1; }
+            }
+        }
+    }
+}
+
+unsafe func shell_setup_identity(args: *u8) -> void {
+    var p = args;
+    while volatile_read8(p) == 32 { p = (p as u64 + 1) as *u8; }
+    var ubuf: [u8; 32] = [0; 32];
+    var hbuf: [u8; 32] = [0; 32];
+    let ulen = copy_token_lim((&raw mut ubuf[0] as u64) as *mut u8, p, 32);
+    if ulen == 0 {
+        con_write("Usage: setup <username> <hostname>\n");
+        return;
+    }
+    var hp = (p as u64 + ulen) as *u8;
+    while volatile_read8(hp) == 32 { hp = (hp as u64 + 1) as *u8; }
+    let hlen = copy_token_lim((&raw mut hbuf[0] as u64) as *mut u8, hp, 32);
+    if hlen == 0 {
+        copy_str_to_ptr((&raw mut hbuf[0] as u64) as *mut u8, "aksum-os", 32);
+    }
+    copy_token_lim((&raw mut g_user_buf[0] as u64) as *mut u8, (&raw ubuf[0] as u64) as *u8, 32);
+    copy_token_lim((&raw mut g_host_buf[0] as u64) as *mut u8, (&raw hbuf[0] as u64) as *u8, 32);
+    g_user_configured = 1;
+
+    // Build "<user>@<host>" into g_io_buf
+    var off: u64 = 0;
+    var i: u64 = 0;
+    while i < ulen && off < 60 {
+        g_io_buf[off] = volatile_read8(((&raw g_user_buf[0] as u64) + i) as *u8);
+        off += 1; i += 1;
+    }
+    g_io_buf[off] = 64; off += 1; // '@'
+    i = 0;
+    while off < 62 {
+        let b = volatile_read8(((&raw g_host_buf[0] as u64) + i) as *u8);
+        if b == 0 { break; }
+        g_io_buf[off] = b;
+        off += 1; i += 1;
+    }
+    g_io_buf[off] = 0;
+
+    let vfs = (&raw mut g_vfs_raw as u64) as *mut VfsState;
+    let fd = vfs_open_cstr(vfs, "/aksum.conf" as *u8, VFS_O_CREAT | VFS_O_RDWR | VFS_O_TRUNC);
+    if fd >= 0 {
+        vfs_write(vfs, fd, (&raw g_io_buf[0] as u64) as *u8, off);
+        vfs_close(vfs, fd);
+    }
+    let akfs = (&raw mut g_akfs_raw as u64) as *mut AkfsState;
+    con_write("[SETUP] Identity set to ");
+    con_write_cstr_ptr((&raw g_user_buf[0] as u64) as *u8);
+    con_write("@");
+    con_write_cstr_ptr((&raw g_host_buf[0] as u64) as *u8);
+    if (*akfs).mounted != 0 && akfs_save_file(akfs, "aksum.conf" as *u8, (&raw g_io_buf[0] as u64) as *u8, off, (&raw mut g_ata_sec[0] as u64) as *mut u8) {
+        con_write(" (persisted to AKFSv4 /aksum.conf)\n");
+    } else {
+        con_write(" (RAMFS only; attach AKFSv4 disk for persistence)\n");
+    }
+}
+
+unsafe func shell_print_lsblk() -> void {
+    let ahci = (&raw mut g_ahci_raw as u64) as *AhciController;
+    let nvme = (&raw mut g_nvme_raw as u64) as *NvmeController;
+    let akfs = (&raw mut g_akfs_raw as u64) as *AkfsState;
+    let iso_vol = (&raw mut g_iso_vol_raw as u64) as *Iso9660Volume;
+    con_write("=== AKSUM OS 0.9 STORAGE DEVICES (READ-ONLY) ===\n");
+    var found: u64 = 0;
+    if g_iso_mounted != 0 {
+        found += 1;
+        let mib = (((*iso_vol).volume_blocks as u64) * 2048) / (1024 * 1024);
+        con_write("  iso0   [BOOT MEDIA - RO]  ISO-9660 Optical   blocks=");
+        con_u64((*iso_vol).volume_blocks as u64);
+        con_write(" (~"); con_u64(mib); con_write(" MiB)\n");
+    }
+    if (*akfs).mounted != 0 {
+        found += 1;
+        let mib = ((*akfs).total_sectors * 512) / (1024 * 1024);
+        con_write("  ata0   [TARGET DISK - RW] ATA PIO / AKFSv4   sectors=");
+        con_u64((*akfs).total_sectors);
+        con_write(" ("); con_u64(mib); con_write(" MiB, seq=");
+        con_u64((*akfs).write_seq as u64);
+        con_write(" files="); con_u64((*akfs).file_count as u64); con_write(")\n");
+    }
+    if (*ahci).present != 0 {
+        found += 1;
+        let mib = ((*ahci).total_sectors * 512) / (1024 * 1024);
+        con_write("  sata0  [TARGET DISK - RW] AHCI port=");
+        con_u64((*ahci).port_num as u64);
+        con_write(" sectors="); con_u64((*ahci).total_sectors);
+        con_write(" ("); con_u64(mib); con_write(" MiB) model=");
+        con_write_cstr_ptr((&raw (*ahci).model[0] as u64) as *u8);
+        con_write("\n");
+    }
+    if (*nvme).present != 0 {
+        found += 1;
+        let mib = ((*nvme).total_sectors * 512) / (1024 * 1024);
+        con_write("  nvme0  [TARGET DISK - RW] NVMe NS1  sectors=");
+        con_u64((*nvme).total_sectors);
+        con_write(" ("); con_u64(mib); con_write(" MiB) model=");
+        con_write_cstr_ptr((&raw (*nvme).model[0] as u64) as *u8);
+        con_write("\n");
+    }
+    con_write("  ram0   [VOLATILE]         RAMFS / VFS        64 sectors\n");
+    if found == 0 {
+        con_write("  (no physical or virtual block devices detected)\n");
+    }
+    con_write("Note: Destructive disk installation runs via os/scripts/install_aksum_os.py with explicit confirmation.\n");
+}
+
+unsafe func shell_print_sysinfo() -> void {
+    let smp = (&raw mut g_smp_raw as u64) as *SmpState;
+    let pmm = (&raw mut g_pmm_raw as u64) as *PmmState;
+    let ahci = (&raw mut g_ahci_raw as u64) as *AhciController;
+    let nvme = (&raw mut g_nvme_raw as u64) as *NvmeController;
+    let akfs = (&raw mut g_akfs_raw as u64) as *AkfsState;
+    let nic = (&raw mut g_e1000_raw as u64) as *E1000Nic;
+    let ns = (&raw mut g_net_raw as u64) as *NetStack;
+    let free_mib = (pmm_free_pages(pmm) * 4096) / (1024 * 1024);
+    let tot_mib = ((*pmm).total_pages * 4096) / (1024 * 1024);
+
+    con_write("=== AKSUM OS 0.9.0 SYSTEM INFO ===\n");
+    con_write("  User/Host : ");
+    con_write_cstr_ptr((&raw g_user_buf[0] as u64) as *u8);
+    con_write("@");
+    con_write_cstr_ptr((&raw g_host_buf[0] as u64) as *u8);
+    if g_user_configured != 0 { con_write(" (configured)\n"); } else { con_write(" (default; run 'setup <user> <host>')\n"); }
+    con_write("  Kernel    : AKSUM OS 0.9.0 x86-64 Higher-Half (kvirt=");
+    con_hex64(g_kvirt_base); con_write(" kphys="); con_hex64(g_kphys_base); con_write(")\n");
+    con_write("  CPU/SMP   : online="); con_u64((*smp).online_count as u64);
+    con_write("/"); con_u64((*smp).cpu_count as u64);
+    con_write(" features="); con_hex64(g_cpu_feats as u64); con_write("\n");
+    con_write("  Memory    : "); con_u64(free_mib); con_write(" MiB free / ");
+    con_u64(tot_mib); con_write(" MiB total (4KiB PMM pages)\n");
+    con_write("  Storage   : iso="); con_u64(g_iso_mounted);
+    con_write(" akfs="); con_u64((*akfs).mounted as u64);
+    con_write(" ahci="); con_u64((*ahci).present as u64);
+    con_write(" nvme="); con_u64((*nvme).present as u64); con_write("\n");
+    con_write("  Network   : e1000="); con_u64((*nic).present as u64);
+    con_write(" link="); con_u64((*nic).link_up as u64);
+    con_write(" ip="); con_ip((*ns).local_ip);
+    con_write(" tls="); con_write_cstr_ptr(aksum_tls_library_version());
+    con_write("\n");
+}
+
+unsafe func shell_print_welcome() -> void {
+    let smp = (&raw mut g_smp_raw as u64) as *SmpState;
+    let pmm = (&raw mut g_pmm_raw as u64) as *PmmState;
+    let free_mib = (pmm_free_pages(pmm) * 4096) / (1024 * 1024);
+    let tot_mib = ((*pmm).total_pages * 4096) / (1024 * 1024);
+    let nic = (&raw mut g_e1000_raw as u64) as *E1000Nic;
+    let akfs = (&raw mut g_akfs_raw as u64) as *AkfsState;
+    con_write("\n==========================================================\n");
+    con_write("  Welcome to AKSUM OS 0.9.0  |  ሰላም ወደ አክሱም OS 0.9\n");
+    con_write("  x86-64 Higher-Half SMP | Canonical source: .ኣክ\n");
+    con_write("----------------------------------------------------------\n");
+    con_write("  Identity : ");
+    con_write_cstr_ptr((&raw g_user_buf[0] as u64) as *u8);
+    con_write("@");
+    con_write_cstr_ptr((&raw g_host_buf[0] as u64) as *u8);
+    if g_user_configured != 0 { con_write(" [saved]\n"); } else { con_write(" [first-boot default]\n"); }
+    con_write("  Hardware : "); con_u64((*smp).online_count as u64); con_write(" vCPU(s), ");
+    con_u64(free_mib); con_write("/"); con_u64(tot_mib); con_write(" MiB RAM, ");
+    con_write("AKFS="); con_u64((*akfs).mounted as u64);
+    con_write(", e1000="); con_u64((*nic).present as u64); con_write("\n");
+    con_write("  Commands : sysinfo | lsblk | setup <user> <host> | help\n");
+    con_write("  Dev Kit  : /examples/*.ኣክ (selam, math_geez, mixed_sysinfo)\n");
+    con_write("==========================================================\n");
+}
+
 unsafe func shell_exec(cmd: *u8) -> void {
     // Skip leading spaces
     var p = cmd;
@@ -1975,7 +2466,34 @@ unsafe func shell_exec(cmd: *u8) -> void {
     (*d).shell_cmd_count += 1;
 
     if str_eq_lit(p, "help") {
-        con_write("Commands: help clear version mem proc ps proc10 ls lsiso pwd cd cat echo mkdir rm fsck fstest run exec pci net arp ping udp tcp tcp_loss tcp_srv dhcp dns dns_test smp_test storage05 sec05 tls_status bench05 sectest sync exit poweroff\n");
+        con_write("Commands: help welcome sysinfo lsblk whoami setup clear version mem proc ps proc10 ls lsiso pwd cd cat echo mkdir rm fsck fstest run exec pci net arp ping udp tcp tcp_loss tcp_srv dhcp dns dns_test smp_test storage05 sec05 tls_status tls_clear_ca tls_load_ca tls_run tls_conc bench05 sectest sync exit poweroff\n");
+        return;
+    }
+    if str_eq_lit(p, "welcome") {
+        shell_print_welcome();
+        return;
+    }
+    if str_eq_lit(p, "sysinfo") {
+        shell_print_sysinfo();
+        return;
+    }
+    if str_eq_lit(p, "lsblk") {
+        shell_print_lsblk();
+        return;
+    }
+    if str_eq_lit(p, "whoami") {
+        con_write_cstr_ptr((&raw g_user_buf[0] as u64) as *u8);
+        con_write("@");
+        con_write_cstr_ptr((&raw g_host_buf[0] as u64) as *u8);
+        con_write("\n");
+        return;
+    }
+    if str_eq_lit(p, "setup") {
+        con_write("Usage: setup <username> <hostname>\n");
+        return;
+    }
+    if str_starts_lit(p, "setup ") {
+        shell_setup_identity((p as u64 + 6) as *u8);
         return;
     }
     if str_eq_lit(p, "clear") {
@@ -1983,7 +2501,7 @@ unsafe func shell_exec(cmd: *u8) -> void {
         return;
     }
     if str_eq_lit(p, "version") || str_eq_lit(p, "uname") {
-        con_write("AKSUM OS 0.5.0 (x86-64 Higher-Half SMP, Limine v2, ISO-ELF64, AHCI/NVMe, DHCP/DNS/TCP-SRV, AKFSv4, e1000)\n");
+        con_write("AKSUM OS 0.9.0 (x86-64 Higher-Half SMP, Limine v8, ISO-ELF64, AHCI/NVMe, DHCP/DNS/TCP-SRV, TLS 1.3, AKFSv4, e1000)\n");
         return;
     }
     if str_eq_lit(p, "pwd") {
@@ -2201,7 +2719,38 @@ unsafe func shell_exec(cmd: *u8) -> void {
         return;
     }
     if str_eq_lit(p, "tls_status") {
-        con_write("[TLS] Status: PARTIAL/NOT IMPLEMENTED — ChaCha20 CSPRNG (RDRAND-seeded), SHA-256, HMAC-SHA256, and Ed25519 curve checks are active; full TLS 1.3 handshake/X.509 chain requires linking a reviewed external TLS library (no custom TLS invented).\n");
+        var dt: RtcDateTime = RtcDateTime { year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0, pad: 0 };
+        var epoch: u64 = 0;
+        if rtc_read_datetime(&raw mut dt) { epoch = rtc_to_unix_sec(&raw dt); }
+        con_write("[TLS] Status: ");
+        con_write_cstr_ptr(aksum_tls_library_version());
+        con_write(" linked in kernel (RTC epoch=");
+        con_u64(epoch);
+        con_write(" ca_bytes=");
+        con_u64(g_tls_ca_len);
+        con_write(" heap_used=");
+        con_u64(aksum_tls_heap_used());
+        con_write(" corrupt=");
+        con_u64(aksum_tls_heap_corrupt());
+        con_write(")\n");
+        return;
+    }
+    if str_eq_lit(p, "tls_clear_ca") {
+        g_tls_ca_len = 0;
+        g_tls_ca_pem[0] = 0;
+        con_write("[TLS] CA store cleared (bytes=0)\n");
+        return;
+    }
+    if str_eq_lit(p, "tls_load_ca") {
+        shell_tls_load_ca();
+        return;
+    }
+    if str_starts_lit(p, "tls_run ") {
+        shell_tls_run(((p as u64) + 8) as *u8);
+        return;
+    }
+    if str_starts_lit(p, "tls_conc ") {
+        shell_tls_conc(((p as u64) + 9) as *u8);
         return;
     }
     if str_eq_lit(p, "bench05") {
@@ -2306,7 +2855,7 @@ unsafe func shell_exec(cmd: *u8) -> void {
         if (*akfs).mounted != 0 {
             akfs_sync_super(akfs, (&raw mut g_ata_sec[0] as u64) as *mut u8);
         }
-        con_write("[AKSUM OS 0.5] Shutting down cleanly.\n");
+        con_write("[AKSUM OS 0.9] Shutting down cleanly.\n");
         g_shell_running = 0;
         outw(0x604, 0x2000); // QEMU ACPI poweroff (pc/q35)
         outw(0xB004, 0x2000);
@@ -2320,10 +2869,12 @@ unsafe func shell_exec(cmd: *u8) -> void {
 
 unsafe func shell_loop() -> never {
     copy_str_to_ptr((&raw mut g_cwd_buf[0] as u64) as *mut u8, "/", 64);
+    load_system_identity();
     var cmd_len: u64 = 0;
     let kbd = (&raw mut g_kbd_raw as u64) as *mut KeyboardState;
 
-    con_write("\n[AKSUM OS 0.5] Interactive shell ready. Type 'help'.\naksum> ");
+    shell_print_welcome();
+    con_write("\n[AKSUM OS 0.9] Interactive shell ready. Type 'help'.\naksum> ");
     while g_shell_running != 0 {
         var ch: i32 = kbd_pop_char(kbd);
         if ch < 0 {
@@ -2531,7 +3082,7 @@ pub func kernel_main() -> never {
         devmgr_register_driver(dm, 0x8086, 0x2922, 0x01, 0x06, "ahci-sata");
         devmgr_register_driver(dm, 0x1B36, 0x0010, 0x01, 0x08, "nvme-pcie");
         let pci_devs = (&raw mut g_pci_raw as u64) as *mut PciDevice;
-        g_pci_count = pci_scan_bus(0, pci_devs, 16);
+        g_pci_count = pci_scan_all_buses(pci_devs, 64);
         var pi: u64 = 0;
         while pi < g_pci_count {
             let pdev = (&raw (*pci_devs)) as u64 + pi * 20;
@@ -2570,6 +3121,14 @@ pub func kernel_main() -> never {
             let iosq_va = ((&raw mut g_nvme_iosq[0] as u64) + 4095) & pmask;
             let iocq_va = ((&raw mut g_nvme_iocq[0] as u64) + 4095) & pmask;
             let ndata_va = ((&raw mut g_nvme_data[0] as u64) + 4095) & pmask;
+            var nvme_idx: u64 = 0;
+            if nvme_find_controller_pci(pci_devs as *PciDevice, g_pci_count, &raw mut nvme_idx) {
+                let npd = ((pci_devs as u64) + nvme_idx * 20) as *PciDevice;
+                let nbar_pa = nvme_decode_bar0_phys((*npd).bar0, (*npd).bar1);
+                if nbar_pa != 0 {
+                    kernel_ensure_mmio_mapped(nbar_pa, 8, pmm, g_hhdm_off);
+                }
+            }
             if nvme_init(
                 nvme, pci_devs as *PciDevice, g_pci_count, g_hhdm_off,
                 asq_va, (asq_va - g_kvirt_base) + g_kphys_base,
@@ -2582,8 +3141,10 @@ pub func kernel_main() -> never {
                 con_write(" model="); con_write_cstr_ptr((&raw (*nvme).model[0] as u64) as *u8);
                 con_write("\n");
             } else {
-                con_write("[NVME] No NVMe namespace detected (stage=");
+                con_write("[NVME] No native NVMe namespace detected (stage=");
                 con_u64((*nvme).pad1 as u64);
+                con_write(" ");
+                con_write_cstr_ptr(nvme_stage_name((*nvme).pad1));
                 con_write(" status=");
                 con_hex64((*nvme).pad2 as u64);
                 con_write(")\n");
@@ -2599,7 +3160,7 @@ pub func kernel_main() -> never {
         vfs_init(vfs);
         let fd = vfs_open(vfs, "/motd", VFS_O_CREAT | VFS_O_RDWR);
         if fd >= 0 {
-            let banner = "Welcome to AKSUM OS 0.3.0 (ሰላም)";
+            let banner = "Welcome to AKSUM OS 0.9.0 (ሰላም)";
             vfs_write(vfs, fd, banner as *u8, 35);
             vfs_close(vfs, fd);
         }
@@ -2699,8 +3260,8 @@ pub func kernel_main() -> never {
                 let fb0 = volatile_read64((*fresp).framebuffers_ptr as *u8) as *LimineFramebuffer;
                 if fb0 != null && (*fb0).address != 0 {
                     fb_init(fb, (*fb0).address, (*fb0).width as u32, (*fb0).height as u32, (*fb0).pitch as u32, (*fb0).bpp);
-                    wm_create_window(wm, 40, 40, 560, 320, "AKSUM OS 0.5 Terminal");
-                    wm_notify(wm, "ሰላም OS 0.5", "SMP Ready", 200);
+                    wm_create_window(wm, 40, 40, 560, 320, "AKSUM OS 0.9 Terminal");
+                    wm_notify(wm, "ሰላም OS 0.9", "SMP + TLS 1.3 Ready", 200);
                     wm_render(wm as *WmDesktop, fb as *Framebuffer);
                 }
             }
@@ -2708,7 +3269,7 @@ pub func kernel_main() -> never {
 
         // Stage 14: Enable Preemptive Multitasking, Interrupts, and Enter Live Interactive Shell
         g_preempt_enabled = 1;
-        con_write("[AKSUM OS 0.5.0] READY. SMP + AHCI/NVMe + ISO-ELF64 + DHCP/DNS/TCP-SRV + shell active.\n");
+        con_write("[AKSUM OS 0.9.0] READY. SMP + AHCI/NVMe + ISO-ELF64 + DHCP/DNS/TCP-SRV + TLS 1.3 + shell active.\n");
         sti();
         shell_loop();
     }

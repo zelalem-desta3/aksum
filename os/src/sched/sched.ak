@@ -1,4 +1,4 @@
-// Kernel Synchronization (Spinlock/Mutex) and Preemptive/Cooperative Task Scheduler
+// Kernel Synchronization (Spinlock/Mutex/Semaphore) & Preemptive/Cooperative Task Scheduler
 
 pub const MAX_TASKS: u64 = 32;
 
@@ -82,6 +82,46 @@ pub func mutex_unlock(m: *mut Mutex, tid: u64) -> bool {
 }
 
 @repr(C)
+pub struct Semaphore {
+    pub count: i64,
+    pub lock: SpinLock,
+}
+
+pub func sem_init(sem: *mut Semaphore, initial: i64) -> void {
+    if sem == null { return; }
+    unsafe {
+        (*sem).count = initial;
+        spinlock_init(((sem as u64) + 8) as *mut SpinLock);
+    }
+}
+
+pub func sem_try_wait(sem: *mut Semaphore) -> bool {
+    if sem == null { return false; }
+    unsafe {
+        let lk = ((sem as u64) + 8) as *mut SpinLock;
+        spinlock_lock(lk);
+        var ok = false;
+        if (*sem).count > 0 {
+            (*sem).count -= 1;
+            ok = true;
+        }
+        spinlock_unlock(lk);
+        return ok;
+    }
+}
+
+pub func sem_signal(sem: *mut Semaphore) -> void {
+    if sem == null { return; }
+    unsafe {
+        let lk = ((sem as u64) + 8) as *mut SpinLock;
+        spinlock_lock(lk);
+        (*sem).count += 1;
+        spinlock_unlock(lk);
+    }
+}
+
+// 120 bytes per TCB (32 * 120 + 40 = 3880 bytes <= 4096)
+@repr(C)
 pub struct TaskControlBlock {
     pub tid: u64,
     pub state: u64,
@@ -94,6 +134,12 @@ pub struct TaskControlBlock {
     pub stack_size: u64,
     pub cr3: u64,
     pub exit_code: i64,
+    pub preempt_rsp: u64,
+    pub kernel_rsp0: u64,
+    pub uid: u16,
+    pub is_user: u16,
+    pub caps: u32,
+    pub name: [u8; 8],
 }
 
 @repr(C)
@@ -127,8 +173,29 @@ pub func sched_init(s: *mut Scheduler) -> void {
             (*s).tasks[i].stack_size = 0;
             (*s).tasks[i].cr3 = 0;
             (*s).tasks[i].exit_code = 0;
+            (*s).tasks[i].preempt_rsp = 0;
+            (*s).tasks[i].kernel_rsp0 = 0;
+            (*s).tasks[i].uid = 0;
+            (*s).tasks[i].is_user = 0;
+            (*s).tasks[i].caps = 0;
+            (*s).tasks[i].name[0] = 0;
             i += 1;
         }
+    }
+}
+
+func sched_set_task_name(s: *mut Scheduler, idx: u64, label: str) -> void {
+    let base = ((s as u64) + idx * 120 + 112) as *mut u8;
+    let p = label as *u8;
+    unsafe {
+        var k: u64 = 0;
+        while k < 7 && p != null {
+            let ch = volatile_read8((p as u64 + k) as *u8);
+            volatile_write8((base as u64 + k) as *u8, ch);
+            if ch == 0 { return; }
+            k += 1;
+        }
+        volatile_write8((base as u64 + k) as *u8, 0);
     }
 }
 
@@ -180,6 +247,100 @@ pub func sched_spawn(
                 (*s).tasks[i].stack_size = stack_size;
                 (*s).tasks[i].cr3 = cr3;
                 (*s).tasks[i].exit_code = 0;
+                (*s).tasks[i].preempt_rsp = 0;
+                (*s).tasks[i].kernel_rsp0 = 0;
+                (*s).tasks[i].uid = 0;
+                (*s).tasks[i].is_user = 0;
+                (*s).tasks[i].caps = 0x0F;
+                if i == 0 {
+                    sched_set_task_name(s, i, "kernel");
+                } else {
+                    sched_set_task_name(s, i, "ktask");
+                }
+                (*s).task_count += 1;
+                return tid;
+            }
+            i += 1;
+        }
+    }
+    return 0;
+}
+
+// Spawn a preemptive task with a complete 176-byte InterruptFrame ready for isr.s iretq
+pub func sched_spawn_preempt(
+    s: *mut Scheduler,
+    entry_rip: u64,
+    stack_base: u64,
+    stack_size: u64,
+    priority: u64,
+    cr3: u64,
+    is_user: bool,
+    kernel_rsp0: u64,
+    uid: u16,
+    label: str
+) -> u64 {
+    if s == null { return 0; }
+    unsafe {
+        var i: u64 = 0;
+        while i < MAX_TASKS {
+            if (*s).tasks[i].state == TASK_UNUSED || (*s).tasks[i].state == TASK_DEAD {
+                var frame_top: u64 = 0;
+                var task_rsp: u64 = 0;
+                if is_user {
+                    if kernel_rsp0 < 256 || stack_base == 0 || stack_size < 64 { return 0; }
+                    frame_top = kernel_rsp0 & 0xFFFFFFFFFFFFFFF0;
+                    task_rsp = (stack_base + stack_size) & 0xFFFFFFFFFFFFFFF0;
+                } else {
+                    if stack_base == 0 || stack_size < 256 { return 0; }
+                    frame_top = (stack_base + stack_size) & 0xFFFFFFFFFFFFFFF0;
+                    task_rsp = frame_top;
+                }
+
+                let frame_addr = frame_top - 176;
+                var off: u64 = 0;
+                while off < 176 {
+                    volatile_write64((frame_addr + off) as *u8, 0);
+                    off += 8;
+                }
+                // Offsets match InterruptFrame in cpu.ak
+                volatile_write64((frame_addr + 136) as *u8, entry_rip); // rip
+                if is_user {
+                    volatile_write64((frame_addr + 144) as *u8, 0x23);  // USER_CS
+                    volatile_write64((frame_addr + 168) as *u8, 0x1B);  // USER_DS
+                } else {
+                    volatile_write64((frame_addr + 144) as *u8, 0x08);  // KERNEL_CS
+                    volatile_write64((frame_addr + 168) as *u8, 0x10);  // KERNEL_DS
+                }
+                volatile_write64((frame_addr + 152) as *u8, 0x202);     // RFLAGS: IF=1
+                volatile_write64((frame_addr + 160) as *u8, task_rsp);  // rsp
+
+                let tid = (*s).next_tid;
+                (*s).next_tid += 1;
+                var prio = priority;
+                if prio == 0 { prio = 1; }
+
+                (*s).tasks[i].tid = tid;
+                (*s).tasks[i].state = TASK_READY;
+                (*s).tasks[i].priority = prio;
+                (*s).tasks[i].quantum_left = prio * 2;
+                (*s).tasks[i].total_ticks = 0;
+                (*s).tasks[i].wake_tick = 0;
+                (*s).tasks[i].rsp = frame_addr;
+                (*s).tasks[i].stack_base = stack_base;
+                (*s).tasks[i].stack_size = stack_size;
+                (*s).tasks[i].cr3 = cr3;
+                (*s).tasks[i].exit_code = 0;
+                (*s).tasks[i].preempt_rsp = frame_addr;
+                (*s).tasks[i].kernel_rsp0 = kernel_rsp0;
+                (*s).tasks[i].uid = uid;
+                if is_user {
+                    (*s).tasks[i].is_user = 1;
+                    (*s).tasks[i].caps = 0;
+                } else {
+                    (*s).tasks[i].is_user = 0;
+                    (*s).tasks[i].caps = 0x0F;
+                }
+                sched_set_task_name(s, i, label);
                 (*s).task_count += 1;
                 return tid;
             }
@@ -253,6 +414,61 @@ pub func sched_pick_next(s: *mut Scheduler) -> u64 {
         }
         return cur;
     }
+}
+
+// Preemptive timer IRQ handler: saves current frame RSP, rotates ready queue if quantum expired,
+// and returns next task's InterruptFrame* RSP (or 0 to stay on current task).
+pub func sched_on_timer_irq(
+    s: *mut Scheduler,
+    cur_frame_rsp: u64,
+    out_next_cr3: *mut u64,
+    out_next_rsp0: *mut u64
+) -> u64 {
+    if s == null || cur_frame_rsp == 0 { return 0; }
+    unsafe {
+        let prev = (*s).current_idx;
+        if prev < MAX_TASKS {
+            (*s).tasks[prev].preempt_rsp = cur_frame_rsp;
+        }
+        if !sched_tick(s) {
+            return 0;
+        }
+        let nxt = sched_pick_next(s);
+        if nxt == prev { return 0; }
+        let nxt_rsp = (*s).tasks[nxt].preempt_rsp;
+        if nxt_rsp == 0 {
+            // Candidate cannot be preempted without a saved InterruptFrame; keep prev running
+            (*s).tasks[nxt].state = TASK_READY;
+            (*s).tasks[prev].state = TASK_RUNNING;
+            (*s).current_idx = prev;
+            return 0;
+        }
+        if out_next_cr3 != null {
+            volatile_write64(out_next_cr3 as *u8, (*s).tasks[nxt].cr3);
+        }
+        if out_next_rsp0 != null {
+            volatile_write64(out_next_rsp0 as *u8, (*s).tasks[nxt].kernel_rsp0);
+        }
+        return nxt_rsp;
+    }
+}
+
+pub func sched_current_tid(s: *Scheduler) -> u64 {
+    if s == null { return 0; }
+    unsafe {
+        let cur = (*s).current_idx;
+        if cur < MAX_TASKS { return (*s).tasks[cur].tid; }
+    }
+    return 0;
+}
+
+pub func sched_current_uid(s: *Scheduler) -> u16 {
+    if s == null { return 0; }
+    unsafe {
+        let cur = (*s).current_idx;
+        if cur < MAX_TASKS { return (*s).tasks[cur].uid; }
+    }
+    return 0;
 }
 
 pub func sched_sleep_current(s: *mut Scheduler, ticks: u64) -> void {

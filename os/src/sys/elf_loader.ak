@@ -111,7 +111,7 @@ pub func elf64_validate_user_ex(img: *u8, img_len: u64, pie_base: u64) -> u32 {
         if ((*hdr).e_type != ELF_ET_EXEC && (*hdr).e_type != ELF_ET_DYN) || (*hdr).e_machine != ELF_EM_X86_64 {
             return ELF_ERR_TYPE_ARCH;
         }
-        if (*hdr).e_phnum == 0 || (*hdr).e_phnum > 64 || (*hdr).e_phentsize < 56 {
+        if (*hdr).e_ehsize < 64 || (*hdr).e_phnum == 0 || (*hdr).e_phnum > 64 || (*hdr).e_phentsize < 56 {
             return ELF_ERR_PHDR_BOUNDS;
         }
         let phnum = (*hdr).e_phnum as u64;
@@ -150,6 +150,28 @@ pub func elf64_validate_user_ex(img: *u8, img_len: u64, pie_base: u64) -> u32 {
                 if ((*ph).p_flags & (ELF_PF_W | ELF_PF_X)) == (ELF_PF_W | ELF_PF_X) {
                     return ELF_ERR_WX_VIOLATION;
                 }
+                // Reject overlap with user stack or stack guard page (0x7FFFFFFFC000..0x7FFFFFFFE000)
+                let seg_end_va = seg_va + (*ph).p_memsz;
+                if seg_va < 0x00007FFFFFFFE000 && seg_end_va > 0x00007FFFFFFFC000 {
+                    return ELF_ERR_SEG_BOUNDS;
+                }
+                // Reject overlapping PT_LOAD segments (page-granular check)
+                let seg_pg_s = align_down_4k(seg_va);
+                if seg_end_va > 0xFFFFFFFFFFFFFFFF - 4095 { return ELF_ERR_OVERFLOW; }
+                let seg_pg_e = align_up_4k(seg_end_va);
+                var j: u64 = 0;
+                while j < i {
+                    let prev = ((img as u64) + (*hdr).e_phoff + j * phent) as *Elf64Phdr;
+                    if (*prev).p_type == ELF_PT_LOAD && (*prev).p_memsz > 0 {
+                        let p_va = (*prev).p_vaddr + eff_base;
+                        let p_s = align_down_4k(p_va);
+                        let p_e = align_up_4k(p_va + (*prev).p_memsz);
+                        if seg_pg_s < p_e && seg_pg_e > p_s {
+                            return ELF_ERR_SEG_BOUNDS;
+                        }
+                    }
+                    j += 1;
+                }
                 // Check entry point lies inside an executable PT_LOAD segment
                 if ((*ph).p_flags & ELF_PF_X) != 0 &&
                    eff_entry >= seg_va &&
@@ -171,6 +193,11 @@ pub func elf64_validate_user(img: *u8, img_len: u64) -> bool {
 
 // Helper: walk page table to read/write user virtual address via HHDM during kernel loading
 unsafe func elf_write_user_u64(space: *VmmSpace, va: u64, val: u64) -> bool {
+    if !validate_user_ptr(va, 8) { return false; }
+    // Require destination lies within a single page or both pages are mapped RW-NX
+    let pte0 = vmm_get_pte(space, va);
+    if (pte0 & PTE_PRESENT) == 0 || (pte0 & PTE_WRITABLE) == 0 { return false; }
+    if (va & 0xFFF) > 4088 { return false; } // Reject unaligned cross-page relocation write
     let pa = vmm_virt_to_phys(space, va);
     if pa == 0 { return false; }
     var bias = (*space).hhdm_offset;
@@ -339,7 +366,7 @@ pub func elf64_load_user_vmm(
         }
 
         // Apply R_X86_64_RELATIVE relocations for ET_DYN/PIE images
-        if (*hdr).e_type == ELF_ET_DYN && dyn_sz >= 16 && dyn_off + dyn_sz <= img_len {
+        if (*hdr).e_type == ELF_ET_DYN && dyn_sz >= 16 && dyn_off <= img_len && dyn_sz <= img_len - dyn_off {
             var rela_va: u64 = 0;
             var rela_sz: u64 = 0;
             var rela_ent: u64 = 24;
@@ -354,16 +381,23 @@ pub func elf64_load_user_vmm(
             }
             if rela_va != 0 && rela_sz >= rela_ent {
                 let roff = elf_va_to_img_off(img, img_len, hdr, rela_va);
-                if roff >= 0 && (roff as u64) + rela_sz <= img_len {
+                if roff >= 0 && (roff as u64) <= img_len && rela_sz <= img_len - (roff as u64) {
                     var rp: u64 = 0;
-                    while rp + rela_ent <= rela_sz {
+                    while rp <= rela_sz - rela_ent {
                         let r = ((img as u64) + (roff as u64) + rp) as *Elf64Rela;
                         let rtype = (*r).r_info & 0xFFFFFFFF;
                         if rtype == R_X86_64_RELATIVE {
-                            let target_va = eff_base + (*r).r_offset;
-                            let patched = (eff_base as i64 + (*r).r_addend) as u64;
-                            if elf_write_user_u64(space as *VmmSpace, target_va, patched) {
+                            if (*r).r_offset <= 0xFFFFFFFFFFFFFFFF - eff_base {
+                                let target_va = eff_base + (*r).r_offset;
+                                let patched = (eff_base as i64 + (*r).r_addend) as u64;
+                                if !elf_write_user_u64(space as *VmmSpace, target_va, patched) {
+                                    (*out_info).last_error = ELF_ERR_SEG_BOUNDS;
+                                    return false;
+                                }
                                 (*out_info).relocs_applied += 1;
+                            } else {
+                                (*out_info).last_error = ELF_ERR_OVERFLOW;
+                                return false;
                             }
                         }
                         rp += rela_ent;

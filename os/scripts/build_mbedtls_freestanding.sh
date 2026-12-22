@@ -20,6 +20,7 @@ CFLAGS=(
     -mcmodel=kernel -fno-pic -fno-pie
     -O2 -std=c99 -Wall -Wno-unused-function -Wno-unused-parameter -Wno-pointer-sign
     -DMBEDTLS_CONFIG_FILE='"aksum_mbedtls_config.h"'
+    -include "$ROOT/os/third_party/mbedtls/aksum_libc_protos.h"
     -I"$ROOT/os/third_party/mbedtls"
     -I"$MBEDTLS_SRC/include"
     -I"$MBEDTLS_SRC/library"

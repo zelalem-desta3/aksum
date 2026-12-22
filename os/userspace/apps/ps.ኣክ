@@ -1,0 +1,26 @@
+// የአክሱም ሂደቶች መመልከቻ (AKSUM OS Process Inspector App)
+መዋቅር የሂደት_መረጃ {
+    tid: int
+    state_code: int
+    priority: int
+    ticks: int
+}
+
+ተግባር ንቁ_ሂደት_ነው(h: የሂደት_መረጃ): int {
+    ከሆነ h.state_code == ፩ || h.state_code == ፪ {
+        ተመለስ ፩
+    }
+    ተመለስ 0
+}
+
+ተግባር ዋና(): int {
+    ለውጥ t1 = የሂደት_መረጃ { tid: ፩, state_code: ፪, priority: ፩, ticks: 140 }
+    ለውጥ t2 = የሂደት_መረጃ { tid: ፪, state_code: ፩, priority: ፫, ticks: 60 }
+    ለውጥ t3 = የሂደት_መረጃ { tid: ፫, state_code: ፬, priority: ፩, ticks: 12 }
+    ለውጥ ንቁ = ንቁ_ሂደት_ነው(t1) + ንቁ_ሂደት_ነው(t2) + ንቁ_ሂደት_ነው(t3)
+    አትም("[አክሱም ሂደቶች] ንቁ_ሂደቶች=", ንቁ, "T1_ticks=", t1.ticks)
+    ከሆነ ንቁ != ፪ {
+        ተመለስ 1
+    }
+    ተመለስ 0
+}

@@ -1,0 +1,12 @@
+// AKSUM OS 0.9 Example 1: Pure Ge'ez Hello World (.ኣክ)
+// Build & run: ./c-compiler/build/aksum run os/examples/selam.ኣክ
+
+ተግባር ሰላምታ_መልእክት(ስም: str): str {
+    ተመለስ "ሰላም " + ስም + " — እንኳን ወደ አክሱም OS 0.9 በደህና መጡ!"
+}
+
+ተግባር ዋና(): int {
+    አትም(ሰላምታ_መልእክት("ገንቢ"))
+    አትም("ቋንቋ: አክሱም (.ኣክ) | ስርዓት: x86-64 Higher-Half SMP")
+    ተመለስ 0
+}

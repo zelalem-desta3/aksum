@@ -13,6 +13,7 @@ pub const VFS_O_WRONLY: u32 = 1;
 pub const VFS_O_RDWR: u32   = 2;
 pub const VFS_O_CREAT: u32  = 4;
 pub const VFS_O_TRUNC: u32  = 8;
+pub const VFS_O_APPEND: u32 = 16;
 
 @repr(C)
 pub struct RamfsNode {
@@ -39,7 +40,7 @@ pub struct VfsState {
     pub nodes: [RamfsNode; 32],
     pub fds: [VfsFd; 16],
     pub node_count: u32,
-    pub pad: u32,
+    pub cwd_ino: u32,
 }
 
 func vfs_cstr_eq(a: *u8, b: *u8, max_len: u64) -> bool {
@@ -73,7 +74,7 @@ pub func vfs_init(v: *mut VfsState) -> void {
     if v == null { return; }
     unsafe {
         (*v).node_count = 1;
-        (*v).pad = 0;
+        (*v).cwd_ino = 0;
         var i: u64 = 0;
         while i < VFS_MAX_NODES {
             (*v).nodes[i].in_use = 0;
@@ -241,7 +242,11 @@ pub func vfs_open_cstr(v: *mut VfsState, path: *u8, flags: u32) -> i32 {
                 (*v).fds[fd].in_use = 1;
                 (*v).fds[fd].ino = ino as u32;
                 (*v).fds[fd].flags = flags;
-                (*v).fds[fd].offset = 0;
+                if (flags & VFS_O_APPEND) != 0 && (*v).nodes[ino as u64].kind == VFS_TYPE_FILE {
+                    (*v).fds[fd].offset = (*v).nodes[ino as u64].size;
+                } else {
+                    (*v).fds[fd].offset = 0;
+                }
                 return fd as i32;
             }
             fd += 1;
@@ -386,4 +391,85 @@ pub func vfs_unlink_cstr(v: *mut VfsState, path: *u8) -> bool {
     }
     return false;
 }
+
+pub func vfs_resolve_ino(v: *VfsState, path: *u8) -> i32 {
+    if v == null || path == null { return -1; }
+    var clean = path;
+    unsafe {
+        while volatile_read8(clean) == 47 { clean = (clean as u64 + 1) as *u8; }
+        if volatile_read8(clean) == 0 { return 0; }
+        var i: u64 = 1;
+        while i < VFS_MAX_NODES {
+            if (*v).nodes[i].in_use != 0 {
+                let nm = ((v as u64) + i * 1080 + 24) as *u8;
+                if vfs_cstr_eq(nm, clean, VFS_MAX_NAME) {
+                    return i as i32;
+                }
+            }
+            i += 1;
+        }
+    }
+    return -1;
+}
+
+pub func vfs_getcwd(v: *VfsState, out: *mut u8, cap: u64) -> void {
+    if out == null || cap < 2 { return; }
+    unsafe {
+        if v == null || (*v).cwd_ino == 0 || ((*v).cwd_ino as u64) >= VFS_MAX_NODES {
+            volatile_write8(out, 47); // '/'
+            volatile_write8((out as u64 + 1) as *u8, 0);
+            return;
+        }
+        let ino = (*v).cwd_ino as u64;
+        volatile_write8(out, 47); // '/'
+        let nm = ((v as u64) + ino * 1080 + 24) as *u8;
+        var i: u64 = 0;
+        while i + 2 < cap {
+            let c = volatile_read8((nm as u64 + i) as *u8);
+            volatile_write8((out as u64 + 1 + i) as *u8, c);
+            if c == 0 { return; }
+            i += 1;
+        }
+        volatile_write8((out as u64 + i + 1) as *u8, 0);
+    }
+}
+
+pub func vfs_chdir_cstr(v: *mut VfsState, path: *u8) -> bool {
+    if v == null || !vfs_is_valid_path(path) { return false; }
+    let ino = vfs_resolve_ino(v as *VfsState, path);
+    if ino < 0 { return false; }
+    unsafe {
+        if (*v).nodes[ino as u64].kind != VFS_TYPE_DIR { return false; }
+        (*v).cwd_ino = ino as u32;
+    }
+    return true;
+}
+
+pub func vfs_copy_cstr(v: *mut VfsState, src_path: *u8, dst_path: *u8) -> bool {
+    if v == null || !vfs_is_valid_path(src_path) || !vfs_is_valid_path(dst_path) { return false; }
+    let src_ino = vfs_resolve_ino(v as *VfsState, src_path);
+    if src_ino <= 0 { return false; }
+    unsafe {
+        if (*v).nodes[src_ino as u64].kind != VFS_TYPE_FILE { return false; }
+        let dfd = vfs_open_cstr(v, dst_path, VFS_O_CREAT | VFS_O_RDWR | VFS_O_TRUNC);
+        if dfd < 0 { return false; }
+        let sz = (*v).nodes[src_ino as u64].size as u64;
+        var i: u64 = 0;
+        while i < sz && i < VFS_MAX_DATA {
+            let dino = (*v).fds[dfd as u64].ino as u64;
+            (*v).nodes[dino].data[i] = (*v).nodes[src_ino as u64].data[i];
+            i += 1;
+        }
+        let dino = (*v).fds[dfd as u64].ino as u64;
+        (*v).nodes[dino].size = sz as u32;
+        vfs_close(v, dfd);
+    }
+    return true;
+}
+
+pub func vfs_move_cstr(v: *mut VfsState, src_path: *u8, dst_path: *u8) -> bool {
+    if !vfs_copy_cstr(v, src_path, dst_path) { return false; }
+    return vfs_unlink_cstr(v, src_path);
+}
+
 

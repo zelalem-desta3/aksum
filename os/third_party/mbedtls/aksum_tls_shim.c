@@ -74,6 +74,19 @@ static uint64_t g_tls_frees = 0;
 static uint64_t g_tls_corrupt = 0;
 static uint64_t g_tls_rdrand_used = 0;
 
+static volatile int g_tls_heap_lock = 0;
+static volatile int g_tls_rng_lock = 0;
+
+static inline void tls_spin_lock(volatile int *lk) {
+    while (__atomic_test_and_set(lk, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("pause");
+    }
+}
+
+static inline void tls_spin_unlock(volatile int *lk) {
+    __atomic_clear(lk, __ATOMIC_RELEASE);
+}
+
 static void tls_heap_init(void) {
     g_tls_head = (TlsBlk *)g_tls_heap;
     g_tls_head->magic = TLS_BLK_MAGIC;
@@ -88,16 +101,19 @@ static void tls_heap_init(void) {
 }
 
 static void *aksum_tls_calloc(size_t n, size_t sz) {
-    if (!g_tls_head) tls_heap_init();
     if (n == 0 || sz == 0) return NULL;
     if (n > (TLS_HEAP_SIZE / sz)) return NULL;
     size_t total = n * sz;
     total = (total + 15U) & ~15U;
 
+    tls_spin_lock(&g_tls_heap_lock);
+    if (!g_tls_head) tls_heap_init();
+
     TlsBlk *cur = g_tls_head;
     while (cur) {
         if (cur->magic != TLS_BLK_MAGIC) {
             g_tls_corrupt++;
+            tls_spin_unlock(&g_tls_heap_lock);
             return NULL;
         }
         if (cur->is_free && cur->size >= total) {
@@ -116,25 +132,36 @@ static void *aksum_tls_calloc(size_t n, size_t sz) {
             g_tls_allocs++;
             void *ptr = (uint8_t *)cur + sizeof(TlsBlk);
             memset(ptr, 0, total);
+            tls_spin_unlock(&g_tls_heap_lock);
             return ptr;
         }
         cur = cur->next;
     }
+    tls_spin_unlock(&g_tls_heap_lock);
     return NULL;
 }
 
 static void aksum_tls_free(void *ptr) {
-    if (!ptr || !g_tls_head) return;
+    if (!ptr) return;
+    tls_spin_lock(&g_tls_heap_lock);
+    if (!g_tls_head) {
+        tls_spin_unlock(&g_tls_heap_lock);
+        return;
+    }
     uint8_t *p = (uint8_t *)ptr;
     if (p < g_tls_heap + sizeof(TlsBlk) || p >= g_tls_heap + TLS_HEAP_SIZE) {
         g_tls_corrupt++;
+        tls_spin_unlock(&g_tls_heap_lock);
         return;
     }
     TlsBlk *blk = (TlsBlk *)(p - sizeof(TlsBlk));
     if (blk->magic != TLS_BLK_MAGIC || blk->is_free) {
         g_tls_corrupt++;
+        tls_spin_unlock(&g_tls_heap_lock);
         return;
     }
+    /* Zeroize freed payload so TLS keys/tickets/secrets never linger in heap */
+    mbedtls_platform_zeroize(p, blk->size);
     blk->is_free = 1;
     if (g_tls_used >= blk->size) g_tls_used -= blk->size;
     g_tls_frees++;
@@ -144,6 +171,7 @@ static void aksum_tls_free(void *ptr) {
     while (cur && cur->next) {
         if (cur->magic != TLS_BLK_MAGIC || cur->next->magic != TLS_BLK_MAGIC) {
             g_tls_corrupt++;
+            tls_spin_unlock(&g_tls_heap_lock);
             return;
         }
         if (cur->is_free && cur->next->is_free &&
@@ -156,10 +184,18 @@ static void aksum_tls_free(void *ptr) {
         }
         cur = cur->next;
     }
+    tls_spin_unlock(&g_tls_heap_lock);
 }
 
 /* ---------- Hardware Entropy Poll for Mbed TLS CTR_DRBG ---------- */
 static uint64_t g_ent_state = 0xA45B12C3D4E5F607ULL;
+
+void aksum_tls_mix_entropy(uint64_t seed) {
+    uint64_t t = rdtsc_now();
+    g_ent_state ^= seed ^ (t << 13) ^ (t >> 29) ^ (uint64_t)g_tls_unix_time;
+    g_ent_state *= 0xBF58476D1CE4E5B9ULL;
+    g_ent_state ^= (g_ent_state >> 27);
+}
 
 int mbedtls_hardware_poll(void *data, unsigned char *output, size_t len, size_t *olen) {
     (void)data;
@@ -209,6 +245,13 @@ static int bio_recv_wrap(void *ctx, unsigned char *buf, size_t len) {
     int rc = aksum_tls_bio_recv_cb(ctx, buf, len);
     if (rc == 0) return MBEDTLS_ERR_SSL_WANT_READ;
     if (rc < 0) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+    return rc;
+}
+
+static int aksum_rng_wrap(void *ctx, unsigned char *out, size_t len) {
+    tls_spin_lock(&g_tls_rng_lock);
+    int rc = mbedtls_ctr_drbg_random((mbedtls_ctr_drbg_context *)ctx, out, len);
+    tls_spin_unlock(&g_tls_rng_lock);
     return rc;
 }
 
@@ -271,10 +314,13 @@ int aksum_tls_client_exchange(
     mbedtls_x509_crt_init(&cacert);
 
     int ret = 0;
-    if (ca_pem && ca_pem_len > 0) {
-        ret = mbedtls_x509_crt_parse(&cacert, (const unsigned char *)ca_pem, ca_pem_len);
-        if (ret != 0) goto cleanup;
+    if (!ca_pem || ca_pem_len == 0) {
+        /* Fail closed: TLS 1.3 client MUST verify against a non-empty trusted CA store */
+        ret = MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
+        goto cleanup;
     }
+    ret = mbedtls_x509_crt_parse(&cacert, (const unsigned char *)ca_pem, ca_pem_len);
+    if (ret != 0) goto cleanup;
 
     ret = mbedtls_ssl_config_defaults(&conf,
                                       MBEDTLS_SSL_IS_CLIENT,
@@ -287,7 +333,7 @@ int aksum_tls_client_exchange(
     mbedtls_ssl_conf_max_tls_version(&conf, MBEDTLS_SSL_VERSION_TLS1_3);
     mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
     mbedtls_ssl_conf_ca_chain(&conf, &cacert, NULL);
-    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &g_ctr_drbg);
+    mbedtls_ssl_conf_rng(&conf, aksum_rng_wrap, &g_ctr_drbg);
 
     ret = mbedtls_ssl_setup(&ssl, &conf);
     if (ret != 0) goto cleanup;
@@ -354,22 +400,24 @@ int aksum_tls_client_exchange(
 
     if (rx_buf && rx_cap > 0) {
         size_t got = 0;
+        int last_rd_rc = 0;
         spins = 0;
         while (got < rx_cap && spins < 1500) {
-            ret = mbedtls_ssl_read(&ssl, rx_buf + got, rx_cap - got);
-            if (ret > 0) {
-                got += (size_t)ret;
-                if (got >= 16) break; /* received application response */
-            } else if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            last_rd_rc = mbedtls_ssl_read(&ssl, rx_buf + got, rx_cap - got);
+            if (last_rd_rc > 0) {
+                got += (size_t)last_rd_rc;
+                if (got >= 16) { last_rd_rc = 0; break; }
+            } else if (last_rd_rc == MBEDTLS_ERR_SSL_WANT_READ || last_rd_rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
                 spins++;
-                if (got > 0) break;
+                if (got > 0) { last_rd_rc = 0; break; }
                 continue;
-            } else if (ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || ret == 0 ||
-                       ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
-                if (ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            } else if (last_rd_rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || last_rd_rc == 0 ||
+                       last_rd_rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+                if (last_rd_rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
                     spins++;
                     continue;
                 }
+                last_rd_rc = 0;
                 break;
             } else {
                 break;
@@ -377,7 +425,8 @@ int aksum_tls_client_exchange(
         }
         g_last_rx_bytes = (uint64_t)got;
         if (out_rx_len) *out_rx_len = got;
-        if (got > 0) ret = 0;
+        ret = last_rd_rc;
+        if (ret != 0) goto cleanup;
     }
 
     mbedtls_ssl_close_notify(&ssl);
@@ -422,7 +471,7 @@ int aksum_tls_server_exchange(
     if (ret != 0) goto cleanup;
 
     ret = mbedtls_pk_parse_key(&pkey, (const unsigned char *)srv_key_pem, srv_key_len,
-                               NULL, 0, mbedtls_ctr_drbg_random, &g_ctr_drbg);
+                               NULL, 0, aksum_rng_wrap, &g_ctr_drbg);
     if (ret != 0) goto cleanup;
 
     ret = mbedtls_ssl_config_defaults(&conf,
@@ -433,7 +482,7 @@ int aksum_tls_server_exchange(
 
     mbedtls_ssl_conf_min_tls_version(&conf, MBEDTLS_SSL_VERSION_TLS1_3);
     mbedtls_ssl_conf_max_tls_version(&conf, MBEDTLS_SSL_VERSION_TLS1_3);
-    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &g_ctr_drbg);
+    mbedtls_ssl_conf_rng(&conf, aksum_rng_wrap, &g_ctr_drbg);
     ret = mbedtls_ssl_conf_own_cert(&conf, &srvcert, &pkey);
     if (ret != 0) goto cleanup;
 
@@ -554,7 +603,7 @@ int aksum_tls_concurrent_exchange(
     mbedtls_ssl_conf_max_tls_version(&conf, MBEDTLS_SSL_VERSION_TLS1_3);
     mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
     mbedtls_ssl_conf_ca_chain(&conf, &cacert, NULL);
-    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &g_ctr_drbg);
+    mbedtls_ssl_conf_rng(&conf, aksum_rng_wrap, &g_ctr_drbg);
 
     for (int i = 0; i < count; i++) {
         if (mbedtls_ssl_setup(&ssl[i], &conf) != 0 ||

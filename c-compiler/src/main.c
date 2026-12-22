@@ -66,7 +66,7 @@ static void print_usage(void) {
     printf("  --lib                            Emit static archive library (.a)\n");
     printf("  --freestanding                   No AKSUM runtime startup or libc linkage\n");
     printf("  --no-stdlib                      Disable standard library auto-resolution\n");
-    printf("  --target <triple>                Target (x86_64-linux, x86_64-none-elf, aarch64-linux, wasm32-wasi, wasm32)\n");
+    printf("  --target <triple>                Target (x86_64-linux, x86_64-none-elf, x86_64-aksum-os, aarch64-linux, wasm32-wasi, wasm32)\n");
     printf("  --entry <sym> | -e <sym>         Override ELF entry point symbol\n");
     printf("  -T <file> | --linker-script <f>  Use custom GNU LD linker script\n");
     printf("  --stack-size <bytes>             Set __stack_size / stack allocation (supports K/M suffix)\n");
@@ -205,7 +205,7 @@ static bool validate_supported_target(const char *t) {
     }
     fprintf(stderr,
             "error [target]: Unsupported target '%s'. "
-            "Supported native targets: x86_64-linux-gnu, x86_64-none-elf, aarch64-linux-gnu, wasm32-wasi, wasm32.\n",
+            "Supported native targets: x86_64-linux-gnu, x86_64-none-elf, x86_64-aksum-os, aarch64-linux-gnu, wasm32-wasi, wasm32.\n",
             t);
     return false;
 }
@@ -286,17 +286,20 @@ static bool compile_frontend_to_ir(const char *input_path,
     AksumTargetArch eff_arch = resolve_effective_target_arch(flags ? flags->target : NULL,
                                                              flags && flags->emit_arm64_experimental);
     bool is_bare_metal = (eff_arch == AK_TARGET_X86_64_NONE_ELF);
+    bool is_os_user = (eff_arch == AK_TARGET_X86_64_AKSUM_OS);
 
     ModuleSearchConfig mcfg = {0};
     mcfg.project_root = inferred_root;
     mcfg.entry_dir = entry_dir[0] ? entry_dir : NULL;
     mcfg.workspace_root = getenv("AKSUM_WORKSPACE_ROOT");
-    mcfg.bare_metal = is_bare_metal;
+    mcfg.bare_metal = is_bare_metal || is_os_user;
     if (flags) {
         mcfg.std_dir = flags->std_dir;
         mcfg.extra_dirs = flags->extra_dirs;
         mcfg.extra_dir_count = flags->extra_dir_count;
-        mcfg.no_stdlib = flags->no_stdlib;
+        mcfg.no_stdlib = flags->no_stdlib || is_os_user;
+    } else if (is_os_user) {
+        mcfg.no_stdlib = true;
     }
 
     ASTNode *program = module_load_program(input_path, &mcfg, diags);
@@ -311,8 +314,8 @@ static bool compile_frontend_to_ir(const char *input_path,
 
     SemanticContext sctx = {0};
     SemanticOpts sopts = {0};
-    sopts.freestanding = (flags && flags->freestanding) || is_bare_metal;
-    sopts.no_stdlib = (flags && flags->no_stdlib);
+    sopts.freestanding = (flags && flags->freestanding) || is_bare_metal || is_os_user;
+    sopts.no_stdlib = (flags && flags->no_stdlib) || is_os_user;
     sopts.is_bare_metal = is_bare_metal;
     if (!semantic_analyze_with_opts(program, &sctx, &sopts, diags) || diag_has_errors(diags)) {
         semantic_context_free(&sctx);
@@ -560,6 +563,7 @@ static int cmd_target(int argc, char **argv) {
         printf("Supported AKSUM targets:\n");
         printf("  x86_64-linux-gnu   (default, native ELF64 + DWARF-4, LLVM IR backend)\n");
         printf("  x86_64-none-elf    (bare-metal x86-64 ELF64 kernel/OS target, freestanding, custom linker script)\n");
+        printf("  x86_64-aksum-os    (AKSUM OS Ring-3 ELF64 userspace target, static, no host Linux runtime)\n");
         printf("  aarch64-linux-gnu  (native AArch64 ELF64 ET_REL/ET_EXEC, LLVM IR backend)\n");
         printf("  wasm32-wasi        (native WebAssembly 1.0 + WASI preview1 binary)\n");
         printf("  wasm32             (native standalone WebAssembly 1.0 library/browser module)\n");
@@ -576,7 +580,7 @@ static int cmd_target(int argc, char **argv) {
             return 1;
         }
         bool is_wasm = (info.arch == AK_TARGET_WASM32_WASI || info.arch == AK_TARGET_WASM32);
-        bool is_bm = (info.arch == AK_TARGET_X86_64_NONE_ELF);
+        bool is_bm = (info.arch == AK_TARGET_X86_64_NONE_ELF || info.arch == AK_TARGET_X86_64_AKSUM_OS);
         printf("target: %s\n", info.canonical_triple);
         printf("llvm_triple: %s\n", info.llvm_triple);
         printf("llvm_datalayout: %s\n", info.llvm_datalayout ? info.llvm_datalayout : "");
@@ -635,7 +639,7 @@ static int cmd_build_or_run(const char *argv0,
                                                               flags && flags->emit_arm64_experimental);
     bool is_arm64 = (target_arch == AK_TARGET_AARCH64_LINUX || target_arch == AK_TARGET_AARCH64_EXPERIMENTAL);
     bool is_wasm = (target_arch == AK_TARGET_WASM32_WASI || target_arch == AK_TARGET_WASM32);
-    bool is_bare_metal = (target_arch == AK_TARGET_X86_64_NONE_ELF);
+    bool is_bare_metal = (target_arch == AK_TARGET_X86_64_NONE_ELF || target_arch == AK_TARGET_X86_64_AKSUM_OS);
     bool eff_freestanding = (flags && flags->freestanding) || is_bare_metal;
 
     /* Separate extra .ak sources, .s/.S assembly files, and .o/.a inputs */
@@ -868,7 +872,7 @@ static int cmd_project_build_or_run(const char *output_path,
     AksumTargetArch target_arch = resolve_effective_target_arch(eff_target, flags->emit_arm64_experimental);
     bool is_arm64 = (target_arch == AK_TARGET_AARCH64_LINUX || target_arch == AK_TARGET_AARCH64_EXPERIMENTAL);
     bool is_wasm = (target_arch == AK_TARGET_WASM32_WASI || target_arch == AK_TARGET_WASM32);
-    bool is_bare_metal = (target_arch == AK_TARGET_X86_64_NONE_ELF);
+    bool is_bare_metal = (target_arch == AK_TARGET_X86_64_NONE_ELF || target_arch == AK_TARGET_X86_64_AKSUM_OS);
     if (is_bare_metal) flags->freestanding = true;
 
     const char *entry = resolve_manifest_entry_or_default(&m);
@@ -1811,6 +1815,12 @@ int main(int argc, char **argv) {
                     return 1;
                 }
                 output_path = argv[++i];
+            } else if (!is_run && strcmp(argv[i], "--link-obj") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: '--link-obj' requires an object file path\n");
+                    return 1;
+                }
+                if (flags.extra_input_count < 64) flags.extra_inputs[flags.extra_input_count++] = argv[++i];
             } else if (parse_common_flag(argc, argv, &i, &flags)) {
                 continue;
             } else if (argv[i][0] == '-') {
@@ -1882,7 +1892,7 @@ int main(int argc, char **argv) {
             uint16_t detected_machine = 0;
             inspect_inputs_for_runtime(link_inputs, cnt, &has_start, &needs_rt, &detected_machine);
             AksumTargetArch ta = resolve_effective_target_arch(flags.target, flags.emit_arm64_experimental);
-            bool is_bm = (ta == AK_TARGET_X86_64_NONE_ELF);
+            bool is_bm = (ta == AK_TARGET_X86_64_NONE_ELF || ta == AK_TARGET_X86_64_AKSUM_OS);
             if (detected_machine == 0 && flags.target) {
                 if (ta == AK_TARGET_AARCH64_LINUX || ta == AK_TARGET_AARCH64_EXPERIMENTAL) detected_machine = AK_EM_AARCH64;
             }

@@ -1,0 +1,28 @@
+// የአክሱም አውታረ-መረብ መመርመሪያ (AKSUM OS Network Diagnostics App)
+መዋቅር የአውታረ_መረብ_ሁኔታ {
+    ip_hex: int
+    gateway_hex: int
+    packets_tx: int
+    packets_rx: int
+    checksum_ok: int
+}
+
+ተግባር የአርእስት_ማረጋገጫ(a: int, b: int): int {
+    ተመለስ (a + b) & 65535
+}
+
+ተግባር ዋና(): int {
+    ለውጥ ሁኔታ = የአውታረ_መረብ_ሁኔታ {
+        ip_hex: 167772687,
+        gateway_hex: 167772674,
+        packets_tx: 4,
+        packets_rx: 4,
+        checksum_ok: ፩
+    }
+    ለውጥ chk = የአርእስት_ማረጋገጫ(1024, 2048)
+    አትም("[አክሱም አውታረ-መረብ] TX=", ሁኔታ.packets_tx, "RX=", ሁኔታ.packets_rx, "CHK=", chk)
+    ከሆነ ሁኔታ.checksum_ok != ፩ || chk != 3072 {
+        ተመለስ 1
+    }
+    ተመለስ 0
+}

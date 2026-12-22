@@ -348,79 +348,98 @@ unsafe func tcp_poll_one(
     let t = r + 14 + ihl;
     let src_port = tcp_rd16(t + 0);
     let dst_port = tcp_rd16(t + 2);
-    if src_ip != (*sock).remote_ip || dst_ip != (*sock).local_ip ||
-       src_port != (*sock).remote_port || dst_port != (*sock).local_port {
-        return 0;
+    var tsock: *mut LiveTcpSocket = sock;
+    var matched: bool = false;
+    if src_ip == (*sock).remote_ip && dst_ip == (*sock).local_ip &&
+       src_port == (*sock).remote_port && dst_port == (*sock).local_port {
+        matched = true;
+    } else {
+        var si: u64 = 0;
+        while si < TCP_MAX_SOCKETS {
+            let cand = &raw mut (*mgr).socks[si];
+            if (*cand).in_use != 0 && (*cand).state != TCP_ST_CLOSED && (*cand).state != TCP_ST_LISTEN &&
+               src_ip == (*cand).remote_ip && dst_ip == (*cand).local_ip &&
+               src_port == (*cand).remote_port && dst_port == (*cand).local_port {
+                tsock = cand;
+                matched = true;
+                break;
+            }
+            si += 1;
+        }
     }
+    if !matched { return 0; }
+    let is_primary = (tsock == sock);
 
     let rx_seq = tcp_rd32(t + 4);
     let rx_ack = tcp_rd32(t + 8);
     let flags = volatile_read8((t + 13) as *u8);
     let peer_wnd = tcp_rd16(t + 14);
-    (*sock).snd_wnd = peer_wnd;
-    (*sock).last_rx_flags = flags;
-    (*sock).rx_segs += 1;
+    (*tsock).snd_wnd = peer_wnd;
+    (*tsock).last_rx_flags = flags;
+    (*tsock).rx_segs += 1;
 
     if (flags & TCP_RST) != 0 {
-        (*sock).state = TCP_ST_CLOSED;
-        return -1;
+        (*tsock).state = TCP_ST_CLOSED;
+        if is_primary { return -1; }
+        return 0;
     }
 
-    if (*sock).state == TCP_ST_SYN_SENT {
-        if (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && rx_ack == (*sock).snd_nxt {
-            (*sock).irs = rx_seq;
-            (*sock).rcv_nxt = rx_seq + 1;
-            (*sock).snd_una = rx_ack;
-            (*sock).state = TCP_ST_ESTABLISHED;
+    if (*tsock).state == TCP_ST_SYN_SENT {
+        if (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && rx_ack == (*tsock).snd_nxt {
+            (*tsock).irs = rx_seq;
+            (*tsock).rcv_nxt = rx_seq + 1;
+            (*tsock).snd_una = rx_ack;
+            (*tsock).state = TCP_ST_ESTABLISHED;
             // Send 3rd handshake ACK
-            tcp_send_segment(nic, ns, sock, (*sock).snd_nxt, (*sock).rcv_nxt, TCP_ACK, null, 0, tx_scratch);
-            return 1;
+            tcp_send_segment(nic, ns, tsock, (*tsock).snd_nxt, (*tsock).rcv_nxt, TCP_ACK, null, 0, tx_scratch);
+            if is_primary { return 1; }
         }
         return 0;
     }
 
     // Update ACKed bytes
     if (flags & TCP_ACK) != 0 {
-        if rx_ack > (*sock).snd_una && rx_ack <= (*sock).snd_nxt {
-            (*sock).snd_una = rx_ack;
+        if rx_ack > (*tsock).snd_una && rx_ack <= (*tsock).snd_nxt {
+            (*tsock).snd_una = rx_ack;
         }
     }
 
     // Handle payload in ESTABLISHED / FIN_WAIT states
     if plen > 0 {
-        if rx_seq == (*sock).rcv_nxt {
+        if rx_seq == (*tsock).rcv_nxt {
             let pay_ptr = t + doff;
             var copied: u64 = 0;
-            while copied < plen && ((*sock).rx_len as u64) < TCP_RX_CAP {
-                (*sock).rx_buf[(*sock).rx_len as u64] = volatile_read8((pay_ptr + copied) as *u8);
-                (*sock).rx_len += 1;
+            while copied < plen && ((*tsock).rx_len as u64) < TCP_RX_CAP {
+                (*tsock).rx_buf[(*tsock).rx_len as u64] = volatile_read8((pay_ptr + copied) as *u8);
+                (*tsock).rx_len += 1;
                 copied += 1;
             }
-            (*sock).rcv_nxt += copied as u32;
-            tcp_send_segment(nic, ns, sock, (*sock).snd_nxt, (*sock).rcv_nxt, TCP_ACK, null, 0, tx_scratch);
+            (*tsock).rcv_nxt += copied as u32;
+            tcp_send_segment(nic, ns, tsock, (*tsock).snd_nxt, (*tsock).rcv_nxt, TCP_ACK, null, 0, tx_scratch);
         } else {
             // Duplicate / out-of-order segment: re-ACK current rcv_nxt
-            (*sock).dup_packets += 1;
-            tcp_send_segment(nic, ns, sock, (*sock).snd_nxt, (*sock).rcv_nxt, TCP_ACK, null, 0, tx_scratch);
+            (*tsock).dup_packets += 1;
+            tcp_send_segment(nic, ns, tsock, (*tsock).snd_nxt, (*tsock).rcv_nxt, TCP_ACK, null, 0, tx_scratch);
         }
     }
 
     if (flags & TCP_FIN) != 0 {
-        if rx_seq + (plen as u32) == (*sock).rcv_nxt {
-            (*sock).rcv_nxt += 1;
+        if rx_seq + (plen as u32) == (*tsock).rcv_nxt {
+            (*tsock).rcv_nxt += 1;
         }
-        if (*sock).state == TCP_ST_ESTABLISHED {
-            (*sock).state = TCP_ST_CLOSE_WAIT;
-            tcp_send_segment(nic, ns, sock, (*sock).snd_nxt, (*sock).rcv_nxt, TCP_ACK, null, 0, tx_scratch);
-        } else if (*sock).state == TCP_ST_FIN_WAIT_1 || (*sock).state == TCP_ST_FIN_WAIT_2 {
-            (*sock).state = TCP_ST_TIME_WAIT;
-            tcp_send_segment(nic, ns, sock, (*sock).snd_nxt, (*sock).rcv_nxt, TCP_ACK, null, 0, tx_scratch);
+        if (*tsock).state == TCP_ST_ESTABLISHED {
+            (*tsock).state = TCP_ST_CLOSE_WAIT;
+            tcp_send_segment(nic, ns, tsock, (*tsock).snd_nxt, (*tsock).rcv_nxt, TCP_ACK, null, 0, tx_scratch);
+        } else if (*tsock).state == TCP_ST_FIN_WAIT_1 || (*tsock).state == TCP_ST_FIN_WAIT_2 {
+            (*tsock).state = TCP_ST_TIME_WAIT;
+            tcp_send_segment(nic, ns, tsock, (*tsock).snd_nxt, (*tsock).rcv_nxt, TCP_ACK, null, 0, tx_scratch);
         }
     }
-    if (*sock).state == TCP_ST_FIN_WAIT_1 && (*sock).snd_una == (*sock).snd_nxt && (flags & TCP_FIN) == 0 {
-        (*sock).state = TCP_ST_FIN_WAIT_2;
+    if (*tsock).state == TCP_ST_FIN_WAIT_1 && (*tsock).snd_una == (*tsock).snd_nxt && (flags & TCP_FIN) == 0 {
+        (*tsock).state = TCP_ST_FIN_WAIT_2;
     }
-    return 1;
+    if is_primary { return 1; }
+    return 0;
 }
 
 // Connect via 3-way handshake with retransmission on timeout
@@ -790,9 +809,13 @@ pub unsafe func tcp_live_server_poll(
     let s = &raw mut (*mgr).socks[match_idx as u64];
     (*s).rx_segs += 1;
     if (flags & TCP_RST) != 0 {
-        (*s).state = TCP_ST_CLOSED;
-        (*s).in_use = 0;
-        return 3;
+        // RFC 5961 / window check: ignore out-of-window blind RST injection
+        if tcp_validate_rst_seq((*s).rcv_nxt, (*s).rcv_wnd, rx_seq) {
+            (*s).state = TCP_ST_CLOSED;
+            (*s).in_use = 0;
+            return 3;
+        }
+        return 0;
     }
 
     if (*s).state == TCP_ST_SYN_RCVD {
@@ -812,6 +835,11 @@ pub unsafe func tcp_live_server_poll(
     }
 
     if plen > 0 && (*s).state == TCP_ST_ESTABLISHED {
+        // Enforce strict in-order payload sequence number (reject replayed/spoofed segments)
+        if !tcp_validate_payload_seq((*s).rcv_nxt, rx_seq) {
+            tcp_send_segment(nic, ns, s, (*s).snd_nxt, (*s).rcv_nxt, TCP_ACK, null, 0, tx_scratch);
+            return 0;
+        }
         let pay_ptr = t + doff;
         var reply: [u8; 256] = [0; 256];
         let pfx = "AKSUM05-SRV:" as *u8;
@@ -831,7 +859,7 @@ pub unsafe func tcp_live_server_poll(
         return 2;
     }
 
-    if (flags & TCP_FIN) != 0 {
+    if (flags & TCP_FIN) != 0 && tcp_validate_payload_seq((*s).rcv_nxt, rx_seq) {
         (*s).rcv_nxt = rx_seq + (plen as u32) + 1;
         let fseq = (*s).snd_nxt;
         (*s).snd_nxt = fseq + 1;
@@ -842,6 +870,15 @@ pub unsafe func tcp_live_server_poll(
         return 3;
     }
     return 0;
+}
+
+pub func tcp_validate_rst_seq(rcv_nxt: u32, rcv_wnd: u16, rx_seq: u32) -> bool {
+    let diff = rx_seq - rcv_nxt;
+    return diff == 0 || diff < (rcv_wnd as u32);
+}
+
+pub func tcp_validate_payload_seq(rcv_nxt: u32, rx_seq: u32) -> bool {
+    return rx_seq == rcv_nxt;
 }
 
 // POSIX-style Socket API wrappers

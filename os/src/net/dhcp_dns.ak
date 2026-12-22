@@ -152,16 +152,19 @@ pub unsafe func dhcp_acquire_lease(
                 let r = rx_scratch as u64;
                 if dd_rd16(r + 12) == ETH_TYPE_IPV4 && volatile_read8((r + 23) as *u8) == IP_PROTO_UDP {
                     let ihl = ((volatile_read8((r + 14) as *u8) & 0x0F) as u64) * 4;
-                    let udp = r + 14 + ihl;
-                    if dd_rd16(udp) == 67 && dd_rd16(udp + 2) == 68 {
-                        let bo = udp + 8;
-                        if volatile_read8(bo as *u8) == 2 && dd_rd32(bo + 4) == xid && dd_rd32(bo + 236) == 0x63825363 {
-                            var mtype: u8 = 0;
-                            dd_parse_dhcp_options(bo + 240, rxn - (bo + 240 - r), &raw mut mtype, out_lease);
-                            if mtype == 2 {
-                                (*out_lease).client_ip = dd_rd32(bo + 16);
-                                got_offer = true;
-                                break;
+                    if ihl >= 20 && 14 + ihl + 8 + 240 <= rxn {
+                        let udp = r + 14 + ihl;
+                        if dd_rd16(udp) == 67 && dd_rd16(udp + 2) == 68 {
+                            let bo = udp + 8;
+                            if volatile_read8(bo as *u8) == 2 && dd_rd32(bo + 4) == xid && dd_rd32(bo + 236) == 0x63825363 {
+                                var mtype: u8 = 0;
+                                let opts_off = 14 + ihl + 8 + 240;
+                                dd_parse_dhcp_options(bo + 240, rxn - opts_off, &raw mut mtype, out_lease);
+                                if mtype == 2 {
+                                    (*out_lease).client_ip = dd_rd32(bo + 16);
+                                    got_offer = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -194,17 +197,20 @@ pub unsafe func dhcp_acquire_lease(
                 let r = rx_scratch as u64;
                 if dd_rd16(r + 12) == ETH_TYPE_IPV4 && volatile_read8((r + 23) as *u8) == IP_PROTO_UDP {
                     let ihl = ((volatile_read8((r + 14) as *u8) & 0x0F) as u64) * 4;
-                    let udp = r + 14 + ihl;
-                    if dd_rd16(udp) == 67 && dd_rd16(udp + 2) == 68 {
-                        let bo = udp + 8;
-                        if volatile_read8(bo as *u8) == 2 && dd_rd32(bo + 4) == xid && dd_rd32(bo + 236) == 0x63825363 {
-                            var mtype: u8 = 0;
-                            dd_parse_dhcp_options(bo + 240, rxn - (bo + 240 - r), &raw mut mtype, out_lease);
-                            if mtype == 5 {
-                                (*out_lease).client_ip = dd_rd32(bo + 16);
-                                (*out_lease).valid = 1;
-                                got_ack = true;
-                                break;
+                    if ihl >= 20 && 14 + ihl + 8 + 240 <= rxn {
+                        let udp = r + 14 + ihl;
+                        if dd_rd16(udp) == 67 && dd_rd16(udp + 2) == 68 {
+                            let bo = udp + 8;
+                            if volatile_read8(bo as *u8) == 2 && dd_rd32(bo + 4) == xid && dd_rd32(bo + 236) == 0x63825363 {
+                                var mtype: u8 = 0;
+                                let opts_off = 14 + ihl + 8 + 240;
+                                dd_parse_dhcp_options(bo + 240, rxn - opts_off, &raw mut mtype, out_lease);
+                                if mtype == 5 {
+                                    (*out_lease).client_ip = dd_rd32(bo + 16);
+                                    (*out_lease).valid = 1;
+                                    got_ack = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -320,11 +326,12 @@ pub unsafe func dns_resolve_a(
                 let r = rx_scratch as u64;
                 if dd_rd16(r + 12) == ETH_TYPE_IPV4 && volatile_read8((r + 23) as *u8) == IP_PROTO_UDP {
                     let ihl = ((volatile_read8((r + 14) as *u8) & 0x0F) as u64) * 4;
-                    let udp = r + 14 + ihl;
-                    if dd_rd16(udp) == dns_port && dd_rd16(udp + 2) == src_port {
-                        let dns = udp + 8;
-                        let dlen = rxn - (dns - r);
-                        if dlen >= 12 && dd_rd16(dns) == txid {
+                    if ihl >= 20 && 14 + ihl + 8 + 12 <= rxn {
+                        let udp = r + 14 + ihl;
+                        if dd_rd16(udp) == dns_port && dd_rd16(udp + 2) == src_port {
+                            let dns = udp + 8;
+                            let dlen = rxn - (14 + ihl + 8);
+                            if dlen >= 12 && dd_rd16(dns) == txid {
                             let flags = dd_rd16(dns + 2);
                             let rcode = flags & 0x0F;
                             if (flags & 0x8000) != 0 && rcode == 0 {
@@ -344,6 +351,7 @@ pub unsafe func dns_resolve_a(
                                     let rclass = dd_rd16(dns + off + 2);
                                     let rdlen = dd_rd16(dns + off + 8) as u64;
                                     off += 10;
+                                    if rdlen > dlen - off { break; }
                                     if rtype == 1 && rclass == 1 && rdlen == 4 && off + 4 <= dlen {
                                         *out_ip = dd_rd32(dns + off);
                                         return true;
@@ -353,6 +361,7 @@ pub unsafe func dns_resolve_a(
                                 }
                             }
                             return false;
+                        }
                         }
                     }
                 }

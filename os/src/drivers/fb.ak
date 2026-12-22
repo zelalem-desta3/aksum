@@ -205,16 +205,57 @@ pub func fb_console_putc(fb: *mut Framebuffer, ch: u8) -> void {
     }
 }
 
+pub func fb_console_putc_cp(fb: *mut Framebuffer, cp: u32) -> void {
+    if fb == null { return; }
+    if cp < 128 {
+        fb_console_putc(fb, cp as u8);
+        return;
+    }
+    unsafe {
+        if (*fb).base == 0 || (*fb).width < 12 || (*fb).height < 16 { return; }
+        let cols = (*fb).width / 8;
+        let rows = (*fb).height / 16;
+        if cp >= 0x1200 && cp <= 0x137F {
+            let g = ethiopic_glyph_8x8(cp);
+            let px = (*fb).cursor_col * 8;
+            let py = (*fb).cursor_row * 16;
+            var r: u32 = 0;
+            while r < 8 {
+                let rbits = ((g >> ((r * 8) as u64)) & 0xFF) as u32;
+                var c: u32 = 0;
+                while c < 8 {
+                    let on = ((rbits >> (7 - c)) & 1) != 0;
+                    var col = (*fb).bg_color;
+                    if on { col = (*fb).fg_color; }
+                    fb_put_pixel(fb as *Framebuffer, px + c, py + r, col);
+                    c += 1;
+                }
+                r += 1;
+            }
+        } else {
+            fb_console_putc(fb, 63); // '?' fallback for unmapped non-ASCII
+            return;
+        }
+        (*fb).cursor_col += 1;
+        if (*fb).cursor_col >= cols {
+            (*fb).cursor_col = 0;
+            (*fb).cursor_row += 1;
+            if (*fb).cursor_row >= rows { (*fb).cursor_row = 0; }
+        }
+    }
+}
+
 pub func fb_console_write(fb: *mut Framebuffer, s: str) -> void {
     if fb == null { return; }
     let p = s as *u8;
     var i: u64 = 0;
     unsafe {
         while true {
-            let ch = volatile_read8((p as u64 + i) as *u8);
-            if ch == 0 { break; }
-            fb_console_putc(fb, ch);
-            i += 1;
+            var adv: u64 = 0;
+            let cp = utf8_next_cp((p as u64 + i) as *u8, &raw mut adv);
+            if cp == 0 || adv == 0 { break; }
+            fb_console_putc_cp(fb, cp);
+            i += adv;
         }
     }
 }

@@ -48,3 +48,9 @@ dist/
 *.zip
 benchmarks/*.out
 
+# AKSUM OS binary release artifacts (publish via GitHub Releases, not Git history)
+os/target/
+*.iso
+*.img
+*.vdi
+

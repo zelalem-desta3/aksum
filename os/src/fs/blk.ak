@@ -43,7 +43,7 @@ pub struct BlkIoReq {
 }
 
 @repr(C)
-pub struct BlkDevice {
+pub struct BlkSubDevice {
     pub active: u32,
     pub kind: u32,
     pub sector_size: u32,
@@ -56,7 +56,7 @@ pub struct BlkDevice {
 
 @repr(C)
 pub struct BlkSubsystem {
-    pub devs: [BlkDevice; 4],
+    pub devs: [BlkSubDevice; 4],
     pub parts: [GptPartition; 8],
     pub part_count: u32,
     pub cache_seq: u32,

@@ -1212,6 +1212,7 @@ static int os_cmd_build(const char *argv0, const char *dir, const char *out_elf,
     bargs[n++] = "-o";
     bargs[n++] = (char *)eff_out;
     if (os_file_exists("target/aksum_mbedtls_bundle.o")) {
+        bargs[n++] = "--link-obj";
         bargs[n++] = "target/aksum_mbedtls_bundle.o";
     }
     bargs[n] = NULL;

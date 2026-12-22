@@ -22,11 +22,11 @@ func test_wp2_sync_and_procs() -> i32 {
         if !rwlock_try_write_lock(&raw mut rwl) { return 106; }
         if !rwlock_write_unlock(&raw mut rwl) { return 107; }
 
-        var sem: Semaphore = Semaphore { count: 0, max_count: 0, waiters_mask: 0 };
-        sem_init(&raw mut sem, 1, 2);
-        if !sem_try_wait(&raw mut sem) { return 108; }
-        if sem_try_wait(&raw mut sem) { return 109; }
-        if !sem_post(&raw mut sem) { return 110; }
+        var sem: SyncSemaphore = SyncSemaphore { count: 0, max_count: 0, waiters_mask: 0 };
+        sync_sem_init(&raw mut sem, 1, 2);
+        if !sync_sem_try_wait(&raw mut sem) { return 108; }
+        if sync_sem_try_wait(&raw mut sem) { return 109; }
+        if !sync_sem_post(&raw mut sem) { return 110; }
 
         var cv: CondVar = CondVar { seq: 0, waiters_mask: 0, wakeups: 0 };
         condvar_init(&raw mut cv);

@@ -1,0 +1,32 @@
+// የአክሱም ስርዓት መቆጣጠሪያ (AKSUM OS System Monitor App)
+መዋቅር የስርዓት_ሁኔታ {
+    cpu_percent: int
+    free_kb: int
+    total_kb: int
+    uptime_ticks: int
+    active_tasks: int
+}
+
+ተግባር የማህደረ_መቶ(ነፃ: int, ጠቅላላ: int): int {
+    ከሆነ ጠቅላላ <= 0 {
+        ተመለስ 0
+    }
+    ለውጥ ጥቅም = ጠቅላላ - ነፃ
+    ተመለስ (ጥቅም * 100) / ጠቅላላ
+}
+
+ተግባር ዋና(): int {
+    ለውጥ ሁኔታ = የስርዓት_ሁኔታ {
+        cpu_percent: 18,
+        free_kb: 245760,
+        total_kb: 262144,
+        uptime_ticks: 4200,
+        active_tasks: 6
+    }
+    ለውጥ ጥቅም_መቶ = የማህደረ_መቶ(ሁኔታ.free_kb, ሁኔታ.total_kb)
+    አትም("[አክሱም ሲስሞን] CPU=", ሁኔታ.cpu_percent, "% MEM_USED=", ጥቅም_መቶ, "% TICKS=", ሁኔታ.uptime_ticks, "TASKS=", ሁኔታ.active_tasks)
+    ከሆነ ጥቅም_መቶ < 0 || ጥቅም_መቶ > 100 {
+        ተመለስ 1
+    }
+    ተመለስ 0
+}

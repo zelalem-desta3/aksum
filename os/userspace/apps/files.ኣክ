@@ -1,0 +1,22 @@
+// የአክሱም ፋይል አስተዳዳሪ (AKSUM OS File Manager App)
+መዋቅር የፋይል_መግለጫ {
+    id: int
+    is_dir: int
+    size_bytes: int
+}
+
+ተግባር ጠቅላላ_መጠን(a: የፋይል_መግለጫ, b: የፋይል_መግለጫ, c: የፋይል_መግለጫ): int {
+    ተመለስ a.size_bytes + b.size_bytes + c.size_bytes
+}
+
+ተግባር ዋና(): int {
+    ለውጥ ስር = የፋይል_መግለጫ { id: ፩, is_dir: ፩, size_bytes: 0 }
+    ለውጥ መግለጫ = የፋይል_መግለጫ { id: ፪, is_dir: 0, size_bytes: 128 }
+    ለውጥ ውቅር = የፋይል_መግለጫ { id: ፫, is_dir: 0, size_bytes: 512 }
+    ለውጥ ድምር = ጠቅላላ_መጠን(ስር, መግለጫ, ውቅር)
+    አትም("[አክሱም ፋይሎች] /motd (", መግለጫ.size_bytes, "B) /config.sys (", ውቅር.size_bytes, "B) ጠቅላላ=", ድምር)
+    ከሆነ ድምር != 640 {
+        ተመለስ 1
+    }
+    ተመለስ 0
+}

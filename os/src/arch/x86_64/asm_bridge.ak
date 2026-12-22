@@ -16,4 +16,34 @@ extern "C" {
     pub func ring3_resume_saved(saved_rsp: u64, exit_code: i64) -> never;
     pub func ap_trampoline_entry_addr() -> u64;
     pub func hw_rdrand64() -> u64;
+    pub func aksum_tls_init(unix_sec: u64) -> i32;
+    pub func aksum_tls_set_time(unix_sec: u64) -> void;
+    pub func aksum_tls_client_exchange(
+        tcp_fd: i32,
+        ca_pem: *u8,
+        ca_pem_len: u64,
+        hostname: *u8,
+        tx_data: *u8,
+        tx_len: u64,
+        rx_buf: *mut u8,
+        rx_cap: u64,
+        out_rx_len: *mut u64
+    ) -> i32;
+    pub func aksum_tls_concurrent_exchange(
+        tcp_fds: *i32,
+        count: i32,
+        ca_pem: *u8,
+        ca_pem_len: u64,
+        hostname: *u8,
+        tx_data: *u8,
+        tx_len: u64
+    ) -> i32;
+    pub func aksum_tls_last_verify_flags() -> u64;
+    pub func aksum_tls_last_err() -> i32;
+    pub func aksum_tls_heap_used() -> u64;
+    pub func aksum_tls_heap_peak() -> u64;
+    pub func aksum_tls_heap_corrupt() -> u64;
+    pub func aksum_tls_last_version() -> *u8;
+    pub func aksum_tls_last_cipher() -> *u8;
+    pub func aksum_tls_library_version() -> *u8;
 }

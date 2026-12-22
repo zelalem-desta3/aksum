@@ -61,6 +61,7 @@ const char *aksum_target_name(AksumTargetArch target) {
         case AK_TARGET_WASM32_WASI: return "wasm32-wasi";
         case AK_TARGET_WASM32: return "wasm32";
         case AK_TARGET_X86_64_NONE_ELF: return "x86_64-none-elf";
+        case AK_TARGET_X86_64_AKSUM_OS: return "x86_64-aksum-os";
     }
     return "unknown";
 }
@@ -92,6 +93,17 @@ bool aksum_resolve_target(const char *triple_or_alias, AksumTargetInfo *out) {
         out->arch = AK_TARGET_X86_64_NONE_ELF;
         out->canonical_triple = "x86_64-none-elf";
         out->llvm_triple = "x86_64-unknown-none-elf";
+        out->llvm_datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128";
+        out->pointer_size = 8;
+        out->native_supported = true;
+        return true;
+    }
+    if (strcmp(triple_or_alias, "x86_64-aksum-os") == 0 ||
+        strcmp(triple_or_alias, "x86_64-unknown-aksum-os") == 0 ||
+        strcmp(triple_or_alias, "x86_64-aksum") == 0) {
+        out->arch = AK_TARGET_X86_64_AKSUM_OS;
+        out->canonical_triple = "x86_64-aksum-os";
+        out->llvm_triple = "x86_64-unknown-elf";
         out->llvm_datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128";
         out->pointer_size = 8;
         out->native_supported = true;
@@ -2057,7 +2069,7 @@ static bool native_x86_64_build(const AksumBackendCompileRequest *req, DiagList 
     }
     CodegenBuildOpts opts = {0};
     if (req->build_opts) opts = *req->build_opts;
-    if (req->target == AK_TARGET_X86_64_NONE_ELF) {
+    if (req->target == AK_TARGET_X86_64_NONE_ELF || req->target == AK_TARGET_X86_64_AKSUM_OS) {
         opts.bare_metal = true;
         opts.freestanding = true;
     }

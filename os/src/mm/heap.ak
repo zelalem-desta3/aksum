@@ -55,11 +55,15 @@ pub func kheap_init(h: *mut HeapState, base: u64, size: u64) -> bool {
 
 pub func kmalloc(h: *mut HeapState, req_size: u64, align: u64) -> u64 {
     if h == null || req_size == 0 { return 0; }
+    // Guard against integer wraparound in align_up_pow2(req_size, 16) + HEAP_HDR_SIZE
+    if req_size > 0xFFFFFFFFFFFFFFFF - (HEAP_HDR_SIZE + 32) { return 0; }
     var eff_align: u64 = 16;
     while eff_align < align && eff_align < 0x8000000000000000 {
         eff_align = eff_align << 1;
     }
+    if align > 0x8000000000000000 { return 0; }
     let need = align_up_pow2(req_size, 16);
+    if need == 0 { return 0; }
 
     unsafe {
         var cur_addr = (*h).base;
@@ -188,4 +192,35 @@ pub func kcalloc(h: *mut HeapState, count: u64, elem_sz: u64) -> u64 {
         }
     }
     return p;
+}
+
+pub func kheap_verify_integrity(h: *HeapState) -> bool {
+    if h == null { return false; }
+    unsafe {
+        if (*h).base == 0 || (*h).total_size < HEAP_HDR_SIZE { return false; }
+        let heap_end = (*h).base + (*h).total_size;
+        if heap_end < (*h).base { return false; }
+        var cur = (*h).base;
+        var steps: u64 = 0;
+        var used_sum: u64 = 0;
+        while cur != 0 {
+            if cur < (*h).base || cur > heap_end - HEAP_HDR_SIZE { return false; }
+            if steps > 65536 { return false; } // Cycle protection
+            let blk = cur as *HeapBlock;
+            if (*blk).magic != HEAP_MAGIC { return false; }
+            let blk_span = HEAP_HDR_SIZE + (*blk).size;
+            if blk_span < HEAP_HDR_SIZE || cur > heap_end - blk_span { return false; }
+            if (*blk).is_free == 0 {
+                used_sum += (*blk).size;
+            } else if (*blk).is_free != 1 {
+                return false;
+            }
+            let nxt = (*blk).next;
+            if nxt != 0 && nxt < cur + blk_span { return false; }
+            cur = nxt;
+            steps += 1;
+        }
+        if used_sum != (*h).used_bytes { return false; }
+    }
+    return true;
 }

@@ -64,13 +64,13 @@ pub func rwlock_write_unlock(rw: *mut RwLock) -> bool {
 }
 
 @repr(C)
-pub struct Semaphore {
+pub struct SyncSemaphore {
     pub count: i64,
     pub max_count: i64,
     pub waiters_mask: u64,
 }
 
-pub func sem_init(s: *mut Semaphore, initial: i64, max_cnt: i64) -> void {
+pub func sync_sem_init(s: *mut SyncSemaphore, initial: i64, max_cnt: i64) -> void {
     if s == null { return; }
     unsafe {
         (*s).count = initial;
@@ -79,7 +79,7 @@ pub func sem_init(s: *mut Semaphore, initial: i64, max_cnt: i64) -> void {
     }
 }
 
-pub func sem_try_wait(s: *mut Semaphore) -> bool {
+pub func sync_sem_try_wait(s: *mut SyncSemaphore) -> bool {
     if s == null { return false; }
     unsafe {
         let cur = atomic_load64(s as *u8) as i64;
@@ -88,7 +88,7 @@ pub func sem_try_wait(s: *mut Semaphore) -> bool {
     }
 }
 
-pub func sem_post(s: *mut Semaphore) -> bool {
+pub func sync_sem_post(s: *mut SyncSemaphore) -> bool {
     if s == null { return false; }
     unsafe {
         while true {
