@@ -19,14 +19,17 @@
 #include "source.h"
 #include "toolchain.h"
 #include "tools.h"
+#include "ak_platform.h"
+#if !defined(_WIN32)
 #include <dirent.h>
+#include <unistd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
-#define AKSUM_VERSION_STR "aksum 3.0.1 (AKSUM 3.0.1 C11 standalone compiler, targets x86_64-linux / x86_64-none-elf / aarch64-linux / wasm32-wasi / wasm32)"
+#define AKSUM_VERSION_STR "aksum 3.0.1 (AKSUM 3.0.1 C11 standalone compiler, targets x86_64-linux / x86_64-pc-windows-gnu / x86_64-none-elf / aarch64-linux / wasm32-wasi / wasm32)"
 
 static void print_usage(void) {
     printf("AKSUM Ge'ez Native Compiler & Development Environment\n");
@@ -66,7 +69,7 @@ static void print_usage(void) {
     printf("  --lib                            Emit static archive library (.a)\n");
     printf("  --freestanding                   No AKSUM runtime startup or libc linkage\n");
     printf("  --no-stdlib                      Disable standard library auto-resolution\n");
-    printf("  --target <triple>                Target (x86_64-linux, x86_64-none-elf, x86_64-aksum-os, aarch64-linux, wasm32-wasi, wasm32)\n");
+    printf("  --target <triple>                Target (x86_64-linux, x86_64-pc-windows-gnu, x86_64-none-elf, x86_64-aksum-os, aarch64-linux, wasm32-wasi, wasm32)\n");
     printf("  --entry <sym> | -e <sym>         Override ELF entry point symbol\n");
     printf("  -T <file> | --linker-script <f>  Use custom GNU LD linker script\n");
     printf("  --stack-size <bytes>             Set __stack_size / stack allocation (supports K/M suffix)\n");
@@ -125,7 +128,7 @@ static const char *resolve_manifest_entry_or_default(const AksumManifest *m) {
 }
 
 static void default_output_name(const char *input_path, const char *suffix, char *out_buf, size_t out_sz) {
-    const char *slash = strrchr(input_path, '/');
+    const char *slash = ak_last_path_sep(input_path);
     const char *base = slash ? slash + 1 : input_path;
     size_t len = strlen(base);
     if (len > 7 && strcmp(base + len - 7, ".ኣክ") == 0) {
@@ -205,16 +208,22 @@ static bool validate_supported_target(const char *t) {
     }
     fprintf(stderr,
             "error [target]: Unsupported target '%s'. "
-            "Supported native targets: x86_64-linux-gnu, x86_64-none-elf, x86_64-aksum-os, aarch64-linux-gnu, wasm32-wasi, wasm32.\n",
+            "Supported native targets: x86_64-linux-gnu, x86_64-pc-windows-gnu, x86_64-none-elf, x86_64-aksum-os, aarch64-linux-gnu, wasm32-wasi, wasm32.\n",
             t);
     return false;
 }
 
 static AksumTargetArch resolve_effective_target_arch(const char *t, bool arm64_exp) {
     if (arm64_exp) return AK_TARGET_AARCH64_LINUX;
-    AksumTargetInfo info = {0};
-    if (aksum_resolve_target(t, &info)) return info.arch;
+    if (t && t[0]) {
+        AksumTargetInfo info = {0};
+        if (aksum_resolve_target(t, &info)) return info.arch;
+    }
+#if defined(_WIN32)
+    return AK_TARGET_X86_64_WINDOWS;
+#else
     return AK_TARGET_X86_64_LINUX;
+#endif
 }
 
 static void infer_project_root(const char *input_path, char *out_root, size_t out_sz) {
@@ -561,19 +570,29 @@ static int cmd_target(int argc, char **argv) {
     const char *sub = argc >= 3 ? argv[2] : "list";
     if (strcmp(sub, "list") == 0) {
         printf("Supported AKSUM targets:\n");
-        printf("  x86_64-linux-gnu   (default, native ELF64 + DWARF-4, LLVM IR backend)\n");
-        printf("  x86_64-none-elf    (bare-metal x86-64 ELF64 kernel/OS target, freestanding, custom linker script)\n");
-        printf("  x86_64-aksum-os    (AKSUM OS Ring-3 ELF64 userspace target, static, no host Linux runtime)\n");
-        printf("  aarch64-linux-gnu  (native AArch64 ELF64 ET_REL/ET_EXEC, LLVM IR backend)\n");
-        printf("  wasm32-wasi        (native WebAssembly 1.0 + WASI preview1 binary)\n");
-        printf("  wasm32             (native standalone WebAssembly 1.0 library/browser module)\n");
+#if defined(_WIN32)
+        printf("  x86_64-pc-windows-gnu (default on Windows, native PE32+ x64 + IAT + .reloc)\n");
+        printf("  x86_64-linux-gnu      (native ELF64 + DWARF-4, LLVM IR backend)\n");
+#else
+        printf("  x86_64-linux-gnu      (default on Linux, native ELF64 + DWARF-4, LLVM IR backend)\n");
+        printf("  x86_64-pc-windows-gnu (native PE32+ x64 executable + IAT + .reloc)\n");
+#endif
+        printf("  x86_64-none-elf       (bare-metal x86-64 ELF64 kernel/OS target, freestanding, custom linker script)\n");
+        printf("  x86_64-aksum-os       (AKSUM OS Ring-3 ELF64 userspace target, static, no host Linux runtime)\n");
+        printf("  aarch64-linux-gnu     (native AArch64 ELF64 ET_REL/ET_EXEC, LLVM IR backend)\n");
+        printf("  wasm32-wasi           (native WebAssembly 1.0 + WASI preview1 binary)\n");
+        printf("  wasm32                (native standalone WebAssembly 1.0 library/browser module)\n");
         printf("Supported backends:\n");
-        printf("  native  (default standalone machine code / WASM generator & ELF64 linker)\n");
+        printf("  native  (default standalone machine code / PE32+ / WASM generator & ELF64 linker)\n");
         printf("  llvm    (typed LLVM IR lowering + llc/clang compilation)\n");
         return 0;
     }
     if (strcmp(sub, "show") == 0 || strcmp(sub, "info") == 0) {
+#if defined(_WIN32)
+        const char *spec = argc >= 4 ? argv[3] : "x86_64-pc-windows-gnu";
+#else
         const char *spec = argc >= 4 ? argv[3] : "x86_64-linux-gnu";
+#endif
         AksumTargetInfo info = {0};
         if (!aksum_resolve_target(spec, &info) || !info.native_supported) {
             fprintf(stderr, "Unsupported target '%s'. Run 'aksum target list'.\n", spec);
@@ -581,12 +600,13 @@ static int cmd_target(int argc, char **argv) {
         }
         bool is_wasm = (info.arch == AK_TARGET_WASM32_WASI || info.arch == AK_TARGET_WASM32);
         bool is_bm = (info.arch == AK_TARGET_X86_64_NONE_ELF || info.arch == AK_TARGET_X86_64_AKSUM_OS);
+        bool is_win = (info.arch == AK_TARGET_X86_64_WINDOWS);
         printf("target: %s\n", info.canonical_triple);
         printf("llvm_triple: %s\n", info.llvm_triple);
         printf("llvm_datalayout: %s\n", info.llvm_datalayout ? info.llvm_datalayout : "");
         printf("pointer_width: %d\n", info.pointer_size * 8);
         printf("endianness: little\n");
-        printf("object_format: %s\n", is_wasm ? "WASM" : "ELF64");
+        printf("object_format: %s\n", is_wasm ? "WASM" : (is_win ? "PE32+" : "ELF64"));
         printf("dwarf_version: %s\n",
                (info.arch == AK_TARGET_X86_64_LINUX || is_bm) ? "DWARF-4" :
                (is_wasm ? "WASM-name" : "none"));
@@ -662,6 +682,7 @@ static int cmd_build_or_run(const char *argv0,
         }
     }
 
+    bool is_win = (target_arch == AK_TARGET_X86_64_WINDOWS);
     char exe_path[4096];
     char tmp_dir[256] = {0};
     const char *out_suffix = flags->emit_llvm ? ".ll" :
@@ -670,7 +691,8 @@ static int cmd_build_or_run(const char *argv0,
                              flags->emit_obj ? ".o" :
                              flags->emit_shared ? ".so" :
                              flags->emit_static_lib ? ".a" :
-                             (flags->emit_elf || is_bare_metal) ? ".elf" : NULL;
+                             (flags->emit_elf || is_bare_metal) ? ".elf" :
+                             is_win ? ".exe" : NULL;
 
     if (run_after_build) {
         if (!toolchain_make_temp_dir(tmp_dir, sizeof(tmp_dir), &diags)) {
@@ -678,7 +700,7 @@ static int cmd_build_or_run(const char *argv0,
             diag_list_free(&diags);
             return 1;
         }
-        snprintf(exe_path, sizeof(exe_path), "%s/prog", tmp_dir);
+        snprintf(exe_path, sizeof(exe_path), "%s/prog%s", tmp_dir, is_win ? ".exe" : "");
     } else if (output_path) {
         snprintf(exe_path, sizeof(exe_path), "%s", output_path);
     } else {
@@ -891,6 +913,7 @@ static int cmd_project_build_or_run(const char *output_path,
         snprintf(exe_path, sizeof(exe_path), "%s/%s", out_dir, (m.name && m.name[0]) ? m.name : "app");
     }
 
+    bool is_win = (target_arch == AK_TARGET_X86_64_WINDOWS);
     if (is_wasm && (!output_path || !output_path[0])) {
         size_t elen = strlen(exe_path);
         if (elen + 6 < sizeof(exe_path)) {
@@ -901,6 +924,12 @@ static int cmd_project_build_or_run(const char *output_path,
         size_t elen = strlen(exe_path);
         if (elen + 5 < sizeof(exe_path)) {
             memcpy(exe_path + elen, ".elf", 5);
+        }
+    } else if (is_win && !flags->emit_obj && !flags->emit_shared &&
+               !flags->emit_static_lib && !flags->emit_llvm && (!output_path || !output_path[0])) {
+        size_t elen = strlen(exe_path);
+        if (elen + 5 < sizeof(exe_path)) {
+            memcpy(exe_path + elen, ".exe", 5);
         }
     }
 
@@ -920,7 +949,7 @@ static int cmd_project_build_or_run(const char *output_path,
 
     bool custom_output_kind = flags->emit_obj || flags->emit_shared || flags->emit_static_lib ||
                               flags->emit_llvm || flags->emit_arm64_experimental ||
-                              flags->backend != AK_BACKEND_NATIVE || is_arm64 || is_wasm ||
+                              flags->backend != AK_BACKEND_NATIVE || is_arm64 || is_wasm || is_win ||
                               flags->extra_input_count > 0 ||
                               flags->shared_lib_count > 0 || flags->emit_header_path != NULL;
     bool need_diag_emit = flags->emit_ir || flags->emit_asm || flags->dump_tokens || flags->dump_ast;
@@ -1463,6 +1492,8 @@ static bool parse_common_flag(int argc, char **argv, int *i_ptr, CompileFlags *f
 }
 
 int main(int argc, char **argv) {
+    ak_win32_init_console_utf8();
+    ak_win32_get_argv_utf8(&argc, &argv);
     if (argc < 2) {
         print_usage();
         return 1;

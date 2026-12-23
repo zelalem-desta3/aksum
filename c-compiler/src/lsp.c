@@ -8,14 +8,17 @@
 #include "parser.h"
 #include "semantic.h"
 #include "utf8.h"
+#include "ak_platform.h"
 #include <ctype.h>
+#if !defined(_WIN32)
 #include <dirent.h>
 #include <libgen.h>
+#include <strings.h>
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
 
 typedef struct {

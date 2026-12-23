@@ -150,6 +150,8 @@ create_and_configure_vm() {
             --ioapic on \
             --rtcuseutc on \
             --graphicscontroller vmsvga \
+            --mouse ps2 \
+            --keyboard ps2 \
             --boot1 dvd --boot2 disk --boot3 none --boot4 none \
             --nic1 nat \
             --nictype1 82540EM \
@@ -165,6 +167,8 @@ create_and_configure_vm() {
             --ioapic on \
             --rtcuseutc on \
             --graphicscontroller vmsvga \
+            --mouse ps2 \
+            --keyboard ps2 \
             --boot1 disk --boot2 none --boot3 none --boot4 none \
             --nic1 nat \
             --nictype1 82540EM \

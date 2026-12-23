@@ -8,14 +8,17 @@
 #include "semantic.h"
 #include "sha256.h"
 #include "toolchain.h"
+#include "ak_platform.h"
 #include <ctype.h>
+#if !defined(_WIN32)
 #include <dirent.h>
+#include <unistd.h>
+#endif
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 static char *trim_ws(char *s) {
     while (*s && isspace((unsigned char)*s)) s++;

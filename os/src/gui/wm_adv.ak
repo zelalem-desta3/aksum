@@ -55,6 +55,15 @@ pub struct WmDesktop {
     pub bg_color: u32,
     pub taskbar_color: u32,
     pub accent_color: u32,
+    pub screen_w: u32,
+    pub screen_h: u32,
+    pub drag_wid: u32,
+    pub drag_off_x: u32,
+    pub drag_off_y: u32,
+    pub cursor_saved: u32,
+    pub cursor_bg_x: u32,
+    pub cursor_bg_y: u32,
+    pub cursor_bg: [u32; 192], // 12x16 save-under buffer (768 B)
 }
 
 func wm_copy_str(dst: *mut u8, src: *u8, cap: u64) -> u32 {
@@ -86,10 +95,147 @@ pub func wm_init(wm: *mut WmDesktop) -> void {
         (*wm).bg_color = 0x000B1220;      // Deep Navy
         (*wm).taskbar_color = 0x00131C2E;
         (*wm).accent_color = 0x0038BDF8;  // Cyan Accent
+        (*wm).screen_w = 1024;
+        (*wm).screen_h = 768;
+        (*wm).drag_wid = 0;
+        (*wm).drag_off_x = 0;
+        (*wm).drag_off_y = 0;
+        (*wm).cursor_saved = 0;
+        (*wm).cursor_bg_x = 0;
+        (*wm).cursor_bg_y = 0;
         var i: u64 = 0;
         while i < WM_MAX_WINDOWS { (*wm).windows[i].active = 0; i += 1; }
         i = 0;
         while i < WM_MAX_NOTIFS { (*wm).notifs[i].active = 0; i += 1; }
+        i = 0;
+        while i < 192 { (*wm).cursor_bg[i] = 0; i += 1; }
+    }
+}
+
+pub func wm_set_screen_bounds(wm: *mut WmDesktop, width: u32, height: u32, recenter: bool) -> void {
+    if wm == null { return; }
+    unsafe {
+        var w: u32 = width;
+        var h: u32 = height;
+        if w == 0 { w = 1; }
+        if h == 0 { h = 1; }
+        (*wm).screen_w = w;
+        (*wm).screen_h = h;
+        if recenter {
+            (*wm).cursor_x = w / 2;
+            (*wm).cursor_y = h / 2;
+        } else {
+            if (*wm).cursor_x >= w { (*wm).cursor_x = w - 1; }
+            if (*wm).cursor_y >= h { (*wm).cursor_y = h - 1; }
+        }
+    }
+}
+
+// 12x16 arrow cursor bitmap: row value = 2 bits/pixel? Simpler: two 12-bit masks (outline & fill) per row.
+func wm_cursor_row_outline(row: u32) -> u32 {
+    if row == 0 { return 0x800; }
+    if row == 1 { return 0xC00; }
+    if row == 2 { return 0xE00; }
+    if row == 3 { return 0xF00; }
+    if row == 4 { return 0xF80; }
+    if row == 5 { return 0xFC0; }
+    if row == 6 { return 0xFE0; }
+    if row == 7 { return 0xFF0; }
+    if row == 8 { return 0xFF8; }
+    if row == 9 { return 0xFFC; }
+    if row == 10 { return 0xFE0; }
+    if row == 11 { return 0xEE0; }
+    if row == 12 { return 0xC70; }
+    if row == 13 { return 0x070; }
+    if row == 14 { return 0x038; }
+    if row == 15 { return 0x038; }
+    return 0;
+}
+
+func wm_cursor_row_fill(row: u32) -> u32 {
+    if row == 0 || row == 1 { return 0; }
+    if row == 2 { return 0x400; }
+    if row == 3 { return 0x600; }
+    if row == 4 { return 0x700; }
+    if row == 5 { return 0x780; }
+    if row == 6 { return 0x7C0; }
+    if row == 7 { return 0x7E0; }
+    if row == 8 { return 0x7F0; }
+    if row == 9 { return 0x700; }
+    if row == 10 { return 0x6C0; }
+    if row == 11 { return 0x460; }
+    if row == 12 { return 0x020; }
+    if row == 13 { return 0x030; }
+    if row == 14 { return 0x010; }
+    return 0;
+}
+
+pub func wm_cursor_hide(wm: *mut WmDesktop, fb: *Framebuffer) -> void {
+    if wm == null || fb == null { return; }
+    unsafe {
+        if (*wm).cursor_saved == 0 || (*fb).base == 0 { return; }
+        let bx = (*wm).cursor_bg_x;
+        let by = (*wm).cursor_bg_y;
+        var r: u32 = 0;
+        while r < 16 {
+            var c: u32 = 0;
+            while c < 12 {
+                if bx + c < (*fb).width && by + r < (*fb).height {
+                    fb_put_pixel(fb, bx + c, by + r, (*wm).cursor_bg[(r * 12 + c) as u64]);
+                }
+                c += 1;
+            }
+            r += 1;
+        }
+        (*wm).cursor_saved = 0;
+    }
+}
+
+pub func wm_cursor_show(wm: *mut WmDesktop, fb: *Framebuffer) -> void {
+    if wm == null || fb == null { return; }
+    unsafe {
+        if (*fb).base == 0 { return; }
+        if (*wm).cursor_saved != 0 {
+            wm_cursor_hide(wm, fb);
+        }
+        let cx = (*wm).cursor_x;
+        let cy = (*wm).cursor_y;
+        (*wm).cursor_bg_x = cx;
+        (*wm).cursor_bg_y = cy;
+        var r: u32 = 0;
+        while r < 16 {
+            let om = wm_cursor_row_outline(r);
+            let fm = wm_cursor_row_fill(r);
+            var c: u32 = 0;
+            while c < 12 {
+                if cx + c < (*fb).width && cy + r < (*fb).height {
+                    (*wm).cursor_bg[(r * 12 + c) as u64] = fb_get_pixel(fb, cx + c, cy + r);
+                    let bit = (1 as u32) << (11 - c);
+                    if (fm & bit) != 0 {
+                        fb_put_pixel(fb, cx + c, cy + r, 0x00F8FAFC);
+                    } else if (om & bit) != 0 {
+                        fb_put_pixel(fb, cx + c, cy + r, 0x00020617);
+                    }
+                }
+                c += 1;
+            }
+            r += 1;
+        }
+        (*wm).cursor_saved = 1;
+    }
+}
+
+pub func wm_cursor_move(wm: *mut WmDesktop, fb: *Framebuffer, nx: u32, ny: u32) -> void {
+    if wm == null || fb == null { return; }
+    unsafe {
+        wm_cursor_hide(wm, fb);
+        var cx = nx;
+        var cy = ny;
+        if (*fb).width > 0 && cx >= (*fb).width { cx = (*fb).width - 1; }
+        if (*fb).height > 0 && cy >= (*fb).height { cy = (*fb).height - 1; }
+        (*wm).cursor_x = cx;
+        (*wm).cursor_y = cy;
+        wm_cursor_show(wm, fb);
     }
 }
 
@@ -243,11 +389,15 @@ pub func wm_notify(wm: *mut WmDesktop, title: str, body: str, ttl_ticks: u32) ->
 pub func wm_handle_mouse_click(wm: *mut WmDesktop, mx: u32, my: u32, screen_h: u32) -> u32 {
     if wm == null { return 0; }
     unsafe {
-        (*wm).cursor_x = mx;
-        (*wm).cursor_y = my;
+        var cx = mx;
+        var cy = my;
+        if (*wm).screen_w > 0 && cx >= (*wm).screen_w { cx = (*wm).screen_w - 1; }
+        if screen_h > 0 && cy >= screen_h { cy = screen_h - 1; }
+        (*wm).cursor_x = cx;
+        (*wm).cursor_y = cy;
         (*wm).mouse_buttons = 1;
         // Taskbar hit-test (bottom 32px): launcher button [0..84]
-        if screen_h >= 32 && my >= screen_h - 32 && mx < 84 {
+        if screen_h >= 32 && cy >= screen_h - 32 && cx < 84 {
             if (*wm).launcher_open == 0 { (*wm).launcher_open = 1; } else { (*wm).launcher_open = 0; }
             return 0;
         }
@@ -261,8 +411,8 @@ pub func wm_handle_mouse_click(wm: *mut WmDesktop, mx: u32, my: u32, screen_h: u
                (*wm).windows[i].desktop_id == (*wm).active_desktop {
                 let wx = (*wm).windows[i].x;
                 let wy = (*wm).windows[i].y;
-                if mx >= wx && mx < wx + (*wm).windows[i].w &&
-                   my >= wy && my < wy + (*wm).windows[i].h {
+                if cx >= wx && cx < wx + (*wm).windows[i].w &&
+                   cy >= wy && cy < wy + (*wm).windows[i].h {
                     if best_idx < 0 || (*wm).windows[i].z_order >= best_z {
                         best_z = (*wm).windows[i].z_order;
                         best_idx = i as i64;
@@ -274,18 +424,70 @@ pub func wm_handle_mouse_click(wm: *mut WmDesktop, mx: u32, my: u32, screen_h: u
         if best_idx >= 0 {
             let b = best_idx as u64;
             let wid = (*wm).windows[b].id;
-            // Close button in top-right 18x18 of title bar
-            let close_x = (*wm).windows[b].x + (*wm).windows[b].w - 20;
+            // Close button in top-right 20x22 of title bar (guard width >= 20)
+            let ww = (*wm).windows[b].w;
             let title_y = (*wm).windows[b].y;
-            if mx >= close_x && my >= title_y && my < title_y + 22 {
+            if ww >= 20 && cx >= (*wm).windows[b].x + ww - 20 && cy >= title_y && cy < title_y + 22 {
                 wm_close_window(wm, wid);
+                (*wm).drag_wid = 0;
                 return wid;
             }
             wm_focus_window(wm, wid);
+            if cy >= title_y && cy < title_y + 24 {
+                (*wm).drag_wid = wid;
+                (*wm).drag_off_x = cx - (*wm).windows[b].x;
+                (*wm).drag_off_y = cy - title_y;
+            }
             return wid;
         }
+        (*wm).drag_wid = 0;
     }
     return 0;
+}
+
+// Handles mouse movement & button release/drag. Returns true if window layout changed (needs full redraw).
+pub func wm_handle_mouse_move(wm: *mut WmDesktop, mx: u32, my: u32, buttons: u32, screen_w: u32, screen_h: u32) -> bool {
+    if wm == null { return false; }
+    var needs_redraw = false;
+    unsafe {
+        var cx = mx;
+        var cy = my;
+        if screen_w > 0 && cx >= screen_w { cx = screen_w - 1; }
+        if screen_h > 0 && cy >= screen_h { cy = screen_h - 1; }
+        let prev_btns = (*wm).mouse_buttons;
+        (*wm).cursor_x = cx;
+        (*wm).cursor_y = cy;
+        (*wm).mouse_buttons = buttons;
+
+        // Left button pressed edge -> dispatch click
+        if (buttons & 1) != 0 && (prev_btns & 1) == 0 {
+            let old_launcher = (*wm).launcher_open;
+            let old_focus = (*wm).focused_id;
+            let hit = wm_handle_mouse_click(wm, cx, cy, screen_h);
+            (*wm).mouse_buttons = buttons;
+            if (*wm).launcher_open != old_launcher || (*wm).focused_id != old_focus || hit != 0 {
+                needs_redraw = true;
+            }
+            return needs_redraw;
+        }
+        // Left button released -> stop dragging
+        if (buttons & 1) == 0 {
+            (*wm).drag_wid = 0;
+            return false;
+        }
+        // Left button held -> drag active title-bar window within screen bounds
+        if (*wm).drag_wid != 0 {
+            var nx: u32 = 0;
+            var ny: u32 = 0;
+            if cx > (*wm).drag_off_x { nx = cx - (*wm).drag_off_x; }
+            if cy > (*wm).drag_off_y { ny = cy - (*wm).drag_off_y; }
+            if screen_w > 32 && nx > screen_w - 32 { nx = screen_w - 32; }
+            if screen_h > 64 && ny > screen_h - 64 { ny = screen_h - 64; }
+            wm_move_window(wm, (*wm).drag_wid, nx, ny);
+            needs_redraw = true;
+        }
+    }
+    return needs_redraw;
 }
 
 pub func wm_render(wm: *WmDesktop, fb: *Framebuffer) -> void {
@@ -336,6 +538,14 @@ pub func wm_render(wm: *WmDesktop, fb: *Framebuffer) -> void {
             fb_fill_rect(fb, 0, ty, (*fb).width, 32, (*wm).taskbar_color);
             fb_fill_rect(fb, 4, ty + 4, 76, 24, (*wm).accent_color);
             fb_draw_utf8_text(fb, 12, ty + 11, "NEXUS" as *u8, 0x000B1220, (*wm).accent_color, 1);
+            if (*wm).launcher_open != 0 && (*fb).height >= 140 {
+                fb_fill_rect(fb, 4, ty - 104, 176, 100, 0x001E293B);
+                fb_draw_rect_outline(fb, 4, ty - 104, 176, 100, (*wm).accent_color);
+                fb_draw_utf8_text(fb, 12, ty - 92, "AKSUM OS 0.9" as *u8, 0x0038BDF8, 0x001E293B, 1);
+                fb_draw_utf8_text(fb, 12, ty - 74, "PS/2 KBD + MOUSE" as *u8, 0x00E6EDF3, 0x001E293B, 1);
+                fb_draw_utf8_text(fb, 12, ty - 56, "TYPE 'input' CMD" as *u8, 0x00CBD5E1, 0x001E293B, 1);
+                fb_draw_utf8_text(fb, 12, ty - 34, "AKFSv4 + TLS 1.3" as *u8, 0x0094A3B8, 0x001E293B, 1);
+            }
         }
         // Notifications (top-right)
         if (*fb).width >= 200 {
@@ -352,7 +562,5 @@ pub func wm_render(wm: *WmDesktop, fb: *Framebuffer) -> void {
                 i += 1;
             }
         }
-        // Mouse pointer 6x6 cursor
-        fb_fill_rect(fb, (*wm).cursor_x, (*wm).cursor_y, 6, 6, 0x00F8FAFC);
     }
 }

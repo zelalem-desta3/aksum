@@ -11,6 +11,7 @@ import "./drivers/serial.ak";
 import "./drivers/fb.ak";
 import "./drivers/pci.ak";
 import "./drivers/keyboard.ak";
+import "./drivers/mouse.ak";
 import "./drivers/virtio.ak";
 import "./drivers/acpi.ak";
 import "./drivers/rtc.ak";
@@ -147,6 +148,11 @@ var limine_smp_req: LimineSmpRequestHeader = LimineSmpRequestHeader {
 @align(16) @no_mangle var g_fb_raw: [u8; 64] = [0; 64];
 @align(16) @no_mangle var g_sched_raw: [u8; 4096] = [0; 4096];
 @align(16) @no_mangle var g_kbd_raw: [u8; 128] = [0; 128];
+@align(16) @no_mangle var g_mouse_raw: [u8; 2048] = [0; 2048];
+@align(16) @no_mangle var g_term_raw: [u8; 64] = [0; 64];
+@no_mangle var g_term_wid: u32 = 0;
+@no_mangle var g_fb_gui_ready: u32 = 0;
+@no_mangle var g_fb_ansi_state: u32 = 0;
 @align(16) @no_mangle var g_vfs_raw: [u8; 40960] = [0; 40960];
 @align(16) @no_mangle var g_net_raw: [u8; 2048] = [0; 2048];
 @align(16) @no_mangle var g_sys_raw: [u8; 1024] = [0; 1024];
@@ -266,52 +272,124 @@ var g_tls_ca_len: u64 = 0;
 @no_mangle var g_madt_found: u64 = 0;
 @no_mangle var g_last_dns_ip: u32 = 0x0A000203;
 
-// ---------- Console Output Helpers ----------
+// ---------- Console Output Helpers (Serial COM1 + Windowed Framebuffer Terminal) ----------
+unsafe func fb_gui_hide_cursor() -> void {
+    if g_fb_gui_ready == 0 { return; }
+    let fb = (&raw mut g_fb_raw as u64) as *Framebuffer;
+    let wm = (&raw mut g_wm_raw as u64) as *mut WmDesktop;
+    if (*fb).base != 0 { wm_cursor_hide(wm, fb); }
+}
+
+unsafe func fb_gui_show_cursor() -> void {
+    if g_fb_gui_ready == 0 { return; }
+    let fb = (&raw mut g_fb_raw as u64) as *Framebuffer;
+    let wm = (&raw mut g_wm_raw as u64) as *mut WmDesktop;
+    if (*fb).base != 0 { wm_cursor_show(wm, fb); }
+}
+
+unsafe func fb_gui_putc_unlocked(ch: u8) -> void {
+    if g_fb_gui_ready == 0 { return; }
+    let fb = (&raw mut g_fb_raw as u64) as *mut Framebuffer;
+    if (*fb).base == 0 { return; }
+    let term = (&raw mut g_term_raw as u64) as *mut FbTerminal;
+    // Filter basic ANSI CSI sequences (e.g. \x1b[2J\x1b[H) cleanly
+    if g_fb_ansi_state == 1 {
+        if ch == 91 { g_fb_ansi_state = 2; } else { g_fb_ansi_state = 0; }
+        return;
+    }
+    if g_fb_ansi_state == 2 {
+        if (ch >= 64 && ch <= 126) {
+            if ch == 74 && (*term).active != 0 {
+                fb_term_clear(term, fb as *Framebuffer);
+            }
+            g_fb_ansi_state = 0;
+        }
+        return;
+    }
+    if ch == 27 {
+        g_fb_ansi_state = 1;
+        return;
+    }
+    if (*term).active != 0 {
+        fb_term_putc(term, fb as *Framebuffer, ch);
+    } else {
+        fb_console_putc(fb, ch);
+    }
+}
+
 unsafe func con_putc(ch: u8) -> void {
     serial_putc(COM1_PORT, ch);
-    let fb = (&raw mut g_fb_raw as u64) as *mut Framebuffer;
-    if (*fb).base != 0 {
-        fb_console_putc(fb, ch);
+    if g_fb_gui_ready != 0 {
+        fb_gui_hide_cursor();
+        fb_gui_putc_unlocked(ch);
+        fb_gui_show_cursor();
     }
 }
 
 unsafe func con_write(s: str) -> void {
     serial_write_cstr(COM1_PORT, s);
+    if g_fb_gui_ready != 0 {
+        let p = s as *u8;
+        var i: u64 = 0;
+        fb_gui_hide_cursor();
+        while true {
+            let ch = volatile_read8((p as u64 + i) as *u8);
+            if ch == 0 { break; }
+            fb_gui_putc_unlocked(ch);
+            i += 1;
+        }
+        fb_gui_show_cursor();
+    }
 }
 
 unsafe func con_write_cstr_ptr(p: *u8) -> void {
     if p == null { return; }
     var i: u64 = 0;
+    fb_gui_hide_cursor();
     while i < 512 {
         let ch = volatile_read8((p as u64 + i) as *u8);
         if ch == 0 { break; }
         if ch == 10 { serial_putc(COM1_PORT, 13); }
         serial_putc(COM1_PORT, ch);
+        fb_gui_putc_unlocked(ch);
         i += 1;
     }
+    fb_gui_show_cursor();
 }
 
 unsafe func con_write_bytes(p: *u8, len: u64) -> void {
     if p == null { return; }
     var i: u64 = 0;
+    fb_gui_hide_cursor();
     while i < len {
         let ch = volatile_read8((p as u64 + i) as *u8);
         if ch == 10 { serial_putc(COM1_PORT, 13); }
         serial_putc(COM1_PORT, ch);
+        fb_gui_putc_unlocked(ch);
         i += 1;
     }
+    fb_gui_show_cursor();
 }
 
-unsafe func con_u64(v: u64) -> void { serial_write_u64(COM1_PORT, v); }
-unsafe func con_hex64(v: u64) -> void { serial_write_hex64(COM1_PORT, v); }
+unsafe func con_u64(v: u64) -> void {
+    var buf: [u8; 24] = [0; 24];
+    fmt_u64_dec(v, (&raw mut buf[0] as u64) as *mut u8, 24);
+    con_write_cstr_ptr((&raw buf[0] as u64) as *u8);
+}
+
+unsafe func con_hex64(v: u64) -> void {
+    var buf: [u8; 24] = [0; 24];
+    fmt_hex64(v, (&raw mut buf[0] as u64) as *mut u8, 24);
+    con_write_cstr_ptr((&raw buf[0] as u64) as *u8);
+}
 
 unsafe func con_ip(ip: u32) -> void {
     con_u64(((ip >> 24) & 0xFF) as u64);
-    serial_putc(COM1_PORT, 46);
+    con_putc(46);
     con_u64(((ip >> 16) & 0xFF) as u64);
-    serial_putc(COM1_PORT, 46);
+    con_putc(46);
     con_u64(((ip >> 8) & 0xFF) as u64);
-    serial_putc(COM1_PORT, 46);
+    con_putc(46);
     con_u64((ip & 0xFF) as u64);
 }
 
@@ -715,11 +793,15 @@ pub func isr_dispatch(frame_addr: u64) -> u64 {
             }
             return 0;
         }
-        if vec == 33 {
+        if vec == 33 || vec == 44 {
+            // Shared i8042 PS/2 controller: demultiplex strictly via status bit 5 (AUX)
+            // Zero spinlocks here -> deadlock-free with main shell/GUI loop.
             (*dbg).perf.irqs += 1;
             let kbd = (&raw mut g_kbd_raw as u64) as *mut KeyboardState;
-            kbd_poll_ps2(kbd);
-            pic_send_eoi(1);
+            let mouse = (&raw mut g_mouse_raw as u64) as *mut MouseState;
+            if vec == 33 { (*mouse).irq1_count += 1; } else { (*mouse).irq12_count += 1; }
+            ps2_drain_controller(kbd, mouse);
+            pic_send_eoi((vec - 32) as u8);
             return 0;
         }
         if vec >= 34 && vec < 48 {
@@ -2456,6 +2538,39 @@ unsafe func shell_print_welcome() -> void {
     con_write("==========================================================\n");
 }
 
+unsafe func shell_print_input_status() -> void {
+    let mouse = (&raw mut g_mouse_raw as u64) as *MouseState;
+    let wm = (&raw mut g_wm_raw as u64) as *WmDesktop;
+    let fb = (&raw mut g_fb_raw as u64) as *Framebuffer;
+    let pci_devs = (&raw g_pci_raw[0] as u64) as *PciDevice;
+    var usb_mask: u32 = 0;
+    let usb_cnt = pci_count_usb_controllers(pci_devs, g_pci_count, &raw mut usb_mask);
+    con_write("=== AKSUM OS 0.9.0 INPUT SUBSYSTEM ===\n");
+    con_write("  PS/2 KBD  : irq1="); con_u64((*mouse).irq1_count);
+    con_write(" ovf_drops="); con_u64((*mouse).kbd_overflow_drops); con_write("\n");
+    con_write("  PS/2 MOUSE: init="); con_u64((*mouse).initialized as u64);
+    con_write(" present="); con_u64((*mouse).present as u64);
+    con_write(" irq12="); con_u64((*mouse).irq12_count);
+    con_write(" pkts="); con_u64((*mouse).packets_ok);
+    con_write(" resync="); con_u64((*mouse).resync_count);
+    con_write(" ovf="); con_u64((*mouse).overflow_packets);
+    con_write(" drops="); con_u64((*mouse).ev_overflow_drops); con_write("\n");
+    con_write("  CURSOR    : x="); con_u64((*mouse).x as u64);
+    con_write(" y="); con_u64((*mouse).y as u64);
+    con_write(" bounds="); con_u64((*mouse).max_x as u64);
+    con_write("x"); con_u64((*mouse).max_y as u64);
+    con_write(" btns="); con_u64((*mouse).buttons as u64);
+    con_write(" wm_focus="); con_u64((*wm).focused_id as u64);
+    con_write(" launcher="); con_u64((*wm).launcher_open as u64); con_write("\n");
+    con_write("  DISPLAY   : fb="); con_u64((*fb).width as u64);
+    con_write("x"); con_u64((*fb).height as u64);
+    con_write("x"); con_u64((*fb).bpp as u64);
+    con_write(" gui_ready="); con_u64(g_fb_gui_ready as u64); con_write("\n");
+    con_write("  USB PCI   : controllers="); con_u64(usb_cnt as u64);
+    con_write(" mask="); con_hex64(usb_mask as u64);
+    con_write(" (USB HID Tablet NOT implemented; use PS/2 Mouse in VirtualBox)\n");
+}
+
 unsafe func shell_exec(cmd: *u8) -> void {
     // Skip leading spaces
     var p = cmd;
@@ -2466,7 +2581,11 @@ unsafe func shell_exec(cmd: *u8) -> void {
     (*d).shell_cmd_count += 1;
 
     if str_eq_lit(p, "help") {
-        con_write("Commands: help welcome sysinfo lsblk whoami setup clear version mem proc ps proc10 ls lsiso pwd cd cat echo mkdir rm fsck fstest run exec pci net arp ping udp tcp tcp_loss tcp_srv dhcp dns dns_test smp_test storage05 sec05 tls_status tls_clear_ca tls_load_ca tls_run tls_conc bench05 sectest sync exit poweroff\n");
+        con_write("Commands: help welcome sysinfo lsblk input whoami setup clear version mem proc ps proc10 ls lsiso pwd cd cat echo mkdir rm fsck fstest run exec pci net arp ping udp tcp tcp_loss tcp_srv dhcp dns dns_test smp_test storage05 sec05 tls_status tls_clear_ca tls_load_ca tls_run tls_conc bench05 sectest sync exit poweroff\n");
+        return;
+    }
+    if str_eq_lit(p, "input") {
+        shell_print_input_status();
         return;
     }
     if str_eq_lit(p, "welcome") {
@@ -2867,15 +2986,97 @@ unsafe func shell_exec(cmd: *u8) -> void {
     con_write(" (type 'help')\n");
 }
 
+unsafe func sync_term_to_window() -> void {
+    let wm = (&raw mut g_wm_raw as u64) as *WmDesktop;
+    let term = (&raw mut g_term_raw as u64) as *mut FbTerminal;
+    let fb = (&raw mut g_fb_raw as u64) as *Framebuffer;
+    if g_term_wid == 0 || (*fb).base == 0 { return; }
+    var i: u64 = 0;
+    while i < WM_MAX_WINDOWS {
+        if (*wm).windows[i].active != 0 && (*wm).windows[i].id == g_term_wid {
+            let wx = (*wm).windows[i].x;
+            let wy = (*wm).windows[i].y;
+            let ww = (*wm).windows[i].w;
+            let wh = (*wm).windows[i].h;
+            if (*wm).windows[i].visible != 0 && ww > 24 && wh > 48 {
+                let tx = wx + 8;
+                let ty = wy + 30;
+                let tw = ww - 16;
+                let th = wh - 38;
+                if (*term).x != tx || (*term).y != ty || (*term).w != tw || (*term).h != th {
+                    fb_term_init(term, tx, ty, tw, th, 1, 0x00E6EDF3, 0x000F172A);
+                }
+            } else {
+                (*term).active = 0;
+            }
+            return;
+        }
+        i += 1;
+    }
+    (*term).active = 0;
+}
+
+unsafe func process_gui_mouse_events() -> void {
+    let mouse = (&raw mut g_mouse_raw as u64) as *mut MouseState;
+    let wm = (&raw mut g_wm_raw as u64) as *mut WmDesktop;
+    let fb = (&raw mut g_fb_raw as u64) as *Framebuffer;
+    let term = (&raw mut g_term_raw as u64) as *mut FbTerminal;
+
+    var ev = MouseEvent { x: 0, y: 0, dx: 0, dy: 0, buttons: 0, changed: 0, pad: 0 };
+    var had_ev = false;
+    var need_redraw = false;
+    var last_x: u32 = (*wm).cursor_x;
+    var last_y: u32 = (*wm).cursor_y;
+
+    while mouse_pop_event(mouse, &raw mut ev) {
+        had_ev = true;
+        var mx: u32 = 0;
+        var my: u32 = 0;
+        if ev.x > 0 { mx = ev.x as u32; }
+        if ev.y > 0 { my = ev.y as u32; }
+        last_x = mx;
+        last_y = my;
+        if g_fb_gui_ready != 0 {
+            if wm_handle_mouse_move(wm, mx, my, ev.buttons as u32, (*fb).width, (*fb).height) {
+                need_redraw = true;
+            }
+        }
+    }
+
+    if !had_ev || g_fb_gui_ready == 0 || (*fb).base == 0 { return; }
+    if need_redraw {
+        wm_cursor_hide(wm, fb);
+        wm_render(wm as *WmDesktop, fb);
+        sync_term_to_window();
+        if (*term).active != 0 {
+            fb_term_clear(term, fb);
+            fb_term_putc(term, fb, 97); fb_term_putc(term, fb, 107); fb_term_putc(term, fb, 115);
+            fb_term_putc(term, fb, 117); fb_term_putc(term, fb, 109); fb_term_putc(term, fb, 62); fb_term_putc(term, fb, 32);
+        }
+        wm_cursor_show(wm, fb);
+    } else {
+        wm_cursor_move(wm, fb, last_x, last_y);
+    }
+}
+
 unsafe func shell_loop() -> never {
     copy_str_to_ptr((&raw mut g_cwd_buf[0] as u64) as *mut u8, "/", 64);
     load_system_identity();
     var cmd_len: u64 = 0;
     let kbd = (&raw mut g_kbd_raw as u64) as *mut KeyboardState;
+    let mouse = (&raw mut g_mouse_raw as u64) as *mut MouseState;
 
     shell_print_welcome();
-    con_write("\n[AKSUM OS 0.9] Interactive shell ready. Type 'help'.\naksum> ");
+    con_write("\n[AKSUM OS 0.9] Interactive shell ready. Type 'help' or 'input'.\naksum> ");
     while g_shell_running != 0 {
+        // Bounded safety drain in case a hypervisor leaves an unserviced byte in i8042
+        if (inb(PS2_STATUS_PORT) & PS2_STS_OBF) != 0 {
+            cli();
+            ps2_drain_controller(kbd, mouse);
+            sti();
+        }
+        process_gui_mouse_events();
+
         var ch: i32 = kbd_pop_char(kbd);
         if ch < 0 {
             ch = serial_getc_nonblock(COM1_PORT);
@@ -2897,6 +3098,11 @@ unsafe func shell_loop() -> never {
                 serial_putc(COM1_PORT, 8);
                 serial_putc(COM1_PORT, 32);
                 serial_putc(COM1_PORT, 8);
+                if g_fb_gui_ready != 0 {
+                    fb_gui_hide_cursor();
+                    fb_gui_putc_unlocked(8);
+                    fb_gui_show_cursor();
+                }
             }
         } else if b >= 32 && b < 127 && cmd_len < 158 {
             g_cmd_buf[cmd_len] = b;
@@ -2929,7 +3135,7 @@ pub func kernel_main() -> never {
 
         setup_idt();
         pic_remap(32, 40);
-        pic_mask_all_except_timer_kbd();
+        pic_enable_timer_kbd_mouse();
         pit_init(100);
 
         // Stage 3: CPUID Vendor/Features + High-Res Clock & Event Queue
@@ -3056,9 +3262,14 @@ pub func kernel_main() -> never {
         debug_init(dbg);
         debug_register_sym(dbg, 0xffffffff80000000, 4096, 1, "_start" as *u8);
 
-        // Stage 7: Preemptive Scheduler + 3 Independent Worker Tasks (P1)
+        // Stage 7: Preemptive Scheduler + PS/2 Keyboard & Mouse + 3 Worker Tasks (P1)
         let kbd = (&raw mut g_kbd_raw as u64) as *mut KeyboardState;
         kbd_init(kbd);
+        let mouse = (&raw mut g_mouse_raw as u64) as *mut MouseState;
+        let ps2_mouse_ok = ps2_init_controller_and_mouse(mouse, 1024, 768);
+        con_write("[INPUT] PS/2 controller ready (IRQ1=kbd, IRQ12=mouse, mouse_present=");
+        con_u64(ps2_mouse_ok as u64);
+        con_write(")\n");
         let sched = (&raw mut g_sched_raw as u64) as *mut Scheduler;
         sched_init(sched);
         let pt = (&raw mut g_proc_raw as u64) as *mut ProcTable;
@@ -3248,21 +3459,40 @@ pub func kernel_main() -> never {
         pkg_init(pkg);
         con_write("[BOOT] Services active: "); con_u64(svc_up as u64); con_write("\n");
 
-        // Stage 13: Framebuffer & Compositor (graceful headless fallback)
+        // Stage 13: Framebuffer, Compositor, Scrolling Terminal & Software Arrow Cursor
         let fb = (&raw mut g_fb_raw as u64) as *mut Framebuffer;
         let desktop = (&raw mut g_desktop_raw as u64) as *mut DesktopState;
         desktop_init(desktop);
         let wm = (&raw mut g_wm_raw as u64) as *mut WmDesktop;
         wm_init(wm);
+        let term = (&raw mut g_term_raw as u64) as *mut FbTerminal;
+        (*term).active = 0;
         if limine_fb_req.response != 0 {
             let fresp = limine_fb_req.response as *LimineFramebufferResponse;
             if (*fresp).framebuffer_count > 0 && (*fresp).framebuffers_ptr != 0 {
                 let fb0 = volatile_read64((*fresp).framebuffers_ptr as *u8) as *LimineFramebuffer;
                 if fb0 != null && (*fb0).address != 0 {
-                    fb_init(fb, (*fb0).address, (*fb0).width as u32, (*fb0).height as u32, (*fb0).pitch as u32, (*fb0).bpp);
-                    wm_create_window(wm, 40, 40, 560, 320, "AKSUM OS 0.9 Terminal");
-                    wm_notify(wm, "ሰላም OS 0.9", "SMP + TLS 1.3 Ready", 200);
+                    let fw = (*fb0).width as u32;
+                    let fh = (*fb0).height as u32;
+                    fb_init(fb, (*fb0).address, fw, fh, (*fb0).pitch as u32, (*fb0).bpp);
+                    wm_set_screen_bounds(wm, fw, fh, true);
+                    mouse_set_bounds(mouse, fw, fh, true);
+                    var tw: u32 = 560;
+                    var th: u32 = 320;
+                    if fw > 120 { tw = fw - 72; }
+                    if fh > 140 { th = fh - 84; }
+                    g_term_wid = wm_create_window(wm, 36, 32, tw, th, "AKSUM OS 0.9 Terminal");
+                    wm_notify(wm, "ሰላም OS 0.9", "PS/2 + TLS 1.3", 200);
                     wm_render(wm as *WmDesktop, fb as *Framebuffer);
+                    if tw > 24 && th > 48 {
+                        fb_term_init(term, 44, 62, tw - 16, th - 38, 1, 0x00E6EDF3, 0x000F172A);
+                    }
+                    g_fb_gui_ready = 1;
+                    wm_cursor_show(wm, fb as *Framebuffer);
+                    con_write("[FB] GUI active "); con_u64(fw as u64);
+                    con_write("x"); con_u64(fh as u64);
+                    con_write("x"); con_u64((*fb0).bpp as u64);
+                    con_write(" (cursor centered)\n");
                 }
             }
         }

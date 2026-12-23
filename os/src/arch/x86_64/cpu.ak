@@ -241,6 +241,13 @@ pub unsafe func pic_mask_all_except_timer_kbd() -> void {
     outb(0xA1, 0xFF);
 }
 
+pub unsafe func pic_enable_timer_kbd_mouse() -> void {
+    // Master PIC: unmask IRQ0 (PIT timer), IRQ1 (PS/2 keyboard), IRQ2 (cascade to slave PIC)
+    // Slave PIC : unmask IRQ12 (PS/2 mouse, bit 4 on slave)
+    outb(0x21, 0xF8);
+    outb(0xA1, 0xEF);
+}
+
 pub unsafe func pic_send_eoi(irq: u8) -> void {
     if irq >= 8 { outb(0xA0, 0x20); }
     outb(0x20, 0x20);

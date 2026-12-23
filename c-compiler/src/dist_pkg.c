@@ -7,18 +7,21 @@
 #include "project.h"
 #include "sha256.h"
 #include "toolchain.h"
+#include "ak_platform.h"
 
 #include <ctype.h>
+#if !defined(_WIN32)
 #include <dirent.h>
-#include <errno.h>
 #include <libgen.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+#endif
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
-#include <unistd.h>
 
 /* ---- Internal path & file helpers ---- */
 
@@ -113,7 +116,7 @@ static bool dp_dir_on_path(const char *dir) {
     char *copy = ak_strdup(path_env);
     char *saveptr = NULL;
     bool found = false;
-    for (char *tok = strtok_r(copy, ":", &saveptr); tok != NULL; tok = strtok_r(NULL, ":", &saveptr)) {
+    for (char *tok = strtok_r(copy, AK_PATH_LIST_SEP, &saveptr); tok != NULL; tok = strtok_r(NULL, AK_PATH_LIST_SEP, &saveptr)) {
         if (!tok[0]) continue;
         char tok_canon[4096];
         char *trp = realpath(tok, NULL);

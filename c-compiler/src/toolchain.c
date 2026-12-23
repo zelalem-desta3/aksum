@@ -1,15 +1,18 @@
 #define _POSIX_C_SOURCE 200809L
 #include "toolchain.h"
+#include "ak_platform.h"
 #include "mem.h"
 #include <errno.h>
-#include <libgen.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <libgen.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
@@ -29,18 +32,30 @@ static bool is_regular_file(const char *path) {
 
 bool toolchain_find_exe(const char *name, char *out_buf, size_t out_sz) {
     if (!name || !out_buf || out_sz == 0) return false;
-    if (strchr(name, '/') != NULL) {
+    if (strchr(name, '/') != NULL || strchr(name, '\\') != NULL) {
         if (is_executable_file(name)) {
             snprintf(out_buf, out_sz, "%s", name);
             return true;
         }
+#if defined(_WIN32)
+        char with_exe[4096];
+        snprintf(with_exe, sizeof(with_exe), "%s.exe", name);
+        if (is_executable_file(with_exe)) {
+            snprintf(out_buf, out_sz, "%s", with_exe);
+            return true;
+        }
+#endif
         return false;
     }
     const char *path_env = getenv("PATH");
+#if defined(_WIN32)
+    if (!path_env) path_env = "";
+#else
     if (!path_env) path_env = "/usr/local/bin:/usr/bin:/bin";
+#endif
     char *copy = ak_strdup(path_env);
     char *saveptr = NULL;
-    for (char *dir = strtok_r(copy, ":", &saveptr); dir != NULL; dir = strtok_r(NULL, ":", &saveptr)) {
+    for (char *dir = strtok_r(copy, AK_PATH_LIST_SEP, &saveptr); dir != NULL; dir = strtok_r(NULL, AK_PATH_LIST_SEP, &saveptr)) {
         if (dir[0] == '\0') continue;
         char candidate[4096];
         int n = snprintf(candidate, sizeof(candidate), "%s/%s", dir, name);
@@ -49,6 +64,14 @@ bool toolchain_find_exe(const char *name, char *out_buf, size_t out_sz) {
             free(copy);
             return true;
         }
+#if defined(_WIN32)
+        n = snprintf(candidate, sizeof(candidate), "%s/%s.exe", dir, name);
+        if (n > 0 && (size_t)n < sizeof(candidate) && is_executable_file(candidate)) {
+            snprintf(out_buf, out_sz, "%s", candidate);
+            free(copy);
+            return true;
+        }
+#endif
     }
     free(copy);
     return false;
@@ -58,6 +81,9 @@ bool toolchain_get_self_exe(const char *argv0, char *out_buf, size_t out_sz) {
     if (!out_buf || out_sz == 0) return false;
     out_buf[0] = '\0';
 #if defined(_WIN32)
+    if (ak_win32_get_self_exe(out_buf, out_sz)) {
+        return true;
+    }
     if (argv0 && argv0[0]) {
         snprintf(out_buf, out_sz, "%s", argv0);
         return true;
@@ -127,6 +153,18 @@ bool toolchain_find_runtime_lib(const char *argv0, char *out_buf, size_t out_sz)
 }
 
 static bool run_exec_wait(const char *exe_path, char *const argv[], int *out_exit_code, DiagList *diags) {
+#if defined(_WIN32)
+    char err_buf[512];
+    err_buf[0] = '\0';
+    int code = 0;
+    if (!ak_win32_spawn_wait(exe_path, argv, &code, err_buf, sizeof(err_buf))) {
+        diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0, "%s",
+                 err_buf[0] ? err_buf : "Failed to launch process");
+        return false;
+    }
+    if (out_exit_code) *out_exit_code = code;
+    return true;
+#else
     pid_t pid = fork();
     if (pid < 0) {
         diag_add(diags, DIAG_ERROR, STAGE_TOOLCHAIN, 0, 0,
@@ -158,21 +196,26 @@ static bool run_exec_wait(const char *exe_path, char *const argv[], int *out_exi
         return false;
     }
     return false;
+#endif
 }
 
 bool toolchain_make_temp_dir(char *out_buf, size_t out_sz, DiagList *diags) {
+    char clean_base[512];
+#if defined(_WIN32)
+    ak_win32_get_temp_base(clean_base, sizeof(clean_base));
+#else
     const char *base = getenv("TMPDIR");
     if (!base || !base[0]) base = "/tmp";
-    char clean_base[512];
     snprintf(clean_base, sizeof(clean_base), "%s", base);
     size_t blen = strlen(clean_base);
     while (blen > 1 && clean_base[blen - 1] == '/') {
         clean_base[--blen] = '\0';
     }
+#endif
     char tmpl[576];
     int n = snprintf(tmpl, sizeof(tmpl), "%s/aksum_XXXXXX", clean_base);
     if (n < 0 || (size_t)n >= sizeof(tmpl)) {
-        snprintf(tmpl, sizeof(tmpl), "/tmp/aksum_XXXXXX");
+        snprintf(tmpl, sizeof(tmpl), "aksum_XXXXXX");
     }
     char *dir = mkdtemp(tmpl);
     if (!dir) {

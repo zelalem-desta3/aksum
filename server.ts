@@ -10,7 +10,22 @@ const execFileAsync = promisify(execFile);
 
 const ROOT_DIR = process.cwd();
 const WORKSPACE_ROOT = path.resolve(ROOT_DIR, '.studio_workspace');
-const AKSUM_BIN = path.resolve(ROOT_DIR, 'c-compiler/build/aksum');
+function resolveAksumBin(): string {
+  if (process.platform === 'win32') {
+    const winCandidates = [
+      path.resolve(ROOT_DIR, 'dist/windows-x64/aksum.exe'),
+      path.resolve(ROOT_DIR, 'c-compiler/build-win64/aksum.exe'),
+      path.resolve(ROOT_DIR, 'c-compiler/build/aksum.exe'),
+    ];
+    for (const candidate of winCandidates) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return winCandidates[1];
+  }
+  return path.resolve(ROOT_DIR, 'c-compiler/build/aksum');
+}
+
+const AKSUM_BIN = resolveAksumBin();
 const STD_DIR = path.resolve(ROOT_DIR, 'lib/std');
 const PORT = Number(process.env.PORT || 3000);
 const STUDIO_TOKEN = (process.env.AKSUM_STUDIO_TOKEN || '').trim();
@@ -271,6 +286,7 @@ let aksumBuildPromise: Promise<boolean> | null = null;
 
 async function ensureAksumBuilt(): Promise<boolean> {
   if (fs.existsSync(AKSUM_BIN)) return true;
+  if (process.platform === 'win32') return false;
   if (!aksumBuildPromise) {
     aksumBuildPromise = (async () => {
       try {

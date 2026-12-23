@@ -58,10 +58,10 @@ pub func fb_fill_rect(fb: *Framebuffer, x: u32, y: u32, w: u32, h: u32, color: u
     if fb == null { return; }
     unsafe {
         if (*fb).base == 0 || x >= (*fb).width || y >= (*fb).height { return; }
-        var max_x = x + w;
-        if max_x > (*fb).width { max_x = (*fb).width; }
-        var max_y = y + h;
-        if max_y > (*fb).height { max_y = (*fb).height; }
+        var max_x = (*fb).width;
+        if w < (*fb).width - x { max_x = x + w; }
+        var max_y = (*fb).height;
+        if h < (*fb).height - y { max_y = y + h; }
         var cy = y;
         while cy < max_y {
             var cx = x;
@@ -145,11 +145,33 @@ pub func glyph_5x7(ch: u8) -> u64 {
     if c == 90 { return (0x61 << 0) | (0x51 << 7) | (0x49 << 14) | (0x45 << 21) | (0x43 << 28); } // Z
     // Punctuation
     if ch == 33 { return (0x5F << 14); } // !
+    if ch == 34 { return (0x07 << 7) | (0x07 << 21); } // "
+    if ch == 35 { return (0x14 << 0) | (0x7F << 7) | (0x14 << 14) | (0x7F << 21) | (0x14 << 28); } // #
+    if ch == 36 { return (0x24 << 0) | (0x2A << 7) | (0x7F << 14) | (0x2A << 21) | (0x12 << 28); } // $
+    if ch == 37 { return (0x23 << 0) | (0x13 << 7) | (0x08 << 14) | (0x64 << 21) | (0x62 << 28); } // %
+    if ch == 38 { return (0x36 << 0) | (0x49 << 7) | (0x55 << 14) | (0x22 << 21) | (0x50 << 28); } // &
+    if ch == 39 { return (0x07 << 14); } // '
+    if ch == 40 { return (0x1C << 7) | (0x22 << 14) | (0x41 << 21); } // (
+    if ch == 41 { return (0x41 << 7) | (0x22 << 14) | (0x1C << 21); } // )
+    if ch == 42 { return (0x14 << 0) | (0x08 << 7) | (0x3E << 14) | (0x08 << 21) | (0x14 << 28); } // *
     if ch == 43 { return (0x08 << 0) | (0x08 << 7) | (0x3E << 14) | (0x08 << 21) | (0x08 << 28); } // +
+    if ch == 44 { return (0x40 << 7) | (0x30 << 14); } // ,
+    if ch == 59 { return (0x40 << 7) | (0x36 << 14); } // ;
+    if ch == 60 { return (0x08 << 0) | (0x14 << 7) | (0x22 << 14) | (0x41 << 21); } // <
     if ch == 61 { return (0x14 << 7) | (0x14 << 14) | (0x14 << 21); } // =
-    if ch == 95 { return (0x40 << 0) | (0x40 << 7) | (0x40 << 14) | (0x40 << 21) | (0x40 << 28); } // _
+    if ch == 62 { return (0x41 << 7) | (0x22 << 14) | (0x14 << 21) | (0x08 << 28); } // >
+    if ch == 63 { return (0x02 << 0) | (0x01 << 7) | (0x51 << 14) | (0x09 << 21) | (0x06 << 28); } // ?
+    if ch == 64 { return (0x3E << 0) | (0x41 << 7) | (0x5D << 14) | (0x55 << 21) | (0x1E << 28); } // @
     if ch == 91 { return (0x7F << 7) | (0x41 << 14); } // [
+    if ch == 92 { return (0x02 << 0) | (0x04 << 7) | (0x08 << 14) | (0x10 << 21) | (0x20 << 28); } // \
     if ch == 93 { return (0x41 << 7) | (0x7F << 14); } // ]
+    if ch == 94 { return (0x04 << 0) | (0x02 << 7) | (0x01 << 14) | (0x02 << 21) | (0x04 << 28); } // ^
+    if ch == 95 { return (0x40 << 0) | (0x40 << 7) | (0x40 << 14) | (0x40 << 21) | (0x40 << 28); } // _
+    if ch == 96 { return (0x01 << 7) | (0x02 << 14); } // `
+    if ch == 123 { return (0x08 << 0) | (0x36 << 7) | (0x41 << 14); } // {
+    if ch == 124 { return (0x7F << 14); } // |
+    if ch == 125 { return (0x41 << 14) | (0x36 << 21) | (0x08 << 28); } // }
+    if ch == 126 { return (0x08 << 0) | (0x04 << 7) | (0x08 << 14) | (0x10 << 21) | (0x08 << 28); } // ~
     // Fallback box glyph
     return (0x7F << 0) | (0x41 << 7) | (0x41 << 14) | (0x41 << 21) | (0x7F << 28);
 }
@@ -193,6 +215,15 @@ pub func fb_console_putc(fb: *mut Framebuffer, ch: u8) -> void {
             (*fb).cursor_col = 0;
             return;
         }
+        if ch == 8 || ch == 127 {
+            if (*fb).cursor_col > 0 {
+                (*fb).cursor_col -= 1;
+                let px = (*fb).cursor_col * cell_w;
+                let py = (*fb).cursor_row * cell_h;
+                fb_fill_rect(fb as *Framebuffer, px, py, cell_w, cell_h, (*fb).bg_color);
+            }
+            return;
+        }
         let px = (*fb).cursor_col * cell_w;
         let py = (*fb).cursor_row * cell_h;
         fb_draw_char(fb as *Framebuffer, px, py, ch, (*fb).fg_color, (*fb).bg_color, 2);
@@ -201,6 +232,132 @@ pub func fb_console_putc(fb: *mut Framebuffer, ch: u8) -> void {
             (*fb).cursor_col = 0;
             (*fb).cursor_row += 1;
             if (*fb).cursor_row >= rows { (*fb).cursor_row = 0; }
+        }
+    }
+}
+
+// ---------- Windowed Scrolling Terminal Viewport ----------
+@repr(C)
+pub struct FbTerminal {
+    pub active: u32,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub scale: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub col: u32,
+    pub row: u32,
+    pub fg_color: u32,
+    pub bg_color: u32,
+}
+
+pub func fb_term_init(t: *mut FbTerminal, x: u32, y: u32, w: u32, h: u32, scale: u32, fg: u32, bg: u32) -> void {
+    if t == null { return; }
+    var sc: u32 = scale;
+    if sc == 0 { sc = 1; }
+    let cw: u32 = 6 * sc;
+    let ch: u32 = 9 * sc;
+    unsafe {
+        (*t).x = x;
+        (*t).y = y;
+        (*t).w = w;
+        (*t).h = h;
+        (*t).scale = sc;
+        (*t).cols = w / cw;
+        (*t).rows = h / ch;
+        (*t).col = 0;
+        (*t).row = 0;
+        (*t).fg_color = fg;
+        (*t).bg_color = bg;
+        if (*t).cols > 0 && (*t).rows > 0 { (*t).active = 1; } else { (*t).active = 0; }
+    }
+}
+
+pub func fb_term_clear(t: *mut FbTerminal, fb: *Framebuffer) -> void {
+    if t == null || fb == null { return; }
+    unsafe {
+        if (*t).active == 0 { return; }
+        fb_fill_rect(fb, (*t).x, (*t).y, (*t).w, (*t).h, (*t).bg_color);
+        (*t).col = 0;
+        (*t).row = 0;
+    }
+}
+
+pub func fb_term_scroll_up(t: *mut FbTerminal, fb: *Framebuffer) -> void {
+    if t == null || fb == null { return; }
+    unsafe {
+        if (*t).active == 0 || (*fb).base == 0 || (*t).rows < 2 { return; }
+        let line_h: u32 = 9 * (*t).scale;
+        let copy_h: u32 = ((*t).rows - 1) * line_h;
+        var row_y: u32 = 0;
+        while row_y < copy_h {
+            let dst_y = (*t).y + row_y;
+            let src_y = dst_y + line_h;
+            if src_y >= (*fb).height { break; }
+            let dst_row = (*fb).base + (dst_y as u64) * ((*fb).pitch as u64) + ((*t).x as u64) * 4;
+            let src_row = (*fb).base + (src_y as u64) * ((*fb).pitch as u64) + ((*t).x as u64) * 4;
+            var px: u32 = 0;
+            while px < (*t).w && (*t).x + px < (*fb).width {
+                let c = volatile_read32((src_row + (px as u64) * 4) as *u8);
+                volatile_write32((dst_row + (px as u64) * 4) as *u8, c);
+                px += 1;
+            }
+            row_y += 1;
+        }
+        fb_fill_rect(fb, (*t).x, (*t).y + copy_h, (*t).w, line_h, (*t).bg_color);
+        (*t).row = (*t).rows - 1;
+        (*t).col = 0;
+    }
+}
+
+pub func fb_term_putc(t: *mut FbTerminal, fb: *Framebuffer, ch: u8) -> void {
+    if t == null || fb == null { return; }
+    unsafe {
+        if (*t).active == 0 || (*fb).base == 0 { return; }
+        let cw: u32 = 6 * (*t).scale;
+        let lh: u32 = 9 * (*t).scale;
+        if ch == 13 {
+            (*t).col = 0;
+            return;
+        }
+        if ch == 10 {
+            (*t).col = 0;
+            (*t).row += 1;
+            if (*t).row >= (*t).rows {
+                fb_term_scroll_up(t, fb);
+            }
+            return;
+        }
+        if ch == 8 || ch == 127 {
+            if (*t).col > 0 {
+                (*t).col -= 1;
+                let px = (*t).x + (*t).col * cw;
+                let py = (*t).y + (*t).row * lh;
+                fb_fill_rect(fb, px, py, cw, lh, (*t).bg_color);
+            }
+            return;
+        }
+        if ch == 9 {
+            var sp: u32 = 0;
+            while sp < 4 {
+                fb_term_putc(t, fb, 32);
+                sp += 1;
+            }
+            return;
+        }
+        if ch < 32 { return; }
+        let px = (*t).x + (*t).col * cw;
+        let py = (*t).y + (*t).row * lh;
+        fb_draw_char(fb, px, py, ch, (*t).fg_color, (*t).bg_color, (*t).scale);
+        (*t).col += 1;
+        if (*t).col >= (*t).cols {
+            (*t).col = 0;
+            (*t).row += 1;
+            if (*t).row >= (*t).rows {
+                fb_term_scroll_up(t, fb);
+            }
         }
     }
 }

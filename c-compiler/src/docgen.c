@@ -1,10 +1,13 @@
 #define _XOPEN_SOURCE 700
 #include "tools.h"
+#include "ak_platform.h"
 #include "mem.h"
 #include "project.h"
 #include "source.h"
 #include <ctype.h>
+#if !defined(_WIN32)
 #include <dirent.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

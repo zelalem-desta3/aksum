@@ -4,20 +4,30 @@
 #include "project.h"
 #include "sha256.h"
 #include "toolchain.h"
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
+#include "ak_platform.h"
 #include <ctype.h>
+#if !defined(_WIN32)
 #include <dirent.h>
 #include <dlfcn.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
 #include <errno.h>
 #include <limits.h>
-#include <netdb.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
-#include <unistd.h>
 
 #define AK_EVP_PKEY_ED25519 1087
 
@@ -64,6 +74,9 @@ static bool pkg_crypto_init(void) {
     if (!h) h = dlopen("libcrypto.3.dylib", RTLD_LAZY);
     if (!h) h = dlopen("libcrypto.dylib", RTLD_LAZY);
     if (!h) h = dlopen("/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib", RTLD_LAZY);
+#elif defined(_WIN32)
+    if (!h) h = dlopen("libcrypto-3-x64.dll", RTLD_LAZY);
+    if (!h) h = dlopen("libcrypto-3.dll", RTLD_LAZY);
 #elif defined(__CYGWIN__) || defined(__MSYS__)
     if (!h) h = dlopen("msys-crypto-3.dll", RTLD_LAZY);
     if (!h) h = dlopen("cygcrypto-3.dll", RTLD_LAZY);
@@ -1073,6 +1086,24 @@ static bool pkg_http_request(const char *method, const char *base_url, const cha
     if (end_add < 0 || (size_t)(hlen + end_add) >= sizeof(hdr)) return false;
     hlen += end_add;
 
+#if defined(_WIN32)
+    if (!ak_win32_ensure_winsock()) {
+        fprintf(stderr, "aksum pkg error: WSAStartup failed\n");
+        return false;
+    }
+    typedef SOCKET ak_sock_t;
+#define AK_BAD_SOCK INVALID_SOCKET
+#define AK_SOCK_CLOSE(s) closesocket(s)
+#define AK_SOCK_SEND(s, b, n) send((s), (const char *)(b), (int)(n), 0)
+#define AK_SOCK_RECV(s, b, n) recv((s), (char *)(b), (int)(n), 0)
+#else
+    typedef int ak_sock_t;
+#define AK_BAD_SOCK (-1)
+#define AK_SOCK_CLOSE(s) close(s)
+#define AK_SOCK_SEND(s, b, n) write((s), (b), (n))
+#define AK_SOCK_RECV(s, b, n) read((s), (b), (n))
+#endif
+
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_socktype = SOCK_STREAM;
@@ -1082,35 +1113,41 @@ static bool pkg_http_request(const char *method, const char *base_url, const cha
         fprintf(stderr, "aksum pkg error: cannot resolve registry host '%s:%s'\n", host, port);
         return false;
     }
-    int fd = -1;
+    ak_sock_t fd = AK_BAD_SOCK;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
         fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) continue;
+        if (fd == AK_BAD_SOCK) continue;
+#if defined(_WIN32)
+        DWORD timeout_ms = 15000;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));
+#else
         struct timeval tv;
         tv.tv_sec = 15;
         tv.tv_usec = 0;
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
-        close(fd);
-        fd = -1;
+#endif
+        if (connect(fd, ai->ai_addr, (int)ai->ai_addrlen) == 0) break;
+        AK_SOCK_CLOSE(fd);
+        fd = AK_BAD_SOCK;
     }
     freeaddrinfo(res);
-    if (fd < 0) {
+    if (fd == AK_BAD_SOCK) {
         fprintf(stderr, "aksum pkg error: cannot connect to registry '%s:%s'\n", host, port);
         return false;
     }
 
     size_t sent = 0;
     while (sent < (size_t)hlen) {
-        ssize_t w = write(fd, hdr + sent, (size_t)hlen - sent);
-        if (w <= 0) { close(fd); return false; }
+        long w = (long)AK_SOCK_SEND(fd, hdr + sent, (size_t)hlen - sent);
+        if (w <= 0) { AK_SOCK_CLOSE(fd); return false; }
         sent += (size_t)w;
     }
     sent = 0;
     while (sent < req_len) {
-        ssize_t w = write(fd, req_body + sent, req_len - sent);
-        if (w <= 0) { close(fd); return false; }
+        long w = (long)AK_SOCK_SEND(fd, req_body + sent, req_len - sent);
+        if (w <= 0) { AK_SOCK_CLOSE(fd); return false; }
         sent += (size_t)w;
     }
 
@@ -1118,22 +1155,28 @@ static bool pkg_http_request(const char *method, const char *base_url, const cha
     uint8_t *raw = (uint8_t *)ak_malloc(cap);
     for (;;) {
         if (total + 16384 >= cap) {
-            if (cap > (64u * 1024u * 1024u)) { free(raw); close(fd); return false; }
+            if (cap > (64u * 1024u * 1024u)) { free(raw); AK_SOCK_CLOSE(fd); return false; }
             cap *= 2;
             raw = (uint8_t *)ak_realloc(raw, cap);
         }
-        ssize_t r = read(fd, raw + total, cap - total - 1);
+        long r = (long)AK_SOCK_RECV(fd, raw + total, cap - total - 1);
         if (r < 0) {
+#if !defined(_WIN32)
             if (errno == EINTR) continue;
+#endif
             free(raw);
-            close(fd);
+            AK_SOCK_CLOSE(fd);
             return false;
         }
         if (r == 0) break;
         total += (size_t)r;
     }
-    close(fd);
+    AK_SOCK_CLOSE(fd);
     raw[total] = '\0';
+#undef AK_BAD_SOCK
+#undef AK_SOCK_CLOSE
+#undef AK_SOCK_SEND
+#undef AK_SOCK_RECV
 
     const char *sep = strstr((const char *)raw, "\r\n\r\n");
     if (!sep) {

@@ -25,15 +25,21 @@ pub func kbd_init(k: *mut KeyboardState) -> void {
     }
 }
 
-func kbd_push(k: *mut KeyboardState, ch: u8) -> void {
+func kbd_push_tracked(k: *mut KeyboardState, ch: u8, overflow_drops: *mut u64) -> void {
     if ch == 0 { return; }
     unsafe {
         let next = ((*k).head + 1) & 63;
         if next != (*k).tail {
             (*k).buf[(*k).head as u64] = ch;
             (*k).head = next;
+        } else if overflow_drops != null {
+            *overflow_drops += 1;
         }
     }
+}
+
+func kbd_push(k: *mut KeyboardState, ch: u8) -> void {
+    kbd_push_tracked(k, ch, null);
 }
 
 pub func kbd_pop_char(k: *mut KeyboardState) -> i32 {
@@ -93,6 +99,8 @@ func scancode_set1_lookup(code: u8, shift: bool) -> u8 {
     if code == 0x26 { return 108; } // l
     if code == 0x27 { return pick_u8(shift, 58, 59); }
     if code == 0x28 { return pick_u8(shift, 34, 39); }
+    if code == 0x29 { return pick_u8(shift, 126, 96); } // ` / ~
+    if code == 0x2B { return pick_u8(shift, 124, 92); } // \ / |
     // ZXCV row
     if code == 0x2C { return 122; } // z
     if code == 0x2D { return 120; } // x
@@ -108,9 +116,41 @@ func scancode_set1_lookup(code: u8, shift: bool) -> u8 {
     return 0;
 }
 
-pub func kbd_process_scancode(k: *mut KeyboardState, sc: u8) -> u8 {
+pub func kbd_process_scancode_ex(
+    k: *mut KeyboardState,
+    sc: u8,
+    ext_prefix: *mut u8,
+    overflow_drops: *mut u64
+) -> u8 {
     if k == null { return 0; }
     unsafe {
+        // Ignore PS/2 ACK (0xFA) / resend / BAT completion bytes if seen on port 0x60
+        if sc == 0xFA || sc == 0xFE || sc == 0xAA {
+            if sc == 0xAA && (ext_prefix == null || *ext_prefix == 0) {
+                // Note: 0xAA is also Left Shift break in Set 1; always clear shift_down!
+                (*k).shift_down = 0;
+            }
+            return 0;
+        }
+        // Extended E0 prefix handling (Right Ctrl/Alt, Arrows, Delete, Numpad Enter/Slash)
+        if sc == 0xE0 {
+            if ext_prefix != null { *ext_prefix = 1; }
+            return 0;
+        }
+        if ext_prefix != null && *ext_prefix != 0 {
+            *ext_prefix = 0;
+            if sc == 0x1D { (*k).ctrl_down = 1; return 0; }
+            if sc == 0x9D { (*k).ctrl_down = 0; return 0; }
+            if sc == 0x38 { (*k).alt_down = 1; return 0; }
+            if sc == 0xB8 { (*k).alt_down = 0; return 0; }
+            if (sc & 0x80) != 0 { return 0; }
+            if sc == 0x1C { kbd_push_tracked(k, 10, overflow_drops); return 10; }   // Keypad Enter
+            if sc == 0x35 { kbd_push_tracked(k, 47, overflow_drops); return 47; }   // Keypad '/'
+            if sc == 0x53 { kbd_push_tracked(k, 127, overflow_drops); return 127; } // Delete
+            // Arrows/Home/End/PgUp/PgDn ignored as plain ASCII so they never emit stray bytes
+            return 0;
+        }
+
         if sc == 0x2A || sc == 0x36 { (*k).shift_down = 1; return 0; }
         if sc == 0xAA || sc == 0xB6 { (*k).shift_down = 0; return 0; }
         if sc == 0x1D { (*k).ctrl_down = 1; return 0; }
@@ -133,13 +173,20 @@ pub func kbd_process_scancode(k: *mut KeyboardState, sc: u8) -> u8 {
         if (*k).ctrl_down != 0 && (ch == 99 || ch == 67) {
             ch = 3; // ETX / Ctrl+C
         }
-        if ch != 0 { kbd_push(k, ch); }
+        if ch != 0 { kbd_push_tracked(k, ch, overflow_drops); }
         return ch;
     }
 }
 
+pub func kbd_process_scancode(k: *mut KeyboardState, sc: u8) -> u8 {
+    return kbd_process_scancode_ex(k, sc, null, null);
+}
+
 pub unsafe func kbd_poll_ps2(k: *mut KeyboardState) -> u8 {
-    if (inb(0x64) & 0x01) == 0 { return 0; }
+    let st = inb(0x64);
+    if (st & 0x01) == 0 { return 0; }
+    // Do NOT consume PS/2 auxiliary (mouse) bytes as keyboard scancodes!
+    if (st & 0x20) != 0 { return 0; }
     let sc = inb(0x60);
     return kbd_process_scancode(k, sc);
 }

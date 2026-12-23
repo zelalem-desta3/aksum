@@ -17,9 +17,11 @@ foreach ($d in $Dirs) {
     New-Item -ItemType Directory -Force -Path (Join-Path $StageDir $d) | Out-Null
 }
 
-# Locate compiler binary
+# Locate compiler binary (static MinGW-w64 builds require no MSYS2 DLLs)
 if ([string]::IsNullOrWhiteSpace($CompilerExe)) {
     $candidates = @(
+        (Join-Path $RootDir "dist\windows-x64\aksum.exe"),
+        (Join-Path $RootDir "c-compiler\build-win64\aksum.exe"),
         (Join-Path $RootDir "c-compiler\build\aksum.exe"),
         (Join-Path $RootDir "dist\AKSUM\bin\aksum.exe")
     )
@@ -29,7 +31,7 @@ if ([string]::IsNullOrWhiteSpace($CompilerExe)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($CompilerExe) -or !(Test-Path $CompilerExe)) {
-    throw "Could not find Windows aksum.exe binary. Build c-compiler under MSYS2/MinGW or pass -CompilerExe <path>."
+    throw "Could not find Windows aksum.exe binary. Build with 'make -C c-compiler windows' or pass -CompilerExe <path>."
 }
 
 Copy-Item $CompilerExe (Join-Path $StageDir "bin\aksum.exe") -Force
@@ -43,9 +45,16 @@ if (-not [string]::IsNullOrWhiteSpace($ExtraDllsDir) -and (Test-Path $ExtraDllsD
     }
 }
 
-$RtLib = Join-Path $RootDir "c-compiler\build\libaksum_rt.a"
-if (Test-Path $RtLib) {
-    Copy-Item $RtLib (Join-Path $StageDir "lib\libaksum_rt.a") -Force
+$RtLibCandidates = @(
+    (Join-Path $RootDir "dist\windows-x64\lib\libaksum_rt.a"),
+    (Join-Path $RootDir "c-compiler\build-win64\libaksum_rt.a"),
+    (Join-Path $RootDir "c-compiler\build\libaksum_rt.a")
+)
+foreach ($rt in $RtLibCandidates) {
+    if (Test-Path $rt) {
+        Copy-Item $rt (Join-Path $StageDir "lib\libaksum_rt.a") -Force
+        break
+    }
 }
 
 Copy-Item (Join-Path $RootDir "lib\std\*.ak") (Join-Path $StageDir "std") -Force

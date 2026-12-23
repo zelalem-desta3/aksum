@@ -45,7 +45,22 @@ LIB_SRCS := \
 	src/dap.c \
 	src/lsp.c \
 	src/os_cmd.c \
-	src/dist_pkg.c
+	src/dist_pkg.c \
+	src/platform_win32.c \
+	src/pe64.c \
+	src/codegen_pe64.c
+
+WIN_CC ?= x86_64-w64-mingw32-gcc
+WIN_AR ?= x86_64-w64-mingw32-ar
+WIN_STRIP ?= x86_64-w64-mingw32-strip
+WIN_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -MMD -MP -Iinclude -DWIN32_LEAN_AND_MEAN -ffile-prefix-map=$(CURDIR)/..=.
+WIN_LDFLAGS := -static -lws2_32 -lshell32
+WIN_BUILD_DIR ?= build-win64
+WIN_OBJ_DIR := $(WIN_BUILD_DIR)/obj
+WIN_LIB_OBJS := $(patsubst src/%.c,$(WIN_OBJ_DIR)/%.o,$(LIB_SRCS))
+WIN_RT_OBJ := $(WIN_OBJ_DIR)/runtime.o
+WIN_RT_LIB := $(WIN_BUILD_DIR)/libaksum_rt.a
+WIN_CLI_BIN := $(WIN_BUILD_DIR)/aksum.exe
 
 LIB_OBJS := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(LIB_SRCS))
 SAN_LIB_OBJS := $(patsubst src/%.c,$(SAN_OBJ_DIR)/%.o,$(LIB_SRCS))
@@ -60,7 +75,7 @@ SAN_CLI_BIN := $(BUILD_DIR)/aksum_san
 TEST_BIN := $(BUILD_DIR)/test_compiler
 SAN_TEST_BIN := $(BUILD_DIR)/test_compiler_san
 
-.PHONY: all test test-san clean dist repro-check
+.PHONY: all test test-san clean dist repro-check windows
 
 all: $(CLI_BIN) $(RT_LIB)
 
@@ -118,5 +133,24 @@ repro-check:
 	echo "rt_lib b1=$$r1 r2=$$r2"; \
 	test "$$h1" = "$$h2" && test "$$r1" = "$$r2"
 
+windows: $(WIN_CLI_BIN) $(WIN_RT_LIB)
+
+$(WIN_OBJ_DIR) $(WIN_BUILD_DIR):
+	mkdir -p $@
+
+$(WIN_OBJ_DIR)/%.o: src/%.c | $(WIN_OBJ_DIR)
+	$(WIN_CC) $(WIN_CFLAGS) -c $< -o $@
+
+$(WIN_RT_OBJ): $(RT_SRC) include/runtime.h | $(WIN_OBJ_DIR)
+	$(WIN_CC) $(WIN_CFLAGS) -c $(RT_SRC) -o $(WIN_RT_OBJ)
+
+-include $(WIN_LIB_OBJS:.o=.d) $(WIN_OBJ_DIR)/main.d $(WIN_RT_OBJ:.o=.d)
+
+$(WIN_RT_LIB): $(WIN_RT_OBJ) | $(WIN_BUILD_DIR)
+	$(WIN_AR) rcsD $@ $^
+
+$(WIN_CLI_BIN): $(WIN_LIB_OBJS) $(WIN_OBJ_DIR)/main.o $(WIN_RT_LIB)
+	$(WIN_CC) $(WIN_CFLAGS) $(WIN_LIB_OBJS) $(WIN_OBJ_DIR)/main.o -o $@ $(WIN_LDFLAGS)
+
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BUILD_DIR) $(WIN_BUILD_DIR)

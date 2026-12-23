@@ -4,13 +4,16 @@
 #include "mem.h"
 #include "parser.h"
 #include "source.h"
+#include "ak_platform.h"
+#if !defined(_WIN32)
 #include <libgen.h>
+#include <unistd.h>
+#endif
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 static bool file_exists_regular(const char *path) {
     struct stat st;

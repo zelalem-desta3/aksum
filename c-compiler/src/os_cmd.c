@@ -7,6 +7,7 @@
 #include "semantic.h"
 #include "sha256.h"
 #include "toolchain.h"
+#include "ak_platform.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -14,7 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 static void print_os_usage(void) {
     printf("AKSUM OS Bare-Metal Tooling\n\n");

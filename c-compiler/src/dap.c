@@ -1,5 +1,6 @@
 #define _XOPEN_SOURCE 700
 #include "tools.h"
+#include "ak_platform.h"
 #include "mem.h"
 #include <ctype.h>
 #include <errno.h>
@@ -10,8 +11,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #if defined(__linux__)
+#include <strings.h>
 #include <sys/ptrace.h>
 #include <sys/select.h>
 #include <sys/stat.h>

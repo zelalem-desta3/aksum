@@ -1,9 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 #include "backend.h"
+#include "codegen_pe64.h"
 #include "codegen_wasm.h"
 #include "codegen_x86_64.h"
 #include "mem.h"
 #include "toolchain.h"
+#include "ak_platform.h"
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
@@ -11,8 +13,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 typedef struct {
     char *buf;
@@ -62,6 +66,7 @@ const char *aksum_target_name(AksumTargetArch target) {
         case AK_TARGET_WASM32: return "wasm32";
         case AK_TARGET_X86_64_NONE_ELF: return "x86_64-none-elf";
         case AK_TARGET_X86_64_AKSUM_OS: return "x86_64-aksum-os";
+        case AK_TARGET_X86_64_WINDOWS: return "x86_64-pc-windows-gnu";
     }
     return "unknown";
 }
@@ -142,6 +147,20 @@ bool aksum_resolve_target(const char *triple_or_alias, AksumTargetInfo *out) {
         out->llvm_triple = "wasm32-unknown-unknown";
         out->llvm_datalayout = "e-m:e-p:32:32-i64:64-n32:64-S128";
         out->pointer_size = 4;
+        out->native_supported = true;
+        return true;
+    }
+    if (strcmp(triple_or_alias, "x86_64-pc-windows-gnu") == 0 ||
+        strcmp(triple_or_alias, "x86_64-w64-mingw32") == 0 ||
+        strcmp(triple_or_alias, "x86_64-windows") == 0 ||
+        strcmp(triple_or_alias, "x86_64-win64") == 0 ||
+        strcmp(triple_or_alias, "windows") == 0 ||
+        strcmp(triple_or_alias, "win64") == 0) {
+        out->arch = AK_TARGET_X86_64_WINDOWS;
+        out->canonical_triple = "x86_64-pc-windows-gnu";
+        out->llvm_triple = "x86_64-pc-windows-gnu";
+        out->llvm_datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128";
+        out->pointer_size = 8;
         out->native_supported = true;
         return true;
     }
@@ -766,6 +785,8 @@ bool codegen_llvm_emit_string_for_target(const IRModule *mod, AksumTargetArch ta
         aksum_resolve_target("wasm32-wasi", &tinfo);
     } else if (target == AK_TARGET_WASM32) {
         aksum_resolve_target("wasm32", &tinfo);
+    } else if (target == AK_TARGET_X86_64_WINDOWS) {
+        aksum_resolve_target("x86_64-pc-windows-gnu", &tinfo);
     } else {
         aksum_resolve_target("x86_64-linux-gnu", &tinfo);
     }
@@ -1977,6 +1998,11 @@ bool codegen_llvm_emit_file(const IRModule *mod, const char *out_path, DiagList 
 }
 
 static bool run_exec_tool(char *const argv[]) {
+#if defined(_WIN32)
+    int rc = -1;
+    if (!ak_win32_spawn_wait(argv[0], argv, &rc, NULL, 0)) return false;
+    return rc == 0;
+#else
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
@@ -1986,6 +2012,7 @@ static bool run_exec_tool(char *const argv[]) {
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+#endif
 }
 
 bool codegen_llvm_build(const IRModule *mod, AksumTargetArch target, const char *out_path,
@@ -1994,6 +2021,8 @@ bool codegen_llvm_build(const IRModule *mod, AksumTargetArch target, const char 
     AksumTargetInfo tinfo = {0};
     if (target == AK_TARGET_AARCH64_LINUX || target == AK_TARGET_AARCH64_EXPERIMENTAL) {
         aksum_resolve_target("aarch64-linux-gnu", &tinfo);
+    } else if (target == AK_TARGET_X86_64_WINDOWS) {
+        aksum_resolve_target("x86_64-pc-windows-gnu", &tinfo);
     } else {
         aksum_resolve_target("x86_64-linux-gnu", &tinfo);
     }
@@ -2160,6 +2189,33 @@ static const AksumBackendOps g_wasm_ops = {
     .build_artifact = native_wasm_build
 };
 
+static bool native_win64_emit_asm(const IRModule *mod, AksumTargetArch target,
+                                  const char *out_path, DiagList *diags) {
+    (void)mod; (void)target; (void)out_path;
+    diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0,
+             "Textual assembly is not emitted for direct PE32+ Windows x64 backend (use --emit-llvm for LLVM IR)");
+    return false;
+}
+
+static bool native_win64_build(const AksumBackendCompileRequest *req, DiagList *diags) {
+    if (!req || !req->mod || !req->out_path) return false;
+#if !defined(_WIN32)
+    if (req->run_after_build) {
+        diag_add(diags, DIAG_ERROR, STAGE_CODEGEN, 0, 0,
+                 "Cannot execute Windows PE32+ binary directly on non-Windows host (use 'aksum build --target x86_64-pc-windows-gnu' to cross-compile)");
+        return false;
+    }
+#endif
+    return codegen_pe64_emit_exe(req->mod, req->out_path, diags);
+}
+
+static const AksumBackendOps g_win64_ops = {
+    .name = "x86_64-windows-pe64",
+    .emit_ir_text = codegen_llvm_emit_file_for_target,
+    .emit_asm = native_win64_emit_asm,
+    .build_artifact = native_win64_build
+};
+
 static const AksumBackendOps g_llvm_ops = {
     .name = "llvm",
     .emit_ir_text = codegen_llvm_emit_file_for_target,
@@ -2176,6 +2232,9 @@ const AksumBackendOps *aksum_get_backend_ops(AksumBackendKind backend, AksumTarg
     }
     if (target == AK_TARGET_AARCH64_LINUX || target == AK_TARGET_AARCH64_EXPERIMENTAL) {
         return &g_arm64_ops;
+    }
+    if (target == AK_TARGET_X86_64_WINDOWS) {
+        return &g_win64_ops;
     }
     return &g_x86_64_ops;
 }
