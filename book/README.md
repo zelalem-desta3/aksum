@@ -15,6 +15,7 @@
 2. [The Language Guide](02-language-guide.md) — source files, Unicode, syntax, types, functions, control flow, data structures, modules, ownership, and examples.
 3. [Compiler and Toolchain](03-compiler-and-toolchain.md) — compiler pipeline, native output, linking, targets, standard library, debugging, packages, and AKSUM OS.
 4. [Exercises and Reference](04-exercises-and-reference.md) — test-driven learning, practical projects, troubleshooting, command reference, and release maintenance.
+5. [Source Alphabet and Lexical Grammar](05-source-alphabet-and-lexical-grammar.md) — the compiler's actual Unicode scanner, complete 3.0.1 keyword inventory, Ge'ez punctuation, literals, operators, and token inspection.
 
 ## What AKSUM is
 
