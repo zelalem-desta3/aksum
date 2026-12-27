@@ -1,0 +1,13 @@
+ጨምር "std/io";
+ጨምር "std/collections";
+
+ተግባር main(): int {
+    ለውጥ values = vec_new();
+    vec_push(values, 10);
+    vec_push(values, 20);
+    vec_push(values, 12);
+    io_println(__ak_i_to_str(vec_len(values)));
+    io_println(__ak_i_to_str(vec_get(values, 2)));
+    vec_free(values);
+    ተመለስ 0;
+}
