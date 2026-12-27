@@ -26,6 +26,7 @@
 11. [Memory, Borrowing, and Resource Lifetimes](11-memory-borrowing-and-resource-lifetimes.md) — moves, borrows, lifetime checks, raw pointers, unsafe blocks, Drop, and scope cleanup.
 12. [ABI, C Interoperability, and Linking](12-abi-ffi-and-linking.md) — C-compatible layouts, exports, extern declarations, shared libraries, object files, archives, and freestanding ELF.
 13. [Working Programs and Exercises](13-working-programs-and-exercises.md) — complete Ge'ez-first programs for output, Fibonacci, UTF-8 strings, vectors, and reproducible compiler checks.
+14. [Command-Line and Development Workflow](14-command-line-and-development-workflow.md) — project setup, check/build/run, fmt, lint, token/AST dumps, target selection, debugging, profiling, and release workflow.
 
 ## What AKSUM is
 
