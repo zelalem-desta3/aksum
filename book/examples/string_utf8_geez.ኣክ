@@ -1,0 +1,9 @@
+ጨምር "std/io";
+ጨምር "std/str";
+
+ተግባር main(): int {
+    ለውጥ word: ጽሑፍ = "ሰላም";
+    io_println(__ak_i_to_str(str_byte_len(word)));
+    io_println(__ak_i_to_str(str_char_len(word)));
+    ተመለስ 0;
+}
