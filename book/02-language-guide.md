@@ -199,6 +199,7 @@ The language documentation describes `while` and `for ... in` loops. A conservat
 
 ```aksum
 import "std/io";
+import "std/str";
 
 func main(): int {
     var i: i64 = 1;
