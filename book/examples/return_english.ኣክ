@@ -1,0 +1,5 @@
+// English-keyword equivalent smoke test for AKSUM 3.0.1.
+func main(): int {
+    var total: i64 = 20 + 22;
+    return total - 42;
+}
