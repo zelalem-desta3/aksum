@@ -1,0 +1,5 @@
+// Ge'ez-first compiler smoke test for AKSUM 3.0.1.
+ተግባር main(): int {
+    ለውጥ ቁጥር: i64 = 40 + 2;
+    ተመለስ ቁጥር - 42;
+}
