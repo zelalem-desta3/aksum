@@ -25,3 +25,4 @@
 - [Working Programs and Exercises](13-working-programs-and-exercises.md)
 - [Command-Line and Development Workflow](14-command-line-and-development-workflow.md)
 - [Generics, Pattern Matching, and Closures](15-generics-patterns-and-closures.md)
+- [Testing and Quality Assurance](16-testing-and-quality-assurance.md)
