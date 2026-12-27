@@ -254,6 +254,33 @@ The existing language guide lists the intended precedence families: assignment; 
 
 A precedence table must be checked against the actual expression-parser functions and tests before it is treated as a complete formal specification. The safest teaching habit is to parenthesize mixed operations when a reader might misread the grouping.
 
+### Exact precedence implemented by the current parser
+
+The recursive-descent parser calls the following layers from lowest to highest precedence:
+
+| Level (low to high) | Operators | Parser layer |
+|---:|---|---|
+| 1 | `||` | parse_or |
+| 2 | `&&` | parse_and |
+| 3 | `|` | parse_bit_or |
+| 4 | `^` | parse_bit_xor |
+| 5 | `&` | parse_bit_and |
+| 6 | `==`, `!=` | parse_eq |
+| 7 | `<`, `<=`, `>`, `>=` | parse_cmp |
+| 8 | `<<`, `>>` | parse_shift |
+| 9 | `+`, `-` | parse_add |
+| 10 | `*`, `/`, `%` | parse_mul |
+| 11 | `as` cast | parse_cast |
+| 12 | unary `-`, `!`, `~`, `*`, `&`, contextual `await` | parse_unary |
+| 13 | calls, indexing, member/path access | parse_postfix |
+
+Operators at the same binary layer are parsed in a left-associative loop. Parentheses are handled in primary expressions and can override the default grouping.
+
+Assignment is parsed by parse_assign_or_expr after an expression has been parsed; it is a statement-level construct in this parser, not another binary-expression precedence layer. The parser accepts `=`, `+=`, `-=`, `*=`, and `/=` there. Although the lexer recognizes `%=`, this parser branch does not accept it as a compound assignment.
+
+The question-mark character is a token in the lexer, but the expression-parser path inspected for this edition does not establish a ternary conditional operator. Do not write `condition ? a : b` as supported AKSUM syntax without a parser implementation and regression test.
+
+
 ~~~aksum
 var first = a + b * c;
 var second = (a + b) * c;
