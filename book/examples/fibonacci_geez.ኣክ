@@ -1,0 +1,22 @@
+ጨምር "std/io";
+
+ተግባር fibonacci(n: i64) -> i64 {
+    ከሆነ (n <= 1) {
+        ተመለስ n;
+    }
+    ለውጥ a: i64 = 0;
+    ለውጥ b: i64 = 1;
+    ለውጥ i: i64 = 2;
+    እስከ (i <= n) {
+        ለውጥ next: i64 = a + b;
+        a = b;
+        b = next;
+        i += 1;
+    }
+    ተመለስ b;
+}
+
+ተግባር main(): int {
+    io_println(__ak_i_to_str(fibonacci(10)));
+    ተመለስ 0;
+}
