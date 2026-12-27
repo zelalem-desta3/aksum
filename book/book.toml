@@ -1,0 +1,16 @@
+[book]
+title = "The AKSUM Programming Language"
+authors = ["AKSUM Project"]
+language = "en"
+multilingual = false
+src = "."
+
+[build]
+build-dir = "../book-site"
+create-missing = false
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/zelalem-desta3/aksum"
+edit-url-template = "https://github.com/zelalem-desta3/aksum/edit/main/book/{path}"
