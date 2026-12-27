@@ -46,6 +46,10 @@ export PATH="$HOME/.local/bin:$PATH"
 aksum doctor
 ```
 
+## Official Book
+
+- [The AKSUM Programming Language — The Complete Official Book](book/README.md) — getting started, language guide, compiler internals, toolchain, exercises, and release-by-release documentation maintenance.
+
 ## Documentation
 
 - [AKSUM 2.1 Audit](AKSUM_21_AUDIT.md) | [Architecture](AKSUM_21_ARCHITECTURE.md) | [Security Review](AKSUM_21_SECURITY_REVIEW.md) | [Compatibility](AKSUM_21_COMPATIBILITY.md) | [Reproducibility](AKSUM_21_REPRODUCIBILITY.md)
