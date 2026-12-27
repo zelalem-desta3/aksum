@@ -20,14 +20,16 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    outputs:
+      pages_ready: ${{ steps.pages.outcome == 'success' }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Configure GitHub Pages
+      - name: Check whether GitHub Pages is enabled
+        id: pages
         uses: actions/configure-pages@v5
-        with:
-          enablement: true
+        continue-on-error: true
 
       - name: Install mdBook
         uses: peaceiris/actions-mdbook@v2
@@ -43,6 +45,7 @@ jobs:
           path: book-site
 
   deploy:
+    if: needs.build.outputs.pages_ready == 'true'
     environment:
       name: github-pages
       url: \${{ steps.deployment.outputs.page_url }}
