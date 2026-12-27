@@ -210,7 +210,6 @@ It starts a JSON-RPC 2.0 language server. Editor integration requires an LSP-cap
 The CLI advertises package-management operations through pkg and aliases such as install, update, package, publish, add, and remove. It also has project-level package, install, and publish commands.
 
 ~~~sh
-aksum pkg --help
 aksum package
 aksum install
 aksum publish
