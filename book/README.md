@@ -20,6 +20,7 @@
 5. [Source Alphabet and Lexical Grammar](05-source-alphabet-and-lexical-grammar.md) — the compiler's actual Unicode scanner, complete 3.0.1 keyword inventory, Ge'ez punctuation, literals, operators, and token inspection.
 6. [Bindings, Types, and Functions](06-bindings-types-and-functions.md) — declarations, type aliases, compound type syntax, references, pointers, function signatures, and AST structure from the C11 parser.
 7. [Expressions and Control Flow](07-expressions-and-control-flow.md) — assignment targets, conditions, while/for/for-in, ranges, switch, break/continue, defer, and static assertions from the parser.
+8. [Data Structures and Modules](08-data-structures-and-modules.md) — structures, fields, enums, traits, impl blocks, imports, module resolution, cycles, and a lexer/parser support boundary for union.
 
 ## What AKSUM is
 
