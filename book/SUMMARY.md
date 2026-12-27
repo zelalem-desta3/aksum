@@ -1,0 +1,22 @@
+# Summary
+
+[Book home](README.md)
+
+# Part I — Learn the language
+
+- [Getting Started](01-getting-started.md)
+- [The Language Guide](02-language-guide.md)
+- [Compiler and Toolchain](03-compiler-and-toolchain.md)
+- [Exercises and Reference](04-exercises-and-reference.md)
+
+# Part II — The language in detail
+
+- [The Source Alphabet, Unicode, and Lexical Grammar](05-source-alphabet-and-lexical-grammar.md)
+- [Bindings, Types, and Function Signatures](06-bindings-types-and-functions.md)
+- [Expressions and Control Flow](07-expressions-and-control-flow.md)
+- [Structures, Enumerations, Traits, and Modules](08-data-structures-and-modules.md)
+
+# Part III — Compiler and runtime
+
+- [Inside the AKSUM C11 Compiler](09-compiler-pipeline-and-internals.md)
+- [The Standard Library](10-standard-library.md)
