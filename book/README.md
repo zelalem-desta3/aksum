@@ -11,7 +11,7 @@
 
 ## Read the book
 
-**Publication status:** This is an actively authored technical book, not yet the finished 150+ page edition. Chapters are being expanded from the compiler source and tests. Only examples in the automated fixture directory are eligible to be called executable-verified; a passing CI run is required for that claim. The current editorial target is at least 150 print pages, with the complete character/token reference, worked programs, compiler internals, standard-library guide, and project chapters.
+**Publication status:** This is an actively authored technical book, not yet the finished 150+ page edition. Chapters are being expanded from the compiler source and tests. Only examples in the automated fixture directory are eligible to be called executable-verified; a passing CI run is required for that claim. The current editorial target is at least 150 print pages, with the complete character/token reference, worked programs, compiler internals, standard-library guide, and project chapters. The repository also now contains an mdBook navigation file and a GitHub Pages deployment workflow; the website is not called live until the deployment job succeeds.
 
 1. [Getting Started](01-getting-started.md) — install, verify, create a project, write, check, build, and run.
 2. [The Language Guide](02-language-guide.md) — source files, Unicode, syntax, types, functions, control flow, data structures, modules, ownership, and examples.
