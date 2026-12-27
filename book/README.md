@@ -16,6 +16,7 @@
 3. [Compiler and Toolchain](03-compiler-and-toolchain.md) — compiler pipeline, native output, linking, targets, standard library, debugging, packages, and AKSUM OS.
 4. [Exercises and Reference](04-exercises-and-reference.md) — test-driven learning, practical projects, troubleshooting, command reference, and release maintenance.
 5. [Source Alphabet and Lexical Grammar](05-source-alphabet-and-lexical-grammar.md) — the compiler's actual Unicode scanner, complete 3.0.1 keyword inventory, Ge'ez punctuation, literals, operators, and token inspection.
+6. [Bindings, Types, and Functions](06-bindings-types-and-functions.md) — declarations, type aliases, compound type syntax, references, pointers, function signatures, and AST structure from the C11 parser.
 
 ## What AKSUM is
 
