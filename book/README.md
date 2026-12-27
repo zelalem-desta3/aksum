@@ -40,6 +40,7 @@ The book currently ships six complete .ኣክ programs under examples/:
 12. [ABI, C Interoperability, and Linking](12-abi-ffi-and-linking.md) — C-compatible layouts, exports, extern declarations, shared libraries, object files, archives, and freestanding ELF.
 13. [Working Programs and Exercises](13-working-programs-and-exercises.md) — complete Ge'ez-first programs for output, Fibonacci, UTF-8 strings, vectors, and reproducible compiler checks.
 14. [Command-Line and Development Workflow](14-command-line-and-development-workflow.md) — project setup, check/build/run, fmt, lint, token/AST dumps, target selection, debugging, profiling, and release workflow.
+15. [Generics, Pattern Matching, and Closures](15-generics-patterns-and-closures.md) — type parameters, trait bounds, where clauses, lifetimes, enum patterns, match guards, and closure forms.
 
 ## What AKSUM is
 
