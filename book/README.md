@@ -9,6 +9,19 @@
 
 > This book is the user-facing guide to writing, compiling, testing, debugging, and distributing AKSUM programs. It is maintained with the compiler source. The repository's current release and executable behavior take precedence over an older paragraph in this book.
 
+## Executable examples and verification
+
+The book currently ships six complete .ኣክ programs under examples/:
+
+- hello_geez — Ge'ez output through std/io.
+- fibonacci_geez — function, condition, mutable bindings, and loop.
+- string_utf8_geez — UTF-8 byte length versus character length.
+- vector_geez — dynamic vector allocation, push, read, and free.
+- return_geez — Ge'ez-keyword arithmetic and process return.
+- return_english — English-keyword equivalent.
+
+**Verified result:** GitHub Actions run [52181275276](https://github.com/zelalem-desta3/aksum/actions/runs/52181275276) completed successfully at commit 9c15b207828f4521c87aa59c6d9fb223da3d47df. That run built the actual C11 compiler, passed the compiler's own C test suite, then checked, built, executed all six book programs, and compared expected stdout for the four output-producing examples. The later commits in this editing pass changed book text/navigation, not those six source examples.
+
 ## Read the book
 
 **Publication status:** This is an actively authored technical book, not yet the finished 150+ page edition. Chapters are being expanded from the compiler source and tests. Only examples in the automated fixture directory are eligible to be called executable-verified; a passing CI run is required for that claim. The current editorial target is at least 150 print pages, with the complete character/token reference, worked programs, compiler internals, standard-library guide, and project chapters. The repository also now contains an mdBook navigation file and a GitHub Pages deployment workflow; the website is not called live until the deployment job succeeds.
