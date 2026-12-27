@@ -41,6 +41,7 @@ The book currently ships six complete .ኣክ programs under examples/:
 13. [Working Programs and Exercises](13-working-programs-and-exercises.md) — complete Ge'ez-first programs for output, Fibonacci, UTF-8 strings, vectors, and reproducible compiler checks.
 14. [Command-Line and Development Workflow](14-command-line-and-development-workflow.md) — project setup, check/build/run, fmt, lint, token/AST dumps, target selection, debugging, profiling, and release workflow.
 15. [Generics, Pattern Matching, and Closures](15-generics-patterns-and-closures.md) — type parameters, trait bounds, where clauses, lifetimes, enum patterns, match guards, and closure forms.
+16. [Testing and Quality Assurance](16-testing-and-quality-assurance.md) — lexer/parser/semantic/backend tests, sanitizers, reproducible builds, Unicode regression tests, and release gates.
 
 ## What AKSUM is
 
