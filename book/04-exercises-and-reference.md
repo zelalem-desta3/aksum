@@ -24,6 +24,7 @@ The following examples use constructs documented by the language and standard-li
 
 ```aksum
 import "std/io";
+import "std/str";
 
 func main(): int {
     var a: i64 = 21;
@@ -41,6 +42,7 @@ If the compiler does not make `int_to_str` available through the imported module
 
 ```aksum
 import "std/io";
+import "std/str";
 
 func square(value: i64) -> i64 {
     return value * value;
