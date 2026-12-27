@@ -36,18 +36,3 @@ jobs:
 
       - name: Check, build, and execute every book example
         run: bash book/verify-examples.sh
-
-      - name: Create compiler and source verification record
-        if: always()
-        run: |
-          mkdir -p book-verification
-          ./c-compiler/build/aksum version > book-verification/compiler-version.txt 2>&1 || true
-          git rev-parse HEAD > book-verification/source-commit.txt
-
-      - name: Retain verification record
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: aksum-book-verification-\${{ github.sha }}
-          path: book-verification/
-          if-no-files-found: ignore
