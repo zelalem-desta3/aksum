@@ -337,6 +337,7 @@ The scanner checks multi-character operators before single-character operators. 
 
 | Spelling | Token | Typical role |
 |---|---|---|
+| = | TOKEN_EQUAL | Assignment and initializer separator |
 | + | TOKEN_PLUS | Addition / unary plus where grammar permits |
 | - | TOKEN_MINUS | Subtraction / unary minus |
 | * | TOKEN_STAR | Multiplication / pointer type marker in type grammar |
@@ -347,6 +348,8 @@ The scanner checks multi-character operators before single-character operators. 
 | *= | TOKEN_STAR_EQUAL | Multiply and assign |
 | /= | TOKEN_SLASH_EQUAL | Divide and assign |
 | %= | TOKEN_PERCENT_EQUAL | Remainder and assign |
+
+The lexer recognizes %= as a token, but the assignment parser branch inspected for this edition handles =, +=, -=, *=, and /=; it does not include %= as a compound-assignment statement. Lexical recognition is not sufficient to claim grammar support.
 
 ### Comparison and logical operators
 
