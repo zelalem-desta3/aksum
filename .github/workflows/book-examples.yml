@@ -1,0 +1,53 @@
+name: AKSUM book examples
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'book/**'
+      - 'c-compiler/**'
+      - '.github/workflows/book-examples.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'book/**'
+      - 'c-compiler/**'
+      - '.github/workflows/book-examples.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-book-examples:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out AKSUM
+        uses: actions/checkout@v4
+
+      - name: Install native compiler dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential binutils
+
+      - name: Build the actual AKSUM C11 compiler
+        run: make -C c-compiler clean all
+
+      - name: Run the compiler's own test suite
+        run: make -C c-compiler test
+
+      - name: Check, build, and execute every book example
+        run: bash book/verify-examples.sh
+
+      - name: Create compiler and source verification record
+        if: always()
+        run: |
+          mkdir -p book-verification
+          ./c-compiler/build/aksum version > book-verification/compiler-version.txt 2>&1 || true
+          git rev-parse HEAD > book-verification/source-commit.txt
+
+      - name: Retain verification record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aksum-book-verification-\${{ github.sha }}
+          path: book-verification/
+          if-no-files-found: ignore
