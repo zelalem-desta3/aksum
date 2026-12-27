@@ -23,6 +23,8 @@
 8. [Data Structures and Modules](08-data-structures-and-modules.md) — structures, fields, enums, traits, impl blocks, imports, module resolution, cycles, and a lexer/parser support boundary for union.
 9. [Compiler Pipeline and Internals](09-compiler-pipeline-and-internals.md) — the actual source-to-AST-to-semantic-to-IR-to-backend path, check/build/run differences, verification, and debugging stages.
 10. [The Standard Library](10-standard-library.md) — current 24-module inventory, I/O, UTF-8 strings, math, collections, binary data, JSON/CSV, networking, crypto, and platform boundaries.
+11. [Memory, Borrowing, and Resource Lifetimes](11-memory-borrowing-and-resource-lifetimes.md) — moves, borrows, lifetime checks, raw pointers, unsafe blocks, Drop, and scope cleanup.
+12. [ABI, C Interoperability, and Linking](12-abi-ffi-and-linking.md) — C-compatible layouts, exports, extern declarations, shared libraries, object files, archives, and freestanding ELF.
 
 ## What AKSUM is
 
