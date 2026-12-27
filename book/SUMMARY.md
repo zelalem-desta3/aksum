@@ -24,3 +24,4 @@
 - [ABI, C Interoperability, and Linking](12-abi-ffi-and-linking.md)
 - [Working Programs and Exercises](13-working-programs-and-exercises.md)
 - [Command-Line and Development Workflow](14-command-line-and-development-workflow.md)
+- [Generics, Pattern Matching, and Closures](15-generics-patterns-and-closures.md)
