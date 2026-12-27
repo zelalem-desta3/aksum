@@ -22,3 +22,4 @@
 - [The Standard Library](10-standard-library.md)
 - [Memory, Borrowing, and Resource Lifetimes](11-memory-borrowing-and-resource-lifetimes.md)
 - [ABI, C Interoperability, and Linking](12-abi-ffi-and-linking.md)
+- [Working Programs and Exercises](13-working-programs-and-exercises.md)
