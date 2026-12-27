@@ -34,5 +34,11 @@ jobs:
       - name: Run the compiler's own test suite
         run: make -C c-compiler test
 
+      - name: Run AddressSanitizer and UndefinedBehaviorSanitizer tests
+        run: make -C c-compiler test-san
+
+      - name: Verify deterministic compiler and runtime builds
+        run: make -C c-compiler repro-check
+
       - name: Check, build, and execute every book example
         run: bash book/verify-examples.sh
