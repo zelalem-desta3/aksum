@@ -22,6 +22,7 @@
 7. [Expressions and Control Flow](07-expressions-and-control-flow.md) — assignment targets, conditions, while/for/for-in, ranges, switch, break/continue, defer, and static assertions from the parser.
 8. [Data Structures and Modules](08-data-structures-and-modules.md) — structures, fields, enums, traits, impl blocks, imports, module resolution, cycles, and a lexer/parser support boundary for union.
 9. [Compiler Pipeline and Internals](09-compiler-pipeline-and-internals.md) — the actual source-to-AST-to-semantic-to-IR-to-backend path, check/build/run differences, verification, and debugging stages.
+10. [The Standard Library](10-standard-library.md) — current 24-module inventory, I/O, UTF-8 strings, math, collections, binary data, JSON/CSV, networking, crypto, and platform boundaries.
 
 ## What AKSUM is
 
