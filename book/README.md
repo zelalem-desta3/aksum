@@ -42,6 +42,8 @@ The book currently ships six complete .ኣክ programs under examples/:
 14. [Command-Line and Development Workflow](14-command-line-and-development-workflow.md) — project setup, check/build/run, fmt, lint, token/AST dumps, target selection, debugging, profiling, and release workflow.
 15. [Generics, Pattern Matching, and Closures](15-generics-patterns-and-closures.md) — type parameters, trait bounds, where clauses, lifetimes, enum patterns, match guards, and closure forms.
 16. [Testing and Quality Assurance](16-testing-and-quality-assurance.md) — lexer/parser/semantic/backend tests, sanitizers, reproducible builds, Unicode regression tests, and release gates.
+17. [Networking and HTTP Services](17-networking-and-http.md) — TCP/IPv4/IPv6, sockets, HTTP routing, event loops, TLS, and Linux platform boundaries.
+18. [Concurrency and Async Work](18-concurrency-and-async.md) — threads, atomics, futex locks, channels, wait groups, thread pools, cancellation, and epoll.
 
 ## What AKSUM is
 
