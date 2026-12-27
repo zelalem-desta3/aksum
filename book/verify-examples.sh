@@ -15,11 +15,16 @@ for source in "$EXAMPLES_DIR"/*.ኣክ; do
   echo "== CHECK: $source =="
   "$COMPILER" check "$source"
   output="/tmp/aksum-book-example-$$"
+  actual="$output.stdout"
+  expected="${source%.ኣክ}.out"
   echo "== BUILD: $source =="
   "$COMPILER" build "$source" -o "$output"
   echo "== RUN: $source =="
-  "$output"
-  rm -f "$output"
+  "$output" > "$actual"
+  if [[ -f "$expected" ]]; then
+    diff -u "$expected" "$actual"
+  fi
+  rm -f "$output" "$actual"
 done
 
-echo "All AKSUM book examples passed check, build, and execution."
+echo "All AKSUM book examples passed check, build, execution, and available stdout assertions."
